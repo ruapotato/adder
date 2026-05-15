@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Pynux CLI - Compile Python-syntax code to x86_64.
+Adder CLI - Compile Python-syntax code to x86_64.
 
 Usage:
-    pynux compile source.py --target=<target> -o output.elf
+    adder compile source.py --target=<target> -o output.elf
 
 Targets:
     x86_64-bare-metal           Standalone kernel image (vmlinux-equivalent)
     x86_64-linux-kernel-module  Emits .S for kbuild → .ko
-    x86_64-pynux-user           CPL-3 userspace ELF for the bare-metal kernel
+    x86_64-adder-user           CPL-3 userspace ELF for the bare-metal kernel
 
 The original ARM Cortex-M target lived in compiler/codegen_arm.py and was
 deleted in the legacy cleanup; only the x86_64 backend ships now.
@@ -37,12 +37,12 @@ TARGETS = {
     # license stamp that's only meaningful for loadable modules.
     "x86_64-bare-metal": {"codegen": "x86", "kbuild": False,
                           "bare_metal": True},
-    # CPL-3 user-mode ELF the Pynux kernel's fs/elf.py loader can run.
+    # CPL-3 user-mode ELF the Adder kernel's fs/elf.py loader can run.
     # Same codegen as bare-metal (RIP-relative addressing, no .modinfo),
     # different link: we add user/runtime.S (the _start + syscall
     # wrappers) and use user/init.lds (single PT_LOAD, OUTPUT_FORMAT
     # elf32-i386 so the kernel's loader can parse it).
-    "x86_64-pynux-user": {"codegen": "x86", "kbuild": False,
+    "x86_64-adder-user": {"codegen": "x86", "kbuild": False,
                           "bare_metal": True},
 }
 DEFAULT_TARGET = "x86_64-bare-metal"
@@ -62,25 +62,32 @@ def get_generator(target: str):
     raise AssertionError(f"unhandled codegen backend: {spec['codegen']}")
 
 
-def find_pynux_root() -> Path:
-    """Find the pynux project root directory."""
+def find_hamnix_root() -> Path:
+    """Find the adder project root directory."""
     this_dir = Path(__file__).parent
     return this_dir.parent
 
 
 def resolve_import(module_path: str, base_dir: Path) -> Path:
-    """Resolve a module path to a file path."""
+    """Resolve a module path to a file path.
+
+    Adder source files use the `.ad` extension to keep them distinct
+    from real Python sources (e.g. the compiler implementation in
+    compiler/ and build scripts under scripts/). Python-style import
+    syntax is reused — the module identifier `kernel.sched.core`
+    resolves to `kernel/sched/core.ad`.
+    """
     # Convert dots to path separators
     parts = module_path.split(".")
     path = base_dir / "/".join(parts)
 
-    # Try as directory/__init__.py first
-    if (path / "__init__.py").exists():
-        return path / "__init__.py"
+    # Try as directory/__init__.ad first
+    if (path / "__init__.ad").exists():
+        return path / "__init__.ad"
 
-    # Try as file.py
-    if path.with_suffix(".py").exists():
-        return path.with_suffix(".py")
+    # Try as file.ad
+    if path.with_suffix(".ad").exists():
+        return path.with_suffix(".ad")
 
     raise FileNotFoundError(f"Cannot find module: {module_path}")
 
@@ -154,7 +161,7 @@ def merge_programs(files: list[Path]) -> Program:
 
 def compile_source(source: str, filename: str = "<stdin>",
                    target: str = DEFAULT_TARGET) -> str:
-    """Compile Pynux source to assembly (single file, no imports)."""
+    """Compile Adder source to assembly (single file, no imports)."""
     generate = get_generator(target)
     try:
         program = parse(source, filename)
@@ -165,9 +172,9 @@ def compile_source(source: str, filename: str = "<stdin>",
 
 
 def compile_with_imports(main_file: Path, target: str = DEFAULT_TARGET) -> str:
-    """Compile Pynux source with import resolution."""
+    """Compile Adder source with import resolution."""
     generate = get_generator(target)
-    project_root = find_pynux_root()
+    project_root = find_hamnix_root()
 
     # Collect all imported files
     all_files = collect_all_imports(main_file, project_root)
@@ -189,9 +196,9 @@ def compile_with_imports(main_file: Path, target: str = DEFAULT_TARGET) -> str:
 
 def assemble_and_link_x86_bare(asm_file: Path, output: Path,
                                 project_root: Path) -> bool:
-    """Assemble + link a Pynux bare-metal x86_64 kernel image.
+    """Assemble + link a Adder bare-metal x86_64 kernel image.
 
-    Combines the compiler-emitted .S (Pynux init/main.py et al.) with the
+    Combines the compiler-emitted .S (Adder init/main.py et al.) with the
     hand-written boot stubs under arch/x86/boot/header.S and
     arch/x86/kernel/head_64.S, then links with arch/x86/kernel/vmlinux.lds
     into an ELF that multiboot1-capable loaders (QEMU -kernel, GRUB) accept.
@@ -230,15 +237,15 @@ def assemble_and_link_x86_bare(asm_file: Path, output: Path,
         head_o = tmpdir / "head_64.o"
         main_o = tmpdir / "main.o"
 
-        # Pynux's emitted .S is 64-bit code but has no leading `.code64`
+        # Adder's emitted .S is 64-bit code but has no leading `.code64`
         # (the codegen is target-mode-agnostic). For the bare-metal target
         # we assemble with `as --32` to produce an elf32-i386 .o that the
         # multiboot1 loader will accept, while a leading `.code64` tells
         # the assembler to encode 64-bit instructions. The same prepend is
         # applied to head_64.S below by way of the file already declaring
         # `.code64`. The boot stub (header.S) starts in `.code32`.
-        pynux_s = tmpdir / "pynux_main.S"
-        pynux_s.write_text(".code64\n" + asm_file.read_text())
+        hamnix_s = tmpdir / "hamnix_main.S"
+        hamnix_s.write_text(".code64\n" + asm_file.read_text())
 
         extra_objs: list[Path] = []
         for src in extra_s:
@@ -246,7 +253,7 @@ def assemble_and_link_x86_bare(asm_file: Path, output: Path,
             extra_objs.append(obj)
 
         for src, obj in [(boot_s, boot_o), (head_s, head_o),
-                         (pynux_s, main_o)] + list(zip(extra_s, extra_objs)):
+                         (hamnix_s, main_o)] + list(zip(extra_s, extra_objs)):
             result = subprocess.run(
                 [as_cmd, "--32", "-o", str(obj), str(src)],
                 capture_output=True, text=True,
@@ -274,7 +281,7 @@ def assemble_and_link_x86_bare(asm_file: Path, output: Path,
 
 def assemble_and_link_x86_user(asm_file: Path, output: Path,
                                 project_root: Path) -> bool:
-    """Assemble + link a Pynux source into a CPL-3 user-mode ELF.
+    """Assemble + link a Adder source into a CPL-3 user-mode ELF.
 
     Same shape as assemble_and_link_x86_bare but a much smaller link:
     the user binary is purely the compiler-emitted .S (with the
@@ -309,13 +316,13 @@ def assemble_and_link_x86_user(asm_file: Path, output: Path,
         main_o    = tmpdir / "main.o"
 
         # Same .code64 prepend trick the bare-metal kernel uses: the
-        # Pynux codegen is target-mode-agnostic, but we want 64-bit
+        # Adder codegen is target-mode-agnostic, but we want 64-bit
         # instructions inside an elf32-i386 wrapper. `as --32` plus a
         # leading `.code64` directive produces exactly that.
-        pynux_s = tmpdir / "pynux_main.S"
-        pynux_s.write_text(".code64\n" + asm_file.read_text())
+        hamnix_s = tmpdir / "hamnix_main.S"
+        hamnix_s.write_text(".code64\n" + asm_file.read_text())
 
-        for src, obj in [(runtime_s, runtime_o), (pynux_s, main_o)]:
+        for src, obj in [(runtime_s, runtime_o), (hamnix_s, main_o)]:
             result = subprocess.run(
                 [as_cmd, "--32", "-o", str(obj), str(src)],
                 capture_output=True, text=True,
@@ -381,12 +388,12 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
     try:
         if args.target == "x86_64-bare-metal":
-            ok = assemble_and_link_x86_bare(asm_path, output, find_pynux_root())
-        elif args.target == "x86_64-pynux-user":
-            ok = assemble_and_link_x86_user(asm_path, output, find_pynux_root())
+            ok = assemble_and_link_x86_bare(asm_path, output, find_hamnix_root())
+        elif args.target == "x86_64-adder-user":
+            ok = assemble_and_link_x86_user(asm_path, output, find_hamnix_root())
         else:
             raise AssertionError(
-                f"x86_64-bare-metal / x86_64-pynux-user are the only "
+                f"x86_64-bare-metal / x86_64-adder-user are the only "
                 f"non-kbuild link paths; got '{args.target}'"
             )
         if not ok:
@@ -418,8 +425,8 @@ def cmd_asm(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="pynux",
-        description="Pynux compiler — Python syntax to x86_64 native code"
+        prog="adder",
+        description="Adder compiler — Python syntax to x86_64 native code"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
