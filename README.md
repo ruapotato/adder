@@ -79,33 +79,41 @@ they must all agree byte-for-byte.
 | | What it is | When it runs |
 |--|--|--|
 | **Seed** | `compiler/*.py` — the frozen Python bootstrap compiler | The trust root and differential oracle. Compiles the compiler; not used for normal builds. |
-| **Native** | `compiler/*.ad` — the self-hosted compiler, written in Adder | **The default.** Bootstrapped once by the seed into `build/cutover/host_ac.elf`, then ~300× faster per compile (126 ms → 0.4 ms). |
-| **LLVM** | `compiler/ssa_llvm.ad` — emits textual LLVM IR | Optional, opt-in (`--backend=llvm`). For release builds and non-x86 targets. |
+| **Native** | `compiler/*.ad` — the self-hosted compiler, written in Adder | Bootstrapped once by the seed into `build/cutover/host_ac.elf`, then ~300× faster per compile (126 ms → 0.4 ms). Its remaining jobs are **bootstrap** and **differential oracle**, not shipping code. |
+| **LLVM** | `compiler/ssa_llvm.ad` — emits textual LLVM IR, which clang optimises and links | **The primary backend** (`--backend=llvm`). What shipped binaries are built with, and the only lane that retargets to AArch64. |
 
 Select with `ADDER_CC=adder` (default) or `ADDER_CC=python` (seed) via
 `scripts/_adder_cc.sh`. The seed is the authority: when the native compiler and
 the seed disagree, the native compiler is wrong.
 
-> **The self-hosting is not total, and it is worth knowing why.** The native
-> compiler has exactly two ELF emitters
-> (`elf_emit_image_target` in `compiler/elf_emit.ad`): the bare-metal kernel
-> image, and the self-contained Hamnix *user* ELF. It cannot emit a runnable
-> **host-Linux** binary — `host_ac --target=x86_64-linux foo.ad` produces a
-> Hamnix user ELF, which segfaults if you exec it on Linux. Host-Linux binaries
-> come from the Python seed (see `scripts/_adder_bin.sh`). That is why the seed
-> is still required to bootstrap `host_ac.elf` itself, and why the native
-> compiler cannot yet reproduce its own host toolchain.
+> **Why the seed cannot be dropped.** The LLVM emitter is written *in Adder*
+> and lives inside `host_ac`, so the LLVM lane cannot build itself from cold —
+> something has to produce the first `host_ac`, and that is the seed. It is
+> needed once per environment, not per build.
+>
+> A related trap, specific to the **native** lane: `elf_emit_image_target` in
+> `compiler/elf_emit.ad` has exactly two emitters — the bare-metal kernel image
+> and the self-contained Hamnix *user* ELF. Neither is a runnable host-Linux
+> binary, so `host_ac --target=x86_64-linux foo.ad` yields something that
+> segfaults if you exec it on Linux. This does **not** apply to the LLVM lane,
+> where clang produces the binary.
 
 ### Backends
 
-- **Hand-written x86_64** (`compiler/codegen.ad`, `compiler/regalloc.ad`,
-  `compiler/ssa_opt.ad`) — the default and the bootstrap path. No LLVM anywhere.
-  Emits ELF directly (`compiler/elf_emit.ad`); it does not shell out to `as` or
-  `ld` for the self-contained targets.
-- **LLVM** (`compiler/ssa_llvm.ad`) — emits `.ll` text which `clang` then
-  optimises and links. Strictly optional; the native backend stays the default
-  and the bootstrap path. See
+- **LLVM** (`compiler/ssa_llvm.ad`) — **primary.** `host_ac` emits `.ll` text;
+  `clang` then optimises, generates code and links. Roughly gcc-`-O2` parity
+  (~0.87×), it is what shipped binaries are built with, and it is the only lane
+  that retargets to AArch64. Because clang does the linking, it is also the lane
+  that can link against a C library and real system libraries. See
   [`scripts/adder_cc_llvm.sh`](scripts/adder_cc_llvm.sh).
+- **Hand-written x86_64** (`compiler/codegen.ad`, `compiler/regalloc.ad`,
+  `compiler/ssa_opt.ad`) — no LLVM anywhere; emits ELF directly
+  (`compiler/elf_emit.ad`) without shelling out to `as` or `ld`. It is retained
+  for two jobs and is not the shipping path: it **bootstraps** `host_ac` (the
+  LLVM emitter is itself written in Adder, so it cannot build itself from cold),
+  and it is the **differential oracle** — native-vs-seed byte identity is the
+  correctness check. It is ~5.6× slower than gcc-`-O2` and is not being ground
+  toward parity; LLVM carries release speed.
 
 ### Targets
 
@@ -121,16 +129,18 @@ Requirements: Python 3.10+, `gcc` and `binutils` (to assemble the link
 runtimes), and — for the optional LLVM lane only — `clang` (19 is what CI uses).
 
 ```sh
-# Compile and run something, via the frozen Python seed:
-python3 -m compiler.adder compile prog.ad --target=x86_64-linux -o prog
+# The primary path: LLVM. host_ac emits .ll, clang optimises and links.
+# Bootstraps host_ac on first use.
+source scripts/_adder_cc.sh && adder_cc_bootstrap   # once per checkout
+bash scripts/adder_cc_llvm.sh prog.ad prog
 ./prog
 
-# Same thing through the self-hosted native compiler (bootstraps once):
-source scripts/_adder_cc.sh
-adder_cc_compile compile --target=x86_64-linux prog.ad -o prog
+# The frozen Python seed — bootstrap and differential oracle:
+python3 -m compiler.adder compile prog.ad --target=x86_64-linux -o prog
 
-# Same thing through the optional LLVM backend:
-bash scripts/adder_cc_llvm.sh prog.ad prog
+# The hand-written native backend (bootstrap/oracle role; see the note above
+# about its ELF emitters before expecting a runnable host binary):
+adder_cc_compile compile --target=x86_64-linux prog.ad -o prog
 ```
 
 ## Test suite

@@ -12,10 +12,48 @@ on:
 # programs deliberately exit non-zero and the steps run under `set -e`.
 
 jobs:
-  # The hand-written x86_64 backend: seed + self-hosted native compiler.
-  # This is the default and the bootstrap path — it must never be red.
+  # PRIMARY backend. Shipped binaries are built this way; the native backend
+  # below is retained only as the bootstrap and the differential oracle.
+  llvm-backend:
+    name: LLVM backend (primary)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 || sudo apt-get install -y clang
+
+      - name: Bootstrap host_ac.elf
+        run: |
+          set -e
+          source scripts/_adder_cc.sh
+          adder_cc_bootstrap
+
+      - name: Emit LLVM IR and link through clang
+        run: |
+          cat > ci_smoke.ad <<'EOF'
+          def add(a: int32, b: int32) -> int32:
+              return a + b
+
+          def main() -> int32:
+              return add(40, 2)
+          EOF
+          BENCH_CLANG="$(command -v clang-19 || command -v clang)" \
+              bash scripts/adder_cc_llvm.sh ./ci_smoke.ad /tmp/smoke_llvm
+          rc=0; /tmp/smoke_llvm || rc=$?
+          test "$rc" -eq 42
+
+  # The hand-written x86_64 backend. NOT the shipping path — it is retained as
+  # the bootstrap for host_ac (the LLVM emitter is written in Adder and cannot
+  # build itself from cold) and as the differential oracle. Still must be green.
   native-backend:
-    name: native x86_64 backend + regression suite
+    name: native backend (bootstrap + oracle) + regression suite
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,40 +121,3 @@ jobs:
               if bash "$t"; then echo "    PASS: $t"; else echo "    FAIL: $t"; rc=1; fi
           done
           exit $rc
-
-  # The optional LLVM backend. Opt-in for releases; the native backend above
-  # stays the default and the bootstrap path.
-  llvm-backend:
-    name: optional LLVM backend
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install clang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-19 || sudo apt-get install -y clang
-
-      - name: Bootstrap host_ac.elf
-        run: |
-          set -e
-          source scripts/_adder_cc.sh
-          adder_cc_bootstrap
-
-      - name: Emit LLVM IR and link through clang
-        run: |
-          cat > ci_smoke.ad <<'EOF'
-          def add(a: int32, b: int32) -> int32:
-              return a + b
-
-          def main() -> int32:
-              return add(40, 2)
-          EOF
-          BENCH_CLANG="$(command -v clang-19 || command -v clang)" \
-              bash scripts/adder_cc_llvm.sh ./ci_smoke.ad /tmp/smoke_llvm
-          rc=0; /tmp/smoke_llvm || rc=$?
-          test "$rc" -eq 42
