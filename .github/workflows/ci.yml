@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# The compiler resolves module imports relative to the project root and
+# refuses sources outside it, so every fixture below is written into the
+# workspace, not /tmp. Exit codes are captured with `|| rc=$?` because these
+# programs deliberately exit non-zero and the steps run under `set -e`.
+
 jobs:
   # The hand-written x86_64 backend: seed + self-hosted native compiler.
   # This is the default and the bootstrap path — it must never be red.
@@ -22,17 +27,21 @@ jobs:
       - name: Lexer unit test (pure Python seed)
         run: python3 compiler/lexer_test.py
 
-      - name: Smoke compile via the frozen Python seed
+      - name: Write the smoke fixture
         run: |
-          cat > /tmp/smoke.ad <<'EOF'
+          cat > ci_smoke.ad <<'EOF'
           def add(a: int32, b: int32) -> int32:
               return a + b
 
           def main() -> int32:
               return add(40, 2)
           EOF
-          python3 -m compiler.adder compile --target=x86_64-linux /tmp/smoke.ad -o /tmp/smoke_seed
-          /tmp/smoke_seed; test $? -eq 42
+
+      - name: Smoke compile via the frozen Python seed
+        run: |
+          python3 -m compiler.adder compile --target=x86_64-linux ./ci_smoke.ad -o /tmp/smoke_seed
+          rc=0; /tmp/smoke_seed || rc=$?
+          test "$rc" -eq 42
 
       - name: Bootstrap the self-hosted native compiler (host_ac.elf)
         run: |
@@ -45,8 +54,9 @@ jobs:
         run: |
           set -e
           source scripts/_adder_cc.sh
-          adder_cc_compile compile --target=x86_64-linux /tmp/smoke.ad -o /tmp/smoke_native
-          /tmp/smoke_native; test $? -eq 42
+          adder_cc_compile compile --target=x86_64-linux ./ci_smoke.ad -o /tmp/smoke_native
+          rc=0; /tmp/smoke_native || rc=$?
+          test "$rc" -eq 42
 
       # scripts/run_compiler_tests.sh runs every scripts/test_compiler_*.sh.
       # adjacent_strings is excluded here: its Part E sweeps the Hamnix OS
@@ -89,8 +99,7 @@ jobs:
 
       - name: Emit LLVM IR and link through clang
         run: |
-          set -e
-          cat > /tmp/smoke.ad <<'EOF'
+          cat > ci_smoke.ad <<'EOF'
           def add(a: int32, b: int32) -> int32:
               return a + b
 
@@ -98,5 +107,6 @@ jobs:
               return add(40, 2)
           EOF
           BENCH_CLANG="$(command -v clang-19 || command -v clang)" \
-              bash scripts/adder_cc_llvm.sh /tmp/smoke.ad /tmp/smoke_llvm
-          /tmp/smoke_llvm; test $? -eq 42
+              bash scripts/adder_cc_llvm.sh ./ci_smoke.ad /tmp/smoke_llvm
+          rc=0; /tmp/smoke_llvm || rc=$?
+          test "$rc" -eq 42
