@@ -1,0 +1,102 @@
+name: adder
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # The hand-written x86_64 backend: seed + self-hosted native compiler.
+  # This is the default and the bootstrap path — it must never be red.
+  native-backend:
+    name: native x86_64 backend + regression suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Lexer unit test (pure Python seed)
+        run: python3 compiler/lexer_test.py
+
+      - name: Smoke compile via the frozen Python seed
+        run: |
+          cat > /tmp/smoke.ad <<'EOF'
+          def add(a: int32, b: int32) -> int32:
+              return a + b
+
+          def main() -> int32:
+              return add(40, 2)
+          EOF
+          python3 -m compiler.adder compile --target=x86_64-linux /tmp/smoke.ad -o /tmp/smoke_seed
+          /tmp/smoke_seed; test $? -eq 42
+
+      - name: Bootstrap the self-hosted native compiler (host_ac.elf)
+        run: |
+          set -e
+          source scripts/_adder_cc.sh
+          adder_cc_bootstrap
+          test -x build/cutover/host_ac.elf
+
+      - name: Smoke compile via the self-hosted native compiler
+        run: |
+          set -e
+          source scripts/_adder_cc.sh
+          adder_cc_compile compile --target=x86_64-linux /tmp/smoke.ad -o /tmp/smoke_native
+          /tmp/smoke_native; test $? -eq 42
+
+      # scripts/run_compiler_tests.sh runs every scripts/test_compiler_*.sh.
+      # adjacent_strings is excluded here: its Part E sweeps the Hamnix OS
+      # source tree (kernel/, user/, lib/, drivers/), which does not exist in
+      # this repository. See README "What is not self-contained here".
+      - name: Compiler regression suite
+        run: |
+          rc=0
+          for t in scripts/test_compiler_*.sh; do
+              case "$t" in
+                  */test_compiler_adjacent_strings.sh) echo "SKIP (needs OS tree): $t"; continue ;;
+              esac
+              echo "==> $t"
+              if bash "$t"; then echo "    PASS: $t"; else echo "    FAIL: $t"; rc=1; fi
+          done
+          exit $rc
+
+  # The optional LLVM backend. Opt-in for releases; the native backend above
+  # stays the default and the bootstrap path.
+  llvm-backend:
+    name: optional LLVM backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 || sudo apt-get install -y clang
+
+      - name: Bootstrap host_ac.elf
+        run: |
+          set -e
+          source scripts/_adder_cc.sh
+          adder_cc_bootstrap
+
+      - name: Emit LLVM IR and link through clang
+        run: |
+          set -e
+          cat > /tmp/smoke.ad <<'EOF'
+          def add(a: int32, b: int32) -> int32:
+              return a + b
+
+          def main() -> int32:
+              return add(40, 2)
+          EOF
+          BENCH_CLANG="$(command -v clang-19 || command -v clang)" \
+              bash scripts/adder_cc_llvm.sh /tmp/smoke.ad /tmp/smoke_llvm
+          /tmp/smoke_llvm; test $? -eq 42
