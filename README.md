@@ -86,6 +86,16 @@ Select with `ADDER_CC=adder` (default) or `ADDER_CC=python` (seed) via
 `scripts/_adder_cc.sh`. The seed is the authority: when the native compiler and
 the seed disagree, the native compiler is wrong.
 
+> **The self-hosting is not total, and it is worth knowing why.** The native
+> compiler has exactly two ELF emitters
+> (`elf_emit_image_target` in `compiler/elf_emit.ad`): the bare-metal kernel
+> image, and the self-contained Hamnix *user* ELF. It cannot emit a runnable
+> **host-Linux** binary — `host_ac --target=x86_64-linux foo.ad` produces a
+> Hamnix user ELF, which segfaults if you exec it on Linux. Host-Linux binaries
+> come from the Python seed (see `scripts/_adder_bin.sh`). That is why the seed
+> is still required to bootstrap `host_ac.elf` itself, and why the native
+> compiler cannot yet reproduce its own host toolchain.
+
 ### Backends
 
 - **Hand-written x86_64** (`compiler/codegen.ad`, `compiler/regalloc.ad`,

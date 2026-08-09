@@ -50,13 +50,23 @@ jobs:
           adder_cc_bootstrap
           test -x build/cutover/host_ac.elf
 
-      - name: Smoke compile via the self-hosted native compiler
+      # NOTE: there is deliberately no "run a host binary built by host_ac"
+      # step. The self-hosted native compiler has exactly two ELF emitters
+      # (adder/compiler/elf_emit.ad elf_emit_image_target): the bare-metal
+      # kernel image, and the self-contained Hamnix *user* ELF. Neither is a
+      # runnable host-Linux binary — `host_ac --target=x86_64-linux foo.ad`
+      # emits a Hamnix user ELF that segfaults if you exec it on Linux.
+      # Host-Linux binaries are emitted by the Python seed (see
+      # scripts/_adder_bin.sh), which is one reason the seed is still the
+      # bootstrap path. Native codegen is covered properly by the regression
+      # suite below, which drives it through the host dump harness.
+      - name: Self-hosted compiler emits a Hamnix user ELF
         run: |
           set -e
           source scripts/_adder_cc.sh
           adder_cc_compile compile --target=x86_64-linux ./ci_smoke.ad -o /tmp/smoke_native
-          rc=0; /tmp/smoke_native || rc=$?
-          test "$rc" -eq 42
+          test -s /tmp/smoke_native
+          head -c 4 /tmp/smoke_native | grep -q ELF
 
       # scripts/run_compiler_tests.sh runs every scripts/test_compiler_*.sh.
       # adjacent_strings is excluded here: its Part E sweeps the Hamnix OS
