@@ -80,6 +80,7 @@ from compiler.ssa import (
     sv_arg_head,
     sv_argn,
     sv_as256,
+    sv_vol,
     sv_count,
     sb_first_val,
     sb_rpo,
@@ -768,6 +769,14 @@ def ll_emit_pcpu_ptr(addr_v: uint32, w: uint32, las: uint32) -> uint32:
     return p2
 
 
+# Print the `volatile ` qualifier for a load/store whose ADDRESS value `addr_v`
+# carries the SSA volatile marker (ssa.ad sv_vol — derived from a `volatile T`
+# type).  Prints nothing otherwise, so non-volatile emission is byte-identical.
+def ll_put_volatile(addr_v: uint32):
+    if addr_v != 0 and sv_vol[addr_v] != 0:
+        ll_puts("volatile ")
+
+
 # Print "0x" + 16 UPPERCASE hex digits of `v` — LLVM's textual form for an
 # exact IEEE-754 double constant (a float64 literal's 64-bit bit pattern).
 def ll_put_hex64(v: uint64):
@@ -1435,6 +1444,7 @@ def llvm_emit_value(v: uint32):
             ll_puts("*\n")
             ll_put_result(v)
             ll_puts("load ")
+            ll_put_volatile(sv_a[v])
             ll_put_svty(sv_type[v])
             ll_puts(", ")
             ll_put_svty(sv_type[v])
@@ -1448,7 +1458,9 @@ def llvm_emit_value(v: uint32):
         p: uint32 = ll_emit_pcpu_ptr(sv_a[v], w, las)
         if w == 8:
             ll_put_result(v)
-            ll_puts("load i64, ")
+            ll_puts("load ")
+            ll_put_volatile(sv_a[v])
+            ll_puts("i64, ")
             ll_put_ity_ptr(8, eff_las)
             ll_putc(32)
             ll_put_tmp(p)
@@ -1458,6 +1470,7 @@ def llvm_emit_value(v: uint32):
             ll_puts("  ")
             ll_put_tmp(r)
             ll_puts(" = load ")
+            ll_put_volatile(sv_a[v])
             ll_put_ity(w)
             ll_puts(", ")
             ll_put_ity_ptr(w, eff_las)
@@ -1491,6 +1504,7 @@ def llvm_emit_value(v: uint32):
             ll_put_vty(sv_b[v])
             ll_puts("*\n")
             ll_puts("  store ")
+            ll_put_volatile(sv_a[v])
             ll_put_vty(sv_b[v])
             ll_putc(32)
             ll_put_operand(sv_b[v])
@@ -1506,7 +1520,9 @@ def llvm_emit_value(v: uint32):
         svt: uint32 = ll_coerce_i64(sv_b[v])
         p: uint32 = ll_emit_pcpu_ptr(sv_a[v], w, sas)
         if w == 8:
-            ll_puts("  store i64 ")
+            ll_puts("  store ")
+            ll_put_volatile(sv_a[v])
+            ll_puts("i64 ")
             ll_put_operand_ct(sv_b[v], svt)
             ll_puts(", ")
             ll_put_ity_ptr(8, eff_sas)
@@ -1523,6 +1539,7 @@ def llvm_emit_value(v: uint32):
             ll_put_ity(w)
             ll_putc(10)
             ll_puts("  store ")
+            ll_put_volatile(sv_a[v])
             ll_put_ity(w)
             ll_puts(" ")
             ll_put_tmp(t)

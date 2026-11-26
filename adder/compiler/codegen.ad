@@ -72,6 +72,7 @@ from compiler.parser import (
     nd_b,
     nd_c,
     nd_d,
+    nd_tvol,
     nd_num,
     nd_next,
     nd_line,
@@ -1359,6 +1360,9 @@ glob_is_float: Array[1024, uint32]
 # percpu_globals. cpu_id_pcpu is PINNED to percpu offset 0 (a hard ABI the
 # hand-written .S `movq %gs:0` reads depend on — regression #402).
 glob_is_percpu: Array[1024, uint32]
+# 1 => the global was declared `volatile T` (LLVM lane only; see parser.ad
+# nd_tvol).  Read by ssa.ad's scalar-global load/store to mark them volatile.
+glob_is_vol: Array[1024, uint32]
 glob_count: uint32 = 0
 
 # Per-CPU template byte size accumulated as Percpu[T] globals are laid out.
@@ -1516,6 +1520,9 @@ sf_elem_struct: Array[4096, uint32]
 # MULTI-DIMENSIONAL member array `obj.grid[i][j]` can be indexed level by
 # level (the outer index scales by the row stride). 0 for non-array fields.
 sf_type_node: Array[4096, uint32]
+# 1 => the field was declared `volatile T` (LLVM lane only; see parser.ad
+# nd_tvol); 2 => a `Ptr[volatile T]` field (its POINTEE is volatile).
+sf_is_vol: Array[4096, uint32]
 sf_count: uint32 = 0
 
 # -----------------------------------------------------------------------
@@ -2833,6 +2840,7 @@ def glob_define(name_off: uint32, name_len: uint32, data_off: uint32, elem_size:
     glob_struct_idx[glob_count] = 0
     glob_is_float[glob_count] = 0
     glob_is_percpu[glob_count] = 0
+    glob_is_vol[glob_count] = 0
     glob_count = glob_count + 1
     return data_off
 
@@ -13485,6 +13493,22 @@ def struct_field_elem(sidx1: uint32, name_off: uint32, name_len: uint32, out_sig
     return 0
 
 
+# Volatile class of field [name_off,len) of struct sidx1: 0 = plain, 1 = the
+# field itself is `volatile T`, 2 = a `Ptr[volatile T]` field (volatile
+# pointee).  Always 0 outside the LLVM lane (see parser.ad nd_tvol).
+def struct_field_vol(sidx1: uint32, name_off: uint32, name_len: uint32) -> uint32:
+    si: uint32 = sidx1 - 1
+    base: uint32 = st_field_base[si]
+    n: uint32 = st_nfields[si]
+    i: uint32 = 0
+    while i < n:
+        idx: uint32 = base + i
+        if name_match(sf_name_off[idx], sf_name_len[idx], name_off, name_len) != 0:
+            return sf_is_vol[idx]
+        i = i + 1
+    return 0
+
+
 # For a NESTED member access (obj.inner.leaf): given the struct of `obj`
 # (sidx1) and the inner field name, return that field's nested-struct index
 # (+1, 0 if the field is not a struct/Ptr[struct]), writing through out_is_ptr
@@ -13885,6 +13909,12 @@ def layout_emit_field(fld: uint32):
     if nd_kind[tnode] == ND_ARRAY_TYPE:
         fatn = tnode
     sf_type_node[sf_count] = fatn
+    fvol: uint32 = 0
+    if nd_tvol[tnode] != 0:
+        fvol = 1
+    elif nd_kind[tnode] == ND_PTR_TYPE and nd_a[tnode] != 0 and nd_tvol[nd_a[tnode]] != 0:
+        fvol = 2
+    sf_is_vol[sf_count] = fvol
     sf_count = sf_count + 1
     cg_layout_offset = cg_layout_offset + type_size_of(tnode)
 
@@ -18553,6 +18583,11 @@ def layout_globals(prog: uint32):
     while cur != 0:
         if nd_kind[cur] == ND_VAR_DECL:
             layout_global(cur)
+            # `g: volatile T` (nd_tvol is only ever set on the LLVM lane).
+            if nd_a[cur] != 0 and nd_tvol[nd_a[cur]] != 0:
+                vgi: uint32 = glob_lookup(nd_name_off[cur], nd_name_len[cur])
+                if vgi != 0:
+                    glob_is_vol[vgi - 1] = 1
         cur = nd_next[cur]
 
 

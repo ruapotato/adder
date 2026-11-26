@@ -319,6 +319,22 @@ nd_c: Array[65536, uint32]
 nd_d: Array[65536, uint32]
 nd_next: Array[65536, uint32]      # sibling chain for variable-length lists
 nd_line: Array[65536, uint32]
+# p_llvm_lane: set by the host driver for --backend=llvm BEFORE parsing.  It
+# enables two parser behaviours that the hand-written x86 lane does not have,
+# so that lane (and its seed byte-identity gates) is untouched:
+#   * `volatile T` parses to T + the nd_tvol qualifier bit (below);
+#   * `sizeof(Type)` parses to an ND_SIZEOF node (as the Python seed does)
+#     instead of a call to a nonexistent function `sizeof`.
+#
+# Type-node qualifier: 1 => the type was written `volatile T`.  Only ever set
+# when p_llvm_lane != 0 (the LLVM lane), where parse_type returns the INNER
+# type node flagged here instead of an ND_VOLATILE_TYPE wrapper, so every size /
+# signedness / layout helper sees the real type and ssa.ad can mark the loads
+# and stores through it volatile.  With p_llvm_lane == 0 (the native lane
+# and the seed-identity gates) the wrapper node is produced exactly as before
+# and this array stays all-zero.
+nd_tvol: Array[65536, uint32]
+p_llvm_lane: uint32 = 0
 
 nd_count: uint32 = 1   # node id 0 reserved as null
 
@@ -357,6 +373,7 @@ def node_new(kind: uint32) -> uint32:
     nd_d[id] = 0
     nd_next[id] = 0
     nd_line[id] = 0
+    nd_tvol[id] = 0
     return id
 
 
@@ -490,6 +507,12 @@ def parse_type() -> uint32:
     if t == TOK_VOLATILE:
         advance()
         inner: uint32 = parse_type()
+        if p_llvm_lane != 0:
+            # LLVM lane: `volatile T` IS T (same size/signedness/layout) plus a
+            # qualifier bit that ssa.ad turns into volatile loads/stores.
+            if inner != 0:
+                nd_tvol[inner] = 1
+            return inner
         id: uint32 = node_new(ND_VOLATILE_TYPE)
         nd_line[id] = line
         nd_a[id] = inner
@@ -1293,6 +1316,17 @@ def parse_primary() -> uint32:
     # (interned bytes, len = compile-time byte length) rather than an Array, and
     # emit_slice_new_into distinguishes the two by the arg's node kind. Byte
     # emission is identical to the seed's _emit_string_new_into.
+    # sizeof(Type) — compile-time size constant (LLVM lane only; see p_llvm_lane).
+    if p_llvm_lane != 0 and t == TOK_IDENT and tok_text_is(p_pos, "sizeof") != 0 and peek_type(1) == TOK_LPAREN:
+        advance()
+        expect(TOK_LPAREN)
+        szt: uint32 = parse_type()
+        expect(TOK_RPAREN)
+        szid: uint32 = node_new(ND_SIZEOF)
+        nd_line[szid] = line
+        nd_a[szid] = szt
+        return szid
+
     if t == TOK_IDENT and tok_text_is(p_pos, "String") != 0 and peek_type(1) == TOK_LPAREN:
         advance()                        # String
         expect(TOK_LPAREN)

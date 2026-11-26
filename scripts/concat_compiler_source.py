@@ -117,6 +117,7 @@ HOST_BUFFER_OVERRIDES = {
         ("nd_d: Array[65536, uint32]", "nd_d: Array[4194304, uint32]"),
         ("nd_next: Array[65536, uint32]", "nd_next: Array[4194304, uint32]"),
         ("nd_line: Array[65536, uint32]", "nd_line: Array[4194304, uint32]"),
+        ("nd_tvol: Array[65536, uint32]", "nd_tvol: Array[4194304, uint32]"),
     ],
     "codegen.ad": [
         ("CODE_CAP: uint32 = 2097152", "CODE_CAP: uint32 = 16777216"),
@@ -183,6 +184,7 @@ HOST_BUFFER_OVERRIDES = {
         ("glob_struct_idx: Array[1024, uint32]", "glob_struct_idx: Array[32768, uint32]"),
         ("glob_is_float: Array[1024, uint32]", "glob_is_float: Array[32768, uint32]"),
         ("glob_is_percpu: Array[1024, uint32]", "glob_is_percpu: Array[32768, uint32]"),
+        ("glob_is_vol: Array[1024, uint32]", "glob_is_vol: Array[32768, uint32]"),
         ("MAX_DATA_FIXUPS: uint32 = 8192", "MAX_DATA_FIXUPS: uint32 = 131072"),
         ("df_at: Array[8192, uint32]", "df_at: Array[131072, uint32]"),
         ("df_data_off: Array[8192, uint32]", "df_data_off: Array[131072, uint32]"),
@@ -214,6 +216,7 @@ HOST_BUFFER_OVERRIDES = {
         ("sf_struct_is_ptr: Array[4096, uint32]", "sf_struct_is_ptr: Array[65536, uint32]"),
         ("sf_elem_struct: Array[4096, uint32]", "sf_elem_struct: Array[65536, uint32]"),
         ("sf_type_node: Array[4096, uint32]", "sf_type_node: Array[65536, uint32]"),
+        ("sf_is_vol: Array[4096, uint32]", "sf_is_vol: Array[65536, uint32]"),
         # Kernel-target relocatable-object emission (CAP#3b).
         ("MAX_EXTERNS: uint32 = 1024", "MAX_EXTERNS: uint32 = 16384"),
         ("ext_name_off: Array[1024, uint32]", "ext_name_off: Array[16384, uint32]"),

@@ -60,8 +60,10 @@ from compiler.parser import (
     nd_b,
     nd_c,
     nd_d,
+    nd_tvol,
     nd_next,
     ND_INT_LIT,
+    ND_SIZEOF,
     ND_FLOAT_LIT,
     ND_CHAR_LIT,
     ND_BOOL_LIT,
@@ -156,6 +158,7 @@ from compiler.codegen import (
     glob_offset,
     glob_elem_size,
     glob_is_percpu,
+    glob_is_vol,
     glob_scalar_size,
     glob_is_signed,
     glob_is_float,
@@ -170,6 +173,7 @@ from compiler.codegen import (
     struct_lookup_by_node,
     struct_field_find,
     struct_field_elem,
+    struct_field_vol,
     struct_field_struct,
     struct_field_elem_struct,
     struct_field_type_node,
@@ -286,6 +290,21 @@ sv_argn: Array[65536, uint32]      # operand count
 # so codegen.ad byte output is unchanged.  Read only by the LLVM emitter; no
 # optimizer pass inspects it (the LLVM lane runs no SSA passes).
 sv_as256: Array[65536, uint32]
+# VOLATILE marker (LLVM path only).  Set on an ADDRESS value (always a fresh
+# `addr + 0` BINOP made by ssa_vol_addr, never a shared value): every SVO_LOAD /
+# SVO_STORE whose address operand (sv_a) carries it is emitted by ssa_llvm.ad as
+# `load volatile` / `store volatile`, which LLVM may neither remove, merge,
+# reorder against other volatile accesses, nor widen/narrow.  It is derived from
+# the `volatile T` type qualifier (parser.ad nd_tvol), which is only ever set
+# when the LLVM lane is selected, so this array is all-zero on the native path
+# and codegen.ad byte output is unchanged.
+sv_vol: Array[65536, uint32]
+# Set by ssa_ptr_expr_esz: 1 => the pointer expression it just typed has a
+# volatile pointee (`cast[Ptr[volatile T]](x)` / a call returning one).  Read
+# immediately after the call by ssa_ptr_rvalue_index_addr.
+ssa_ptr_expr_vol: uint32 = 0
+# Per-local: 1 => `p: Ptr[volatile T]` (volatile pointee).
+ssa_ptr_vol: Array[256, uint32]
 
 sv_count: uint32 = 1               # vid 0 reserved as null
 sv_overflow: uint32 = 0
@@ -1072,6 +1091,7 @@ def sv_new(op: uint32) -> uint32:
     sv_arg_head[id] = 0
     sv_argn[id] = 0
     sv_as256[id] = 0
+    sv_vol[id] = 0
     return id
 
 
@@ -1489,6 +1509,8 @@ def ssa_global_load(gi: uint32, bb: uint32) -> uint32:
     addr: uint32 = ssa_globaladdr(gi, bb)
     if addr == 0:
         return 0
+    if glob_is_vol[gi - 1] != 0:
+        sv_vol[addr] = 1                      # `g: volatile T` (fresh GLOBALADDR)
     ld: uint32 = sv_new(SVO_LOAD)
     if ld == 0:
         return 0
@@ -1516,6 +1538,8 @@ def ssa_global_store(gi: uint32, val: uint32, bb: uint32):
     addr: uint32 = ssa_globaladdr(gi, bb)
     if addr == 0:
         return
+    if glob_is_vol[gi - 1] != 0:
+        sv_vol[addr] = 1                      # `g: volatile T` (fresh GLOBALADDR)
     st: uint32 = sv_new(SVO_STORE)
     if st == 0:
         return
@@ -1795,6 +1819,29 @@ def ssa_store_at(addr: uint32, val: uint32, es: uint32):
     ssa_store_at_in(addr, val, es, ssa_cur_bb)
 
 
+# Wrap address value `addr` as a VOLATILE address: a fresh `addr + 0` BINOP in
+# the current block carrying sv_vol (see sv_vol).  A fresh value is used so the
+# marker can never leak onto another, non-volatile use of the same pointer
+# value (e.g. the same address reached through a plain `Ptr[T]`).  LLVM folds
+# the add away.  Returns 0 on arena overflow.
+def ssa_vol_addr(addr: uint32) -> uint32:
+    if addr == 0:
+        return 0
+    zc: uint32 = ssa_const_in(ssa_cur_bb, cast[uint64](0))
+    if zc == 0:
+        return 0
+    va: uint32 = sv_new(SVO_BINOP)
+    if va == 0:
+        return 0
+    sv_aux[va] = BINOP_ADD
+    sv_a[va] = addr
+    sv_b[va] = zc
+    sv_type[va] = SVT_PTR
+    sv_vol[va] = 1
+    bb_append(ssa_cur_bb, va)
+    return va
+
+
 # Emit a sized ELEMENT load that carries a FLOAT element type when `fw` (4/8) is
 # nonzero: the loaded SSA value is typed SVT_F32/F64 so downstream float
 # arithmetic sees a float operand (ssa_val_fw) and the LLVM emitter emits
@@ -1866,6 +1913,8 @@ def ssa_record_ptr_info(nid: uint32, tnode: uint32):
     pointee: uint32 = nd_a[tnode]
     if pointee == 0:
         return
+    if nd_tvol[pointee] != 0:
+        ssa_ptr_vol[nid] = 1                  # `Ptr[volatile T]` local/param
     if nd_kind[pointee] == ND_PTR_TYPE:
         ssa_ptr_esz[nid] = 8
         ssa_ptr_esgn[nid] = 1
@@ -1960,6 +2009,8 @@ def ssa_ptr_index_addr(nid: uint32, idxnode: uint32) -> uint32:
     sv_b[addv] = scaled
     sv_type[addv] = SVT_PTR
     bb_append(ssa_cur_bb, addv)
+    if ssa_ptr_vol[nid] != 0:
+        return ssa_vol_addr(addv)
     return addv
 
 
@@ -2036,6 +2087,9 @@ def ssa_global_ptr_index_addr(gi: uint32, idxnode: uint32, esz: uint32) -> uint3
     sv_b[addv] = scaled
     sv_type[addv] = SVT_PTR
     bb_append(ssa_cur_bb, addv)
+    gpt: uint32 = glob_type_node[gi - 1]
+    if gpt != 0 and nd_a[gpt] != 0 and nd_tvol[nd_a[gpt]] != 0:
+        return ssa_vol_addr(addv)             # global `Ptr[volatile T]`
     return addv
 
 
@@ -2186,6 +2240,7 @@ def ssa_global_arraynd_addr(node: uint32, out_esz: Ptr[uint32],
 def ssa_ptr_expr_esz(node: uint32, out_esgn: Ptr[uint32], out_fw: Ptr[uint32]) -> uint32:
     out_esgn[0] = 0
     out_fw[0] = 0
+    ssa_ptr_expr_vol = 0
     # cast[Ptr[T]](x)[i]: a pointer-CAST rvalue base (LLVM path only).  The cast
     # lowers to a no-op that forwards the operand's pointer value (ssa_lower_expr
     # ND_CAST identity path), so `base + i*elem` indexes it directly; the element
@@ -2199,6 +2254,8 @@ def ssa_ptr_expr_esz(node: uint32, out_esgn: Ptr[uint32], out_fw: Ptr[uint32]) -
         cpointee: uint32 = nd_a[dt]
         if cpointee == 0:
             return 0
+        if nd_tvol[cpointee] != 0:
+            ssa_ptr_expr_vol = 1              # cast[Ptr[volatile T]](x)
         if nd_kind[cpointee] == ND_PTR_TYPE:
             out_esgn[0] = 1
             return 8
@@ -2227,6 +2284,8 @@ def ssa_ptr_expr_esz(node: uint32, out_esgn: Ptr[uint32], out_fw: Ptr[uint32]) -
     pointee: uint32 = nd_a[rt]
     if pointee == 0:
         return 0
+    if nd_tvol[pointee] != 0:
+        ssa_ptr_expr_vol = 1                  # f() -> Ptr[volatile T]
     if nd_kind[pointee] == ND_PTR_TYPE:
         out_esgn[0] = 1
         return 8
@@ -2253,6 +2312,7 @@ def ssa_ptr_rvalue_index_addr(node: uint32, out_esz: Ptr[uint32],
     es: uint32 = ssa_ptr_expr_esz(base, &esgn, &efw)
     if es == 0:
         return 0
+    evol: uint32 = ssa_ptr_expr_vol           # read before any nested lowering
     ptrval: uint32 = ssa_lower_expr(base, ssa_cur_bb)
     if ptrval == 0:
         return 0
@@ -2283,6 +2343,8 @@ def ssa_ptr_rvalue_index_addr(node: uint32, out_esz: Ptr[uint32],
     out_esz[0] = es
     out_esgn[0] = esgn
     out_fw[0] = efw                           # float pointee -> typed float load/store
+    if evol != 0:
+        return ssa_vol_addr(addv)
     return addv
 
 
@@ -2354,6 +2416,17 @@ def ssa_deref_esz(expr: uint32) -> uint32:
     if ssa_islocal[nid] == 0:
         return 0
     return ssa_ptr_esz[nid]
+
+
+# 1 when `*expr` derefs a local/param `Ptr[volatile T]` (expr already passed
+# ssa_deref_esz, so it is a bare local pointer identifier).
+def ssa_deref_vol(expr: uint32) -> uint32:
+    if nd_kind[expr] != ND_IDENT:
+        return 0
+    nid: uint32 = nm_intern(nd_name_off[expr], nd_name_len[expr])
+    if nid >= NM_MAX:
+        return 0
+    return ssa_ptr_vol[nid]
 
 
 def ssa_deref_esgn(expr: uint32) -> uint32:
@@ -2633,6 +2706,8 @@ def ssa_member_field_addr(node: uint32, out_sz: Ptr[uint32], out_sgn: Ptr[uint32
         out_sgn[0] = 2                            # signed sub-8-byte field
     else:
         out_sgn[0] = 1
+    if struct_field_vol(si, nd_name_off[node], nd_name_len[node]) == 1:
+        return ssa_vol_addr(ssa_addr_plus(base, foff))   # `f: volatile T` field
     return ssa_addr_plus(base, foff)
 
 
@@ -2702,6 +2777,8 @@ def ssa_member_ptr_index_addr(member: uint32, idxnode: uint32,
     sv_b[addv] = scaled
     sv_type[addv] = SVT_PTR
     bb_append(ssa_cur_bb, addv)
+    if struct_field_vol(si, nd_name_off[member], nd_name_len[member]) == 2:
+        return ssa_vol_addr(addv)             # `p: Ptr[volatile T]` field
     return addv
 
 
@@ -3745,6 +3822,17 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
         bb_append(ssa_cur_bb, v)
         return v
 
+    # sizeof(Type): a compile-time constant (the parser only builds ND_SIZEOF
+    # on the LLVM lane, so the native path never sees this node here).
+    if k == ND_SIZEOF and ssa_mem_model != 0:
+        szv: uint32 = sv_new(SVO_CONST)
+        if szv == 0:
+            return 0
+        sv_imm[szv] = cast[uint64](type_size_of(nd_a[node]))
+        sv_ast[szv] = node
+        bb_append(ssa_cur_bb, szv)
+        return szv
+
     if k == ND_IDENT:
         nid: uint32 = nm_intern(nd_name_off[node], nd_name_len[node])
         if nid >= NM_MAX:
@@ -3888,6 +3976,10 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
             pv: uint32 = ssa_lower_expr(nd_a[node], ssa_cur_bb)
             if pv == 0:
                 return 0
+            if ssa_deref_vol(nd_a[node]) != 0:
+                pv = ssa_vol_addr(pv)
+                if pv == 0:
+                    return 0
             return ssa_load_at(pv, desz, dsgn)
         vop2: uint32 = 0
         if uop == UNOP_NEG:
@@ -4391,6 +4483,10 @@ def ssa_lower_deref_store(bb: uint32, stmt: uint32, target: uint32) -> uint32:
         pv: uint32 = ssa_lower_expr(nd_a[target], ssa_cur_bb)
         if pv == 0:
             return ssa_cur_bb
+        if ssa_deref_vol(nd_a[target]) != 0:
+            pv = ssa_vol_addr(pv)
+            if pv == 0:
+                return ssa_cur_bb
         cur: uint32 = ssa_load_at(pv, esz, esgn)
         if cur == 0:
             return ssa_cur_bb
@@ -4408,6 +4504,10 @@ def ssa_lower_deref_store(bb: uint32, stmt: uint32, target: uint32) -> uint32:
     pv2: uint32 = ssa_lower_expr(nd_a[target], ssa_cur_bb)
     if pv2 == 0:
         return ssa_cur_bb
+    if ssa_deref_vol(nd_a[target]) != 0:
+        pv2 = ssa_vol_addr(pv2)
+        if pv2 == 0:
+            return ssa_cur_bb
     ssa_store_at_in(pv2, rhsv, esz, ssa_cur_bb)
     return ssa_cur_bb
 
@@ -5266,6 +5366,7 @@ def ssa_build_function(fn: uint32) -> uint32:
         ssa_mem_isarr[i] = 0
         ssa_mem_rowstride[i] = 0
         ssa_ptr_esz[i] = 0
+        ssa_ptr_vol[i] = 0
         ssa_ptr_esgn[i] = 0
         ssa_local_fw[i] = 0
         ssa_local_struct[i] = 0
