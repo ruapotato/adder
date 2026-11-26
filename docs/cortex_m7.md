@@ -52,8 +52,10 @@ used to materialise. A function whose address is taken keeps the `i64` result
 (it returns 0): indirect call sites are typed `i64 (...)`, and a signature
 mismatch through a function pointer is undefined behaviour in LLVM IR. So
 thread entry points, callbacks and anything else reached through `Fn[...]`
-are unchanged. An `extern def` (assembly) is still declared `i64`; a routine
-whose result is not used need not set `r0:r1`.
+are unchanged. An `extern def` (assembly) with an integer, pointer or no
+declared result is still declared `i64`; a routine whose result is not used
+need not set `r0:r1`. (One that declares a float result is declared `double` /
+`float`, see the calling convention below.)
 
 ### String literals are read-only
 
@@ -122,8 +124,17 @@ Rules that follow:
 * **Adder calling assembly** (`extern def f(...)`): the routine receives the
   same layout. A `uint32` parameter still arrives as a zero-extended 64-bit
   pair; a signed `int32` arrives sign-extended.
-* **An extern result is read as 64 bits.** If the result is consumed, the
-  routine must set `r1` (to 0 for a pointer or unsigned value).
+* **An integer or pointer extern result is read as 64 bits.** If the result is
+  consumed, the routine must set `r1` (to 0 for a pointer or unsigned value).
+* **Floats cross an `extern def` like they cross a call between two Adder
+  functions.** `extern def asm_sqrt(x: float64) -> float64` is declared
+  `declare double @asm_sqrt(double)`: the argument arrives in `d0` and the
+  result is read from `d0` (`s0` for `float32`); float parameters use no core
+  register, so in `extern def f(x: float64, n: uint32)` `n` is in `r0:r1`.
+  The same holds on the x86_64 and aarch64 LLVM targets (`xmm0`, `d0`/`s0`).
+  The value passed must already have the parameter's type: a `float32` value
+  is not widened for a `float64` parameter (write the `cast`), as between two
+  Adder functions; `extern "C"` does that conversion for you.
 * **An Adder function cannot be given the C prototype `f(void *, size_t)`** by a
   C caller: C would pass both in `r0`, `r1`. Declare the C side as
   `uint64_t f(uint64_t, uint64_t)`, or go through an assembly shim. This is why
@@ -301,9 +312,6 @@ aggregate copies), but LLVM is entitled to emit them.
 * No operands for inline assembly (see the rules above).
 * A local `Array[N, float64]` is outside the lane's subset (compile error 18);
   use an integer array and a `Ptr[float64]` cast, or a global.
-* A plain `extern def` that returns a float is typed `i64` at its call sites
-  (existing behaviour on every LLVM target, which produces invalid IR as soon
-  as the result is used in arithmetic). Declare such a function `extern "C"`.
 * `__syscallN` is refused. A system-call instruction for a Cortex-M kernel
   (`svc` with arguments in registers) needs its own builtin or an assembly stub.
 * No 32-bit pointer mode; see the HackOS milestone report for measurements.
