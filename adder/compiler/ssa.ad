@@ -142,6 +142,7 @@ from compiler.cfg import (
 # bits are correct regardless of source signedness/width — see ssa_type_scalar_ok
 # and the div/mod/shr/ordered-compare bails below.
 from compiler.codegen import (
+    cg_fail,
     prim_type_size,
     type_float_width,
     type_signedness,
