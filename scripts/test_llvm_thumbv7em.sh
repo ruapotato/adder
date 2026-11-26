@@ -271,5 +271,54 @@ for tg in "" "--target=aarch64"; do
         && ok "the same C signatures on ${tg:-x86_64}" || bad "C ABI on ${tg:-x86_64}"
 done
 
+echo "$TAG (10) plain extern def with float parameters / a float result"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/extern_float.ad "$T/xf.ll" 2>"$T/err" || bad "extern_float.ad: $(cat "$T/err")"
+hasx() { if grep -qxF -- "$2" "$T/xf.ll"; then ok "$1"; else bad "$1: missing '$2'"; fi; }
+hasx "declare: float64 result and parameter are double" 'declare double @asm_sqrt(double)'
+hasx "declare: float32 result and parameter are float" 'declare float @asm_sqrtf(float)'
+hasx "declare: float parameter, integer result" 'declare i64 @asm_scale(double, i64)'
+hasx "declare: mixed parameters" 'declare double @asm_mix(double, float, i64)'
+hasx "declare: an all-integer extern is unchanged" 'declare i64 @asm_int(i64)'
+expect_eq "call: float64 result is a double value" "$(count "$T/xf.ll" xf_twice '= call double @asm_sqrt[(]double %v[0-9]+[)]')" 1
+expect_eq "call: the result feeds float arithmetic directly" "$(count "$T/xf.ll" xf_twice '= fmul double %v[0-9]+, ')" 1
+expect_eq "call: float32 result is a float value" "$(count "$T/xf.ll" xf_single '= call float @asm_sqrtf[(]float %v[0-9]+[)]')" 1
+expect_eq "call: a float result held in a local is returned as double" "$(count "$T/xf.ll" xf_tail '^  ret double %v')" 1
+expect_eq "call: float result compared as a float" "$(count "$T/xf.ll" xf_cmp '= fcmp ogt double ')" 1
+expect_eq "call: integer result of an extern stays i64" "$(count "$T/xf.ll" xf_arg '= call i64 @asm_scale[(]double %v[0-9]+, i64 3[)]')" 1
+expect_eq "no call types a float extern's used result i64" "$(grep -cE '= call i64 @asm_(sqrt|sqrtf|mix)[(]' "$T/xf.ll")" 0
+if "$CLANG" $CF -O2 -c "$T/xf.ll" -o "$T/xf.o" 2>"$T/err"; then
+    ok "extern_float.ll assembles (clang -O2)"
+    "$OBJDUMP" -d --no-show-raw-insn --mattr=+fp-armv8d16 "$T/xf.o" > "$T/xf.dis"
+    expect_eq "Thumb-2 xf_twice: result taken from d0" "$(insns "$T/xf.dis" xf_twice 'vadd.f64.d0, d0, d0')" 1
+    expect_eq "Thumb-2 xf_twice: r0:r1 not involved" "$(insns "$T/xf.dis" xf_twice '[^a-z0-9]r[01][^0-9]')" 0
+    expect_eq "Thumb-2 xf_tail: a tail call, d0 in and d0 out" "$(insns "$T/xf.dis" xf_tail '^ +[0-9a-f]+:')" 1
+    expect_eq "Thumb-2 xf_single: float32 result taken from s0" "$(insns "$T/xf.dis" xf_single 'vadd.f32.s0, s0, s16')" 1
+    expect_eq "Thumb-2 xf_single: r0:r1 not involved" "$(insns "$T/xf.dis" xf_single '[^a-z0-9]r[01][^0-9]')" 0
+    expect_eq "Thumb-2 xf_local: second call takes the first result still in d0" "$(insns "$T/xf.dis" xf_local 'vmov.f64.d8, d0')" 1
+    expect_eq "Thumb-2 xf_cmp: compares d0" "$(insns "$T/xf.dis" xf_cmp 'vcmp.f64.d0, d1')" 1
+    expect_eq "Thumb-2 xf_arg: float64 argument stays in d0 (not moved to r0:r1)" "$(insns "$T/xf.dis" xf_arg 'vmov')" 0
+    expect_eq "Thumb-2 xf_arg: the integer argument is the first core pair" "$(insns "$T/xf.dis" xf_arg 'movs.r0, #0x3')" 1
+    expect_eq "Thumb-2 xf_arg: r2:r3 not used" "$(insns "$T/xf.dis" xf_arg '[^a-z0-9]r[23][^0-9]')" 0
+else
+    bad "clang rejected extern_float.ll: $(head -3 "$T/err")"
+fi
+if "$CLANG" $CF -O0 -c "$T/xf.ll" -o "$T/xf0.o" 2>"$T/err"; then
+    "$OBJDUMP" -d --no-show-raw-insn --mattr=+fp-armv8d16 "$T/xf0.o" > "$T/xf0.dis"
+    expect_eq "Thumb-2 xf_arg at -O0: the same argument registers as at -O2" "$(insns "$T/xf0.dis" xf_arg 'vmov|[^a-z0-9]r[23][^0-9]')$(insns "$T/xf0.dis" xf_arg 'movs.r0, #0x3')" 01
+else
+    bad "clang -O0 rejected extern_float.ll: $(head -3 "$T/err")"
+fi
+for tg in "" "--target=aarch64" "--target=aarch64-bare-metal"; do
+    "$HOST_AC" --backend=llvm $tg tests/thumbv7em/extern_float.ad "$T/xf_o.ll" 2>/dev/null \
+        && grep -qxF 'declare double @asm_sqrt(double)' "$T/xf_o.ll" \
+        && grep -qxF 'declare float @asm_sqrtf(float)' "$T/xf_o.ll" \
+        && grep -qxF 'declare i64 @asm_scale(double, i64)' "$T/xf_o.ll" \
+        && grep -qE '= call double @asm_sqrt[(]double %v[0-9]+[)]' "$T/xf_o.ll" \
+        && ! grep -qE '= call i64 @asm_(sqrt|sqrtf|mix)[(]' "$T/xf_o.ll" \
+        && ok "the same float declarations and calls on ${tg:-x86_64}" || bad "float extern on ${tg:-x86_64}"
+done
+"$HOST_AC" --backend=llvm tests/thumbv7em/extern_float.ad "$T/xf_x86.ll" 2>/dev/null
+if "$CLANG" -Wno-override-module -O2 -c "$T/xf_x86.ll" -o "$T/xf_x86.o" 2>"$T/err"; then ok "x86_64 module assembles"; else bad "clang rejected the x86_64 module: $(head -3 "$T/err")"; fi
+
 if [ $fails -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
 echo "$TAG FAIL ($fails assertion(s))"; exit 1

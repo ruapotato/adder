@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A plain `extern def` (an assembly routine) with float parameters or a float
+# result: the declaration and the call carry the float types, so the values
+# travel in the FP registers (d0/s0 on thumbv7em hard-float), like a call
+# between two Adder functions.
+extern def asm_sqrt(x: float64) -> float64
+extern def asm_sqrtf(x: float32) -> float32
+extern def asm_scale(x: float64, n: uint32) -> uint32
+extern def asm_mix(x: float64, y: float32, n: uint32) -> float64
+extern def asm_poke(x: float64) -> float64
+extern def asm_int(n: uint32) -> uint32
+
+def xf_twice(a: float64) -> float64:
+    return asm_sqrt(a) * 2.0
+
+def xf_tail(a: float64) -> float64:
+    return asm_sqrt(a)
+
+def xf_single(a: float32) -> float32:
+    return asm_sqrtf(a) + a
+
+def xf_local(a: float64) -> float64:
+    t: float64 = asm_sqrt(a)
+    u: float64 = asm_sqrt(t)
+    return t + u
+
+def xf_cmp(a: float64) -> uint32:
+    if asm_sqrt(a) > 1.5:
+        return 1
+    return 0
+
+def xf_toint(a: float64) -> uint32:
+    return cast[uint32](asm_sqrt(a))
+
+def xf_arg(a: float64) -> uint32:
+    return asm_scale(a, 3) + 1
+
+def xf_mix(a: float64, b: float32) -> float64:
+    return asm_mix(a, b, 7) + a
+
+def xf_dropped(a: float64) -> uint32:
+    asm_poke(a)
+    return 7
+
+def xf_plain(n: uint32) -> uint32:
+    return asm_int(n) + 1
