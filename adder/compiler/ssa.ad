@@ -174,6 +174,7 @@ from compiler.codegen import (
     struct_field_find,
     struct_field_elem,
     struct_field_vol,
+    struct_field_float,
     struct_field_struct,
     struct_field_elem_struct,
     struct_field_type_node,
@@ -303,6 +304,10 @@ sv_vol: Array[65536, uint32]
 # volatile pointee (`cast[Ptr[volatile T]](x)` / a call returning one).  Read
 # immediately after the call by ssa_ptr_rvalue_index_addr.
 ssa_ptr_expr_vol: uint32 = 0
+# Set by ssa_member_field_addr: float width (0/4/8) of the scalar field whose
+# address it just produced.  Read immediately after the call by the member
+# load paths so a float32/float64 field loads as `float`/`double` (LLVM path).
+ssa_member_fw: uint32 = 0
 # Per-local: 1 => `p: Ptr[volatile T]` (volatile pointee).
 ssa_ptr_vol: Array[256, uint32]
 
@@ -2691,6 +2696,7 @@ def ssa_addr_plus(base: uint32, off: uint32) -> uint32:
 def ssa_member_field_addr(node: uint32, out_sz: Ptr[uint32], out_sgn: Ptr[uint32]) -> uint32:
     out_sz[0] = 0
     out_sgn[0] = 0
+    ssa_member_fw = 0
     si: uint32 = 0
     base: uint32 = ssa_member_base_addr(nd_a[node], &si)
     if base == 0 or si == 0:
@@ -2701,6 +2707,7 @@ def ssa_member_field_addr(node: uint32, out_sz: Ptr[uint32], out_sgn: Ptr[uint32
     if fsz == SF_NOFIELD:
         ssa_set_bail_at(SBR_MEMORY, 17)
         return 0
+    ssa_member_fw = struct_field_float(si, nd_name_off[node], nd_name_len[node])
     out_sz[0] = fsz
     if fsgn != 0:
         out_sgn[0] = 2                            # signed sub-8-byte field
@@ -2792,7 +2799,10 @@ def ssa_lower_member(node: uint32) -> uint32:
         return 0
     if msz == 0:
         return addr                              # array/aggregate field -> address
-    return ssa_load_at(addr, msz, msgn)
+    # A float32/float64 field loads as a typed float (ssa_load_elem only stamps
+    # the type on the LLVM path).  Without this the load was an i64 fed to
+    # fadd/fmul -> invalid IR.
+    return ssa_load_elem(addr, msz, msgn, ssa_member_fw)
 
 
 # `container_of(ptr, Type, field)` — Linux's list_for_each_entry adjustment:
@@ -4418,7 +4428,7 @@ def ssa_lower_member_store(bb: uint32, stmt: uint32, target: uint32) -> uint32:
         return ssa_cur_bb
     aug: uint32 = nd_aux[stmt]
     if aug != 0:
-        cur: uint32 = ssa_load_at(addr, msz, msgn)
+        cur: uint32 = ssa_load_elem(addr, msz, msgn, ssa_member_fw)
         if cur == 0:
             return ssa_cur_bb
         rhs: uint32 = ssa_lower_expr(nd_b[stmt], ssa_cur_bb)

@@ -217,6 +217,7 @@ HOST_BUFFER_OVERRIDES = {
         ("sf_elem_struct: Array[4096, uint32]", "sf_elem_struct: Array[65536, uint32]"),
         ("sf_type_node: Array[4096, uint32]", "sf_type_node: Array[65536, uint32]"),
         ("sf_is_vol: Array[4096, uint32]", "sf_is_vol: Array[65536, uint32]"),
+        ("sf_float: Array[4096, uint32]", "sf_float: Array[65536, uint32]"),
         # Kernel-target relocatable-object emission (CAP#3b).
         ("MAX_EXTERNS: uint32 = 1024", "MAX_EXTERNS: uint32 = 16384"),
         ("ext_name_off: Array[1024, uint32]", "ext_name_off: Array[16384, uint32]"),

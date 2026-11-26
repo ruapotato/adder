@@ -1529,6 +1529,9 @@ sf_type_node: Array[4096, uint32]
 # 1 => the field was declared `volatile T` (LLVM lane only; see parser.ad
 # nd_tvol); 2 => a `Ptr[volatile T]` field (its POINTEE is volatile).
 sf_is_vol: Array[4096, uint32]
+# Float width (0/4/8) of a float32/float64 scalar field.  Read by the LLVM
+# lane (ssa.ad ssa_lower_member) to type the field load as float/double.
+sf_float: Array[4096, uint32]
 sf_count: uint32 = 0
 
 # -----------------------------------------------------------------------
@@ -13499,6 +13502,20 @@ def struct_field_elem(sidx1: uint32, name_off: uint32, name_len: uint32, out_sig
     return 0
 
 
+# Float width (0/4/8) of scalar field [name_off,len) of struct sidx1.
+def struct_field_float(sidx1: uint32, name_off: uint32, name_len: uint32) -> uint32:
+    si: uint32 = sidx1 - 1
+    base: uint32 = st_field_base[si]
+    n: uint32 = st_nfields[si]
+    i: uint32 = 0
+    while i < n:
+        idx: uint32 = base + i
+        if name_match(sf_name_off[idx], sf_name_len[idx], name_off, name_len) != 0:
+            return sf_float[idx]
+        i = i + 1
+    return 0
+
+
 # Volatile class of field [name_off,len) of struct sidx1: 0 = plain, 1 = the
 # field itself is `volatile T`, 2 = a `Ptr[volatile T]` field (volatile
 # pointee).  Always 0 outside the LLVM lane (see parser.ad nd_tvol).
@@ -13921,6 +13938,7 @@ def layout_emit_field(fld: uint32):
     elif nd_kind[tnode] == ND_PTR_TYPE and nd_a[tnode] != 0 and nd_tvol[nd_a[tnode]] != 0:
         fvol = 2
     sf_is_vol[sf_count] = fvol
+    sf_float[sf_count] = type_float_width(tnode)
     sf_count = sf_count + 1
     cg_layout_offset = cg_layout_offset + type_size_of(tnode)
 
