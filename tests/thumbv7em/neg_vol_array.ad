@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Array[N, volatile T]: element accesses would not be volatile: compile error 20.
+regs: Array[4, volatile uint32]
+
+def main() -> int32:
+    regs[0] = 1
+    return cast[int32](regs[0])

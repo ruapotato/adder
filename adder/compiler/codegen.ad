@@ -897,6 +897,10 @@ def cg_err_text() -> Ptr[char]:
         return "function uses a construct outside the LLVM-lane subset and this target has no fallback backend"
     if cg_err_reason == 17:
         return "Percpu[T] access is not available on the bare-metal thumbv7em target"
+    if cg_err_reason == 19:
+        return "`volatile` on a local variable or parameter has no effect (it is an SSA value); use a global or a Ptr[volatile T]"
+    if cg_err_reason == 20:
+        return "Array[N, volatile T] is not supported (element accesses would not be volatile); index a Ptr[volatile T] instead"
     return "unknown"
 
 

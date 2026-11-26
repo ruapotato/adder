@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A volatile LOCAL cannot be honoured (it is an SSA value): compile error 19.
+def main() -> int32:
+    x: volatile uint32 = 1
+    x = x + 1
+    return cast[int32](x)

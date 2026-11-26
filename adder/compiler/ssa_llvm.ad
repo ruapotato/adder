@@ -2034,6 +2034,11 @@ def llvm_emit_program(prog: uint32):
     check_program_accepted(prog)
     if cg_err != 0:
         return
+    # `Array[N, volatile T]`: element accesses are not lowered as volatile, so
+    # accepting the type would be a silent trap.  Reject it (all LLVM targets).
+    if p_vol_array != 0:
+        cg_fail(20, p_vol_array)
+        return
 
     if cg_llvm_target == LLT_THUMBV7EM:
         # A 32-bit target MUST state its datalayout: without one LLVM assumes

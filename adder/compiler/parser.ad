@@ -335,6 +335,10 @@ nd_line: Array[65536, uint32]
 # and this array stays all-zero.
 nd_tvol: Array[65536, uint32]
 p_llvm_lane: uint32 = 0
+# First `Array[N, volatile T]` type node seen on the LLVM lane (0 = none).
+# Element accesses of such an array are not volatile, so the LLVM emitter
+# refuses the program (ssa_llvm.ad, error 20) instead of dropping the qualifier.
+p_vol_array: uint32 = 0
 
 nd_count: uint32 = 1   # node id 0 reserved as null
 
@@ -352,6 +356,7 @@ def parser_init():
     p_pos = 0
     p_err = 0
     p_err_line = 0
+    p_vol_array = 0
 
 
 def node_new(kind: uint32) -> uint32:
@@ -618,6 +623,8 @@ def parse_type() -> uint32:
         nd_line[id] = line
         nd_num[id] = sz
         nd_a[id] = et
+        if p_llvm_lane != 0 and et != 0 and nd_tvol[et] != 0 and p_vol_array == 0:
+            p_vol_array = id
         return id
 
     # Primitive type keywords -> ND_TYPE with name held in aux code.

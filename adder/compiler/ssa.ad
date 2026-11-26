@@ -4890,6 +4890,11 @@ def ssa_lower_stmt(bb: uint32, stmt: uint32) -> uint32:
         return bb
 
     if k == ND_VAR_DECL:
+        # `x: volatile T` as a LOCAL: a local is an SSA value (or an alloca
+        # LLVM promotes), so the qualifier could not be honoured.  nd_tvol is
+        # only ever set on the LLVM lane; refuse instead of ignoring it.
+        if nd_a[stmt] != 0 and nd_tvol[nd_a[stmt]] != 0:
+            cg_fail(19, stmt)
         nid: uint32 = ssa_intern_local(nd_name_off[stmt], nd_name_len[stmt], nd_a[stmt])
         if nid >= NM_MAX:
             return bb
@@ -5404,6 +5409,8 @@ def ssa_build_function(fn: uint32) -> uint32:
             if pidx >= 6 and ssa_mm_arity() == 0:
                 ssa_set_bail_at(SBR_MANYARGS, 79)
                 return 0
+            if nd_a[p] != 0 and nd_tvol[nd_a[p]] != 0:
+                cg_fail(19, p)            # volatile parameter: see ND_VAR_DECL
             nid: uint32 = ssa_intern_local(nd_name_off[p], nd_name_len[p], nd_a[p])
             if nid >= NM_MAX:
                 return 0

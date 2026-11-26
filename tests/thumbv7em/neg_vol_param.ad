@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A volatile PARAMETER cannot be honoured either: compile error 19.
+def f(x: volatile uint32) -> uint32:
+    return x + 1
+
+def main() -> int32:
+    return cast[int32](f(1))
