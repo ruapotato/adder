@@ -164,5 +164,59 @@ echo "$TAG (6) volatile also holds on the x86_64 LLVM lane"
 "$HOST_AC" --backend=llvm tests/thumbv7em/volatile.ad "$T/vol_x86.ll" 2>/dev/null || bad "volatile.ad x86_64 emit"
 expect_eq "x86_64 vol_cast_rmw3 volatile loads/stores" "$(v vol_x86.ll vol_cast_rmw3)" "3/3"
 
+echo "$TAG (7) volatile forms that cannot be honoured are errors on every LLVM target"
+for f in neg_vol_local neg_vol_param neg_vol_array; do
+    for tg in "--target=$TRIPLE" "" "--target=aarch64"; do
+        rm -f "$T/negv.ll"
+        "$HOST_AC" --backend=llvm $tg "tests/thumbv7em/$f.ad" "$T/negv.ll" 2>"$T/err"; rc=$?
+        if [ $rc -ne 0 ] && [ ! -e "$T/negv.ll" ] && grep -q "volatile" "$T/err"; then
+            ok "$f ${tg:-x86_64}: rejected"
+        else
+            bad "$f ${tg:-x86_64}: exit $rc, stderr: $(cat "$T/err")"
+        fi
+    done
+done
+
+echo "$TAG (8) void results, read-only string literals, size attributes"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/voidret.ad "$T/void.ll" 2>"$T/err" || bad "voidret.ad: $(cat "$T/err")"
+expect_eq "bump is define void" "$(grep -c '^define void @bump(i64 %v[0-9]*) ' "$T/void.ll")" 1
+expect_eq "bump_early is define void" "$(grep -c '^define void @bump_early(' "$T/void.ll")" 1
+expect_eq "address-taken function keeps i64" "$(grep -c '^define i64 @addr_taken(' "$T/void.ll")" 1
+expect_eq "typed function keeps i64" "$(grep -c '^define i64 @typed(' "$T/void.ll")" 1
+expect_eq "ret void count in bump_early" "$(count "$T/void.ll" bump_early '^  ret void$')" 2
+expect_eq "no ret i64 in bump_early" "$(count "$T/void.ll" bump_early '^  ret i64')" 0
+expect_eq "main calls bump as void" "$(count "$T/void.ll" main '^  call void @bump[(]')" 1
+expect_eq "main calls addr_taken as i64" "$(count "$T/void.ll" main '= call i64 @addr_taken[(]')" 1
+expect_eq "string literals are internal constant" "$(grep -c '^@\.Lstr.* = internal constant \[' "$T/void.ll")" 2
+expect_eq "no writable string literal" "$(grep -c '^@\.Lstr.* = internal global' "$T/void.ll")" 0
+expect_eq "named global stays writable" "$(grep -c '^@counter = dso_local global' "$T/void.ll")" 1
+if "$CLANG" $CF -O2 -ffunction-sections -fdata-sections -c "$T/void.ll" -o "$T/void.o" 2>"$T/err"; then
+    ok "voidret.ll assembles"
+    "$OBJDUMP" -h "$T/void.o" > "$T/void.sec"
+    expect_eq "literals land in .rodata" "$(grep -c '\.rodata' "$T/void.sec")" 2
+    "$OBJDUMP" -d --no-show-raw-insn "$T/void.o" > "$T/void.dis"
+    # a void function does not materialise a 64-bit zero result
+    expect_eq "bump: no result zeroing (movs r0/r1, #0)" "$(insns "$T/void.dis" bump 'movs\tr[01], #0')" 0
+else
+    bad "clang rejected voidret.ll: $(head -3 "$T/err")"
+fi
+"$HOST_AC" --backend=llvm tests/thumbv7em/voidret.ad "$T/void_x86.ll" 2>/dev/null
+expect_eq "x86_64: no void defines" "$(grep -c '^define void' "$T/void_x86.ll")" 0
+expect_eq "x86_64: literals stay internal global" "$(grep -c '^@\.Lstr.* = internal global' "$T/void_x86.ll")" 2
+expect_eq "default: no optsize attribute" "$(grep -c 'optsize' "$T/void.ll")" 0
+"$HOST_AC" --backend=llvm --target=$TRIPLE --llvm-optsize tests/thumbv7em/voidret.ad "$T/os.ll" 2>/dev/null
+nfn="$(grep -c '^define ' "$T/os.ll")"
+expect_eq "--llvm-optsize: every define has optsize" "$(grep -c '^define .* optsize {$' "$T/os.ll")" "$nfn"
+expect_eq "--llvm-optsize: no minsize" "$(grep -c 'minsize' "$T/os.ll")" 0
+"$HOST_AC" --backend=llvm --target=$TRIPLE --llvm-minsize tests/thumbv7em/voidret.ad "$T/oz.ll" 2>/dev/null
+expect_eq "--llvm-minsize: every define has minsize optsize" "$(grep -c '^define .* minsize optsize {$' "$T/oz.ll")" "$nfn"
+"$HOST_AC" --backend=llvm --llvm-optsize tests/thumbv7em/voidret.ad "$T/os_x86.ll" 2>/dev/null
+expect_eq "--llvm-optsize on x86_64" "$(grep -c '^define .* noredzone optsize {$' "$T/os_x86.ll")" "$nfn"
+if "$CLANG" $CF -O2 -c "$T/oz.ll" -o "$T/oz.o" 2>/dev/null && "$CLANG" $CF -O2 -c "$T/os.ll" -o "$T/os.o" 2>/dev/null; then
+    ok "optsize/minsize modules assemble"
+else
+    bad "optsize/minsize modules rejected by clang"
+fi
+
 if [ $fails -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
 echo "$TAG FAIL ($fails assertion(s))"; exit 1
