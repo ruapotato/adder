@@ -819,11 +819,25 @@ def ssa_callee_ret_fw(off: uint32, len_: uint32) -> uint32:
         if nd_kind[cur] == ND_FUNCTION:
             if ssa_name_bytes_eq(nd_name_off[cur], nd_name_len[cur], off, len_) != 0:
                 return type_float_width(nd_b[cur])
-        elif nd_kind[cur] == ND_EXTERN and p_cabi_n != 0 and p_cabi_has(cur) != 0:
-            # an `extern "C"` function: its declared result type is honoured
-            # (a plain `extern def` keeps the i64 result model)
+        elif nd_kind[cur] == ND_EXTERN:
+            # an `extern def` (plain or "C"): a declared float result is
+            # honoured -- the routine returns it in the FP result register.
+            # (An integer result of a plain extern keeps the i64 model.)
             if ssa_name_bytes_eq(nd_name_off[cur], nd_name_len[cur], off, len_) != 0:
                 return type_float_width(nd_b[cur])
+        cur = nd_next[cur]
+    return 0
+
+
+# The `extern def` declaration node for a function name, or 0.  The LLVM
+# emitter types the `declare` of an extern with float parameters or a float
+# result from it, so the declaration agrees with the call sites.
+def ssa_extern_decl(off: uint32, len_: uint32) -> uint32:
+    cur: uint32 = ssa_prog_decls
+    while cur != 0:
+        if nd_kind[cur] == ND_EXTERN:
+            if ssa_name_bytes_eq(nd_name_off[cur], nd_name_len[cur], off, len_) != 0:
+                return cur
         cur = nd_next[cur]
     return 0
 

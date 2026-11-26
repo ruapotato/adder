@@ -131,6 +131,7 @@ from compiler.ssa import (
     SVO_INLINEASM,
     SVO_SYSCALL,
     SVO_FUNCADDR,
+    ssa_extern_decl,
 )
 
 from compiler.cfg import (
@@ -1287,6 +1288,16 @@ def llvm_put_cabi_signature(decl: uint32, with_names: uint32):
     ll_putc(41)                           # ')'
 
 
+# LLVM type of a float width: 8 -> double, 4 -> float, 0 -> the i64 slot.
+def ll_put_fw_ty(fw: uint32):
+    if fw == 8:
+        ll_puts("double")
+    elif fw == 4:
+        ll_puts("float")
+    else:
+        ll_puts("i64")
+
+
 # =======================================================================
 # defined / called name sets
 # =======================================================================
@@ -1450,14 +1461,28 @@ def llvm_emit_declares():
             llvm_put_cabi_signature(cdecl, 0)
             ll_putc(10)
         elif llvm_name_in_defined(ce_off[i], ce_len[i]) == 0 and glob_lookup(ce_off[i], ce_len[i]) == 0:
-            ll_puts("declare i64 @")
+            # A plain `extern def`: a float result and float parameters are
+            # declared as such (double/float), exactly as the call sites type
+            # them; everything else is the i64 slot.  An all-i64 declaration
+            # of a function called with a double lets LLVM rewrite the call to
+            # pass the double in integer registers.
+            xd: uint32 = ssa_extern_decl(ce_off[i], ce_len[i])
+            xfw: uint32 = 0
+            if xd != 0:
+                xfw = type_float_width(nd_b[xd])
+            ll_puts("declare ")
+            ll_put_fw_ty(xfw)
+            ll_puts(" @")
             ll_put_name(ce_off[i], ce_len[i])
             ll_putc(40)                    # '('
             j: uint32 = 0
             while j < ce_argc[i]:
                 if j > 0:
                     ll_puts(", ")
-                ll_puts("i64")
+                xfw = 0
+                if xd != 0:
+                    xfw = type_float_width(llvm_param_type(xd, j))
+                ll_put_fw_ty(xfw)
                 j = j + 1
             ll_puts(")\n")
         i = i + 1
