@@ -807,6 +807,19 @@ def ll_put_volatile(addr_v: uint32):
         ll_puts("volatile ")
 
 
+# 1 when integer value `s` is known to be the sign-/zero-extension (sv_c != 0
+# => sign) of a value at most 4 bytes wide: an SVO_TRUNC (narrowing cast /
+# narrow-local write) or a non-float sub-word SVO_LOAD.  See SVO_I2F.
+def ll_i2f_narrow_src(s: uint32) -> uint32:
+    if s == 0:
+        return 0
+    if sv_op[s] == SVO_TRUNC and sv_aux[s] <= 4:
+        return 1
+    if sv_op[s] == SVO_LOAD and sv_aux[s] <= 4 and llvm_is_float(s) == 0 and llvm_is_i1(s) == 0:
+        return 1
+    return 0
+
+
 # Print "0x" + 16 UPPERCASE hex digits of `v` — LLVM's textual form for an
 # exact IEEE-754 double constant (a float64 literal's 64-bit bit pattern).
 def ll_put_hex64(v: uint64):
@@ -1300,6 +1313,33 @@ def llvm_emit_value(v: uint32):
         return
 
     if op == SVO_I2F:
+        # thumbv7em: a 64-bit integer -> float conversion is a LIBRARY CALL
+        # (__aeabi_l2d / __aeabi_ul2d), while a 32-bit one is a single FPU
+        # instruction (vcvt).  Every Adder integer is an i64 value, so without
+        # help even `cast[float64](some_uint32)` would be a call — LLVM does not
+        # narrow it.  When the operand is provably a sign-/zero-extended value
+        # of at most 4 bytes (a narrowing cast / narrow local, or a sub-word
+        # load) convert from i32 instead: sext source -> sitofp i32, zext source
+        # -> uitofp i32 (equal to the signed i64 conversion, the value being
+        # non-negative).  Other targets keep the i64 form (byte-identical).
+        if cg_llvm_target == LLT_THUMBV7EM and ll_i2f_narrow_src(sv_a[v]) != 0:
+            nsrc: uint32 = sv_a[v]
+            nt32: uint32 = ll_new_tmp()
+            ll_puts("  ")
+            ll_put_tmp(nt32)
+            ll_puts(" = trunc i64 ")
+            ll_put_operand(nsrc)
+            ll_puts(" to i32\n")
+            ll_put_result(v)
+            if sv_c[nsrc] != 0:
+                ll_puts("sitofp i32 ")
+            else:
+                ll_puts("uitofp i32 ")
+            ll_put_tmp(nt32)
+            ll_puts(" to ")
+            ll_put_vty(v)
+            ll_putc(10)
+            return
         i2ft: uint32 = ll_coerce_i64(sv_a[v])
         ll_put_result(v)
         if sv_c[v] != 0:
