@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# scripts/test_llvm_thumbv7em.sh — regression test for the LLVM lane's
+# thumbv7em-none-eabihf (ARM Cortex-M7, bare metal) target and for `volatile`.
+#
+# Needs: a bootstrapped build/cutover/host_ac.elf (bootstrapped here if
+# missing) and a clang with the ARM backend.  No emulator, no linker: it
+# inspects the emitted LLVM IR, the IR after clang -O2, and the disassembly.
+# Running code is covered by the firmware's own `make test` under QEMU.
+#
+# Exit 0 = all assertions hold; 1 = a failure; 77 = skipped (no ARM clang).
+set -uo pipefail
+PROJ_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJ_ROOT"
+TAG="[llvm-thumbv7em]"
+CLANG="${BENCH_CLANG:-}"
+if [ -z "$CLANG" ]; then
+    if command -v clang-19 >/dev/null 2>&1; then CLANG=clang-19; else CLANG=clang; fi
+fi
+OBJDUMP="${OBJDUMP:-llvm-objdump}"
+command -v "$OBJDUMP" >/dev/null 2>&1 || OBJDUMP=llvm-objdump-19
+HOST_AC="${ADDER_HOST_AC:-build/cutover/host_ac.elf}"
+if [ ! -x "$HOST_AC" ]; then
+    # shellcheck disable=SC1091
+    source scripts/_adder_cc.sh && adder_cc_bootstrap >/dev/null || { echo "$TAG FAIL: bootstrap"; exit 1; }
+fi
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+TRIPLE=thumbv7em-none-eabihf
+CF="--target=$TRIPLE -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -ffreestanding -Wno-override-module"
+if ! echo 'void f(void){}' | "$CLANG" $CF -x c -c - -o "$T/probe.o" 2>/dev/null; then
+    echo "$TAG SKIP: $CLANG cannot target $TRIPLE"; exit 77
+fi
+
+fails=0
+ok()   { echo "$TAG   ok: $1"; }
+bad()  { echo "$TAG   FAIL: $1"; fails=$((fails+1)); }
+expect_eq() { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1: got '$2', want '$3'"; fi; }
+
+# count <file.ll> <function> <regex>: lines matching regex inside @function.
+count() {
+    awk -v fn="$2" -v rx="$3" '
+        /^define / { infn = (index($0, "@" fn "(") > 0) }
+        infn && $0 ~ rx { n++ }
+        /^}/ { infn = 0 }
+        END { print n + 0 }' "$1"
+}
+# insns <file.dis> <function> <regex>: instructions matching regex in <function>.
+insns() {
+    awk -v fn="<$2>:" -v rx="$3" '
+        /^[0-9a-f]+ <.*>:$/ { infn = ($2 == fn) }
+        infn && $0 ~ rx { n++ }
+        END { print n + 0 }' "$1"
+}
+
+echo "$TAG (1) target selection"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/abi.ad "$T/abi.ll" 2>"$T/err" \
+    || { bad "abi.ad does not compile for $TRIPLE: $(cat "$T/err")"; }
+expect_eq "triple line" "$(grep -c '^target triple = "thumbv7em-none-eabihf"$' "$T/abi.ll")" 1
+expect_eq "datalayout line" "$(grep -c '^target datalayout = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"$' "$T/abi.ll")" 1
+"$HOST_AC" --backend=llvm --target=cortex-m7 tests/thumbv7em/abi.ad "$T/abi2.ll" 2>/dev/null
+if cmp -s "$T/abi.ll" "$T/abi2.ll"; then ok "--target=cortex-m7 is an alias"; else bad "--target=cortex-m7 differs"; fi
+for badt in riscv64 thumbv7em thumbv7em-none-eabihfx armv7 x86_64 ""; do
+    rm -f "$T/bad.ll"
+    "$HOST_AC" --backend=llvm "--target=$badt" tests/thumbv7em/abi.ad "$T/bad.ll" 2>"$T/err"; rc=$?
+    if [ $rc -ne 0 ] && [ ! -e "$T/bad.ll" ] && grep -q "unknown target" "$T/err"; then
+        ok "--target=$badt rejected (exit $rc, no output file)"
+    else
+        bad "--target=$badt was not rejected (exit $rc)"
+    fi
+done
+rm -f "$T/bad.elf"
+"$HOST_AC" --target=$TRIPLE tests/thumbv7em/abi.ad "$T/bad.elf" 2>"$T/err"; rc=$?
+if [ $rc -ne 0 ] && [ ! -e "$T/bad.elf" ]; then ok "thumbv7em without --backend=llvm rejected"; else bad "thumbv7em on the native lane accepted"; fi
+# The two existing LLVM targets keep their header exactly (no datalayout).
+"$HOST_AC" --backend=llvm tests/thumbv7em/abi.ad "$T/x86.ll" 2>/dev/null
+expect_eq "x86_64 header" "$(head -1 "$T/x86.ll")" 'target triple = "x86_64-pc-linux-gnu"'
+"$HOST_AC" --backend=llvm --target=aarch64 tests/thumbv7em/abi.ad "$T/a64.ll" 2>/dev/null
+expect_eq "aarch64 header" "$(head -1 "$T/a64.ll")" 'target triple = "aarch64-unknown-linux-gnu"'
+expect_eq "x86_64/aarch64 emit no datalayout" "$(cat "$T/x86.ll" "$T/a64.ll" | grep -c datalayout)" 0
+expect_eq "x86_64 globals stay align 1" "$(grep -c '^@g_.*align 1$' "$T/x86.ll")" 7
+
+echo "$TAG (2) constructs that must be compile errors on bare metal"
+for neg in "neg_syscall:__syscallN" "neg_percpu:Percpu" "neg_bail:outside the LLVM-lane subset"; do
+    f="${neg%%:*}"; msg="${neg#*:}"
+    rm -f "$T/neg.ll"
+    "$HOST_AC" --backend=llvm --target=$TRIPLE "tests/thumbv7em/$f.ad" "$T/neg.ll" 2>"$T/err"; rc=$?
+    if [ $rc -ne 0 ] && [ ! -e "$T/neg.ll" ] && grep -q -- "$msg" "$T/err"; then
+        ok "$f: $(sed 's/^\[host_ac\] //' "$T/err")"
+    else
+        bad "$f: exit $rc, stderr: $(cat "$T/err")"
+    fi
+    "$HOST_AC" --backend=llvm "tests/thumbv7em/$f.ad" "$T/neg_x86.ll" 2>/dev/null \
+        && ok "$f: still accepted for x86_64" || bad "$f: x86_64 lane now rejects it"
+done
+
+echo "$TAG (3) 32-bit correctness of the emitted module"
+expect_eq "u8 global align"  "$(grep -c '^@g_u8 = .*\[1 x i8\].*align 1$' "$T/abi.ll")" 1
+expect_eq "u16 global align" "$(grep -c '^@g_u16 = .*\[2 x i8\].*align 2$' "$T/abi.ll")" 1
+expect_eq "u32 global align" "$(grep -c '^@g_u32 = .*\[4 x i8\].*align 4$' "$T/abi.ll")" 1
+expect_eq "u64 global align" "$(grep -c '^@g_u64 = .*\[8 x i8\].*align 8$' "$T/abi.ll")" 1
+expect_eq "f64 global align" "$(grep -c '^@g_f64 = .*\[8 x i8\].*align 8$' "$T/abi.ll")" 1
+expect_eq "struct global is 24 bytes, align 8" "$(grep -c '^@g_pair = .*\[24 x i8\].*align 8$' "$T/abi.ll")" 1
+expect_eq "every alloca is aligned" "$(grep -c 'alloca \[[0-9]* x i8\]$' "$T/abi.ll")" 0
+expect_eq "every define is nounwind no-builtins" "$(grep '^define ' "$T/abi.ll" | grep -vc 'noredzone nounwind "no-builtins" {$')" 0
+expect_eq "extern keeps i64 slots" "$(grep -c '^declare i64 @ext3(i64, i64, i64)$' "$T/abi.ll")" 1
+expect_eq "inline asm clobber list" "$(grep -c 'asm sideeffect "cpsid i", "~{r0},~{r1},~{r2},~{r3},~{r12},~{lr},~{memory},~{cc}"()' "$T/abi.ll")" 1
+expect_eq "u32 -> f64 converts from i32" "$(count "$T/abi.ll" u32_to_f64 'uitofp i32')" 1
+expect_eq "i32 -> f64 converts from i32" "$(count "$T/abi.ll" i32_to_f64 'sitofp i32')" 1
+expect_eq "u64 -> f64 stays i64" "$(count "$T/abi.ll" u64_to_f64 'sitofp i64')" 1
+expect_eq "float struct field loads as double" "$(count "$T/abi.ll" pair_weight 'load double')" 2
+if "$CLANG" $CF -O2 -c "$T/abi.ll" -o "$T/abi.o" 2>"$T/err"; then ok "clang -O2 accepts the module"; else bad "clang rejects abi.ll: $(head -3 "$T/err")"; fi
+"$OBJDUMP" -d --mcpu=cortex-m7 --no-show-raw-insn "$T/abi.o" > "$T/abi.dis"
+"$OBJDUMP" -r "$T/abi.o" > "$T/abi.rel"
+expect_eq "u32 -> f64 is one vcvt, no libcall" "$(insns "$T/abi.dis" u32_to_f64 'vcvt')/$(insns "$T/abi.dis" u32_to_f64 '\tbl?\t.*aeabi')" "1/0"
+expect_eq "copy loop is not turned into memcpy" "$(grep -c 'memcpy' "$T/abi.rel")" 0
+expect_eq "no unwind tables requested" "$(grep -c 'aeabi_unwind' "$T/abi.rel")" 0
+for m in 'cpsid i' 'cpsie i' 'wfi' 'svc\t#0x7' 'bkpt\t#0x1' 'mrs\tr0, primask' 'msr\tbasepri, r0' 'mrs\tr1, control' 'isb'; do
+    expect_eq "asm_forms contains $(printf '%b' "$m" | tr '\t' ' ')" "$(insns "$T/abi.dis" asm_forms "$m")" 1
+done
+# hard-float ABI: the double result of u32_to_f64 is produced in d0.
+expect_eq "float result returned in d0 (hard-float)" "$(insns "$T/abi.dis" u32_to_f64 'd0')" 1
+
+echo "$TAG (4) volatile: emitted IR"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/volatile.ad "$T/vol.ll" 2>"$T/err" \
+    || bad "volatile.ad does not compile: $(cat "$T/err")"
+v() { echo "$(count "$T/$1" "$2" 'load volatile')/$(count "$T/$1" "$2" 'store volatile')"; }
+expect_eq "vol_cast_rmw3 volatile loads/stores"   "$(v vol.ll vol_cast_rmw3)" "3/3"
+expect_eq "plain_cast_rmw3 volatile loads/stores" "$(v vol.ll plain_cast_rmw3)" "0/0"
+expect_eq "vol_local_ptr volatile loads/stores"   "$(v vol.ll vol_local_ptr)" "3/3"
+expect_eq "vol_deref volatile loads/stores"       "$(v vol.ll vol_deref)" "2/2"
+expect_eq "vol_global volatile loads/stores"      "$(v vol.ll vol_global)" "2/2"
+expect_eq "vol_field volatile loads/stores"       "$(v vol.ll vol_field)" "4/2"
+expect_eq "vol_gptr volatile loads/stores"        "$(v vol.ll vol_gptr)" "2/2"
+expect_eq "volatile accesses keep the declared width" "$(grep -c 'volatile i64' "$T/vol.ll")" 0
+expect_eq "sizeof(Regs)*100 + sizeof(volatile uint32)" "$(count "$T/vol.ll" sizes 'trunc i64 16 to i32')/$(count "$T/vol.ll" sizes 'trunc i64 4 to i32')" "1/1"
+
+echo "$TAG (5) volatile: after clang -O2 (optimised IR and Thumb-2 disassembly)"
+"$CLANG" $CF -O2 -S -emit-llvm "$T/vol.ll" -o "$T/vol.opt.ll" 2>"$T/err" || bad "clang -O2 -emit-llvm: $(head -3 "$T/err")"
+"$CLANG" $CF -O2 -c "$T/vol.ll" -o "$T/vol.o" 2>"$T/err" || bad "clang -O2 -c: $(head -3 "$T/err")"
+"$OBJDUMP" -d --mcpu=cortex-m7 --no-show-raw-insn "$T/vol.o" > "$T/vol.dis"
+a() { echo "$(count "$T/vol.opt.ll" "$1" ' load ')/$(count "$T/vol.opt.ll" "$1" ' store ')"; }
+expect_eq "-O2 vol_cast_rmw3 loads/stores (all kept)"  "$(a vol_cast_rmw3)" "3/3"
+expect_eq "-O2 plain_cast_rmw3 loads/stores (merged)"   "$(a plain_cast_rmw3)" "1/1"
+expect_eq "-O2 vol_local_ptr loads/stores (all kept)"   "$(a vol_local_ptr)" "3/3"
+expect_eq "-O2 plain_local_ptr loads/stores (merged)"   "$(a plain_local_ptr)" "2/2"
+expect_eq "-O2 vol_deref loads/stores"                  "$(a vol_deref)" "2/2"
+expect_eq "-O2 vol_global loads/stores (all kept)"      "$(a vol_global)" "2/2"
+expect_eq "-O2 plain_global loads/stores (merged)"      "$(a plain_global)" "1/1"
+expect_eq "-O2 vol_gptr volatile loads/stores"          "$(count "$T/vol.opt.ll" vol_gptr 'load volatile')/$(count "$T/vol.opt.ll" vol_gptr 'store volatile')" "2/2"
+expect_eq "-O2 vol_field volatile loads/stores"         "$(count "$T/vol.opt.ll" vol_field 'load volatile')/$(count "$T/vol.opt.ll" vol_field 'store volatile')" "4/2"
+expect_eq "-O2 vol_field plain stores (merged)"         "$(count "$T/vol.opt.ll" vol_field 'store i32 2')/$(count "$T/vol.opt.ll" vol_field 'store i32 1')" "1/0"
+# The machine code: 3 word loads and 3 word stores of the register survive,
+# against 1 + 1 for the plain twin; and the poll loop re-reads inside the loop.
+expect_eq "Thumb-2 vol_cast_rmw3 ldr/str"   "$(insns "$T/vol.dis" vol_cast_rmw3 '\tldr\t')/$(insns "$T/vol.dis" vol_cast_rmw3 '\tstr\t')" "3/3"
+expect_eq "Thumb-2 plain_cast_rmw3 ldr/str" "$(insns "$T/vol.dis" plain_cast_rmw3 '\tldr\t')/$(insns "$T/vol.dis" plain_cast_rmw3 '\tstr\t')" "1/1"
+poll_ok="$(awk '/^[0-9a-f]+ <vol_poll>:$/{f=1;next} /^[0-9a-f]+ <.*>:$/{f=0}
+    f && /\tldr\t/ {split($1,a,":"); ld=strtonum("0x" a[1])}
+    f && /\tb(ne|eq|mi|pl)?(\.n|\.w)?\t0x/ {split($1,a,":"); br=strtonum("0x" a[1]); match($0,/0x[0-9a-f]+/); tgt=strtonum(substr($0,RSTART,RLENGTH)); if (ld && tgt<=ld && ld<br) okk=1}
+    END{print okk+0}' "$T/vol.dis")"
+expect_eq "Thumb-2 vol_poll: the load sits inside the loop" "$poll_ok" 1
+
+echo "$TAG (6) volatile also holds on the x86_64 LLVM lane"
+"$HOST_AC" --backend=llvm tests/thumbv7em/volatile.ad "$T/vol_x86.ll" 2>/dev/null || bad "volatile.ad x86_64 emit"
+expect_eq "x86_64 vol_cast_rmw3 volatile loads/stores" "$(v vol_x86.ll vol_cast_rmw3)" "3/3"
+
+if [ $fails -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
+echo "$TAG FAIL ($fails assertion(s))"; exit 1

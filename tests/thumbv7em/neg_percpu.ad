@@ -1,0 +1,5 @@
+cpu_tick: Percpu[uint64]
+
+def main() -> int32:
+    cpu_tick = cpu_tick + 1
+    return 0

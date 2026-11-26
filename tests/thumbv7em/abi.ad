@@ -1,0 +1,57 @@
+# Fixture for scripts/test_llvm_thumbv7em.sh: the i64 value model on a 32-bit
+# target (alignment of globals, float conversions, inline asm, extern calls).
+
+extern def ext3(a: uint64, b: Ptr[uint8], c: uint32) -> uint64
+
+class Pair:
+    tag: uint8
+    value: float64
+    link: Ptr[Pair]
+
+g_u8: uint8 = 1
+g_u16: uint16 = 2
+g_u32: uint32 = 3
+g_u64: uint64 = 4
+g_f64: float64 = 1.5
+g_pair: Pair
+g_buf: Array[3, uint8]
+
+
+def call_ext(p: Ptr[uint8]) -> uint64:
+    return ext3(g_u64, p, g_u32)
+
+
+def u32_to_f64(x: uint32) -> float64:
+    return cast[float64](x)
+
+
+def i32_to_f64(x: int32) -> float64:
+    return cast[float64](x)
+
+
+def u64_to_f64(x: uint64) -> float64:
+    return cast[float64](x)
+
+
+def pair_weight(p: Ptr[Pair]) -> float64:
+    return p[0].value + g_pair.value
+
+
+def copy_loop(d: Ptr[uint8], s: Ptr[uint8], n: uint32):
+    i: uint32 = 0
+    while i < n:
+        d[i] = s[i]
+        i = i + 1
+
+
+def asm_forms():
+    asm_volatile("cpsid i")
+    asm_volatile("cpsie i")
+    asm_volatile("wfi")
+    asm_volatile("svc #7")
+    asm_volatile("bkpt #1")
+    asm_volatile("mrs r0, primask\n msr basepri, r0\n mrs r1, control\n isb")
+
+
+def main() -> int32:
+    return 0

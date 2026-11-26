@@ -1,0 +1,101 @@
+# Fixture for scripts/test_llvm_thumbv7em.sh: every supported `volatile` form,
+# each next to a non-volatile twin so the test can show that the optimiser
+# merges the twin and must not merge the volatile one.
+
+class Regs:
+    data: uint32
+    status: volatile uint32
+    fifo: Ptr[volatile uint32]
+
+vticks: volatile uint32 = 0
+pticks: uint32 = 0
+vgptr: Ptr[volatile uint32]
+regs: Regs
+
+
+# cast[Ptr[volatile T]](addr)[i]: three read-modify-writes = 3 loads + 3 stores.
+def vol_cast_rmw3():
+    cast[Ptr[volatile uint32]](0x40004008)[0] = cast[Ptr[volatile uint32]](0x40004008)[0] | 1
+    cast[Ptr[volatile uint32]](0x40004008)[0] = cast[Ptr[volatile uint32]](0x40004008)[0] | 2
+    cast[Ptr[volatile uint32]](0x40004008)[0] = cast[Ptr[volatile uint32]](0x40004008)[0] | 4
+
+
+# The same through a plain pointer: -O2 folds it to one load + one store.
+def plain_cast_rmw3():
+    cast[Ptr[uint32]](0x40004008)[0] = cast[Ptr[uint32]](0x40004008)[0] | 1
+    cast[Ptr[uint32]](0x40004008)[0] = cast[Ptr[uint32]](0x40004008)[0] | 2
+    cast[Ptr[uint32]](0x40004008)[0] = cast[Ptr[uint32]](0x40004008)[0] | 4
+
+
+# Local Ptr[volatile T]: two reads whose results are discarded must both stay,
+# and two identical writes must both stay.
+def vol_local_ptr(p: Ptr[volatile uint32]) -> uint32:
+    a: uint32 = p[0]
+    a = p[0]
+    p[1] = 7
+    p[1] = 7
+    p[2] |= 8
+    return a
+
+
+def plain_local_ptr(p: Ptr[uint32]) -> uint32:
+    a: uint32 = p[0]
+    a = p[0]
+    p[1] = 7
+    p[1] = 7
+    p[2] |= 8
+    return a
+
+
+# *p through a local Ptr[volatile T].
+def vol_deref(p: Ptr[volatile uint32]) -> uint32:
+    *p = 1
+    *p = 2
+    return *p + *p
+
+
+# Polling loop: the status read must stay inside the loop.
+def vol_poll():
+    while (cast[Ptr[volatile uint32]](0x40004004)[0] & 1) != 0:
+        pticks = pticks
+
+
+# volatile scalar global: 2 loads + 2 stores.
+def vol_global() -> uint32:
+    vticks = vticks + 1
+    vticks = vticks + 1
+    return 0
+
+
+def plain_global() -> uint32:
+    pticks = pticks + 1
+    pticks = pticks + 1
+    return 0
+
+
+# volatile struct field, and a Ptr[volatile T] field.
+def vol_field(r: Ptr[Regs]) -> uint32:
+    r[0].status = 1
+    r[0].status = 2
+    r[0].data = 1
+    r[0].data = 2
+    x: uint32 = r[0].fifo[0]
+    x = r[0].fifo[0]
+    return r[0].status + r[0].status
+
+
+# global Ptr[volatile T]
+def vol_gptr() -> uint32:
+    vgptr[0] = 3
+    vgptr[0] = 3
+    return vgptr[1] + vgptr[1]
+
+
+# sizeof(volatile T) is sizeof(T); a struct with a volatile field keeps its
+# natural layout: data@0, status@4, fifo@8 -> 16.
+def sizes() -> uint32:
+    return cast[uint32](sizeof(Regs)) * 100 + cast[uint32](sizeof(volatile uint32))
+
+
+def main() -> int32:
+    return 0
