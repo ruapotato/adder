@@ -233,6 +233,8 @@ has "export: void, no parameters" 'define void @adder_isr()'
 has "export: sub-word parameters and result" 'define signext i16 @adder_narrow(i8 signext %c0, i16 zeroext %c1, ptr %c2)'
 has "export: double and int64" 'define double @adder_mix(double %c0, i64 %c1)'
 has "plain functions keep the i64 model" 'define i64 @plain(i64 %v'
+expect_eq "markers: one ADDER_CABI_IMPORT per C function called" "$(grep -c '^; ADDER_CABI_IMPORT ' "$T/cabi.ll")" 7
+expect_eq "markers: one ADDER_CABI_EXPORT per C-ABI definition" "$(grep -c '^; ADDER_CABI_EXPORT ' "$T/cabi.ll")" 4
 expect_eq "call: arguments truncated, result sign-extended" "$(count "$T/cabi.ll" main '= call signext i16 @c_add8[(]i8 zeroext %t[0-9]+, i8 signext %t[0-9]+[)]')" 1
 expect_eq "call: int16 result sign-extended" "$(grep -A1 -F '= call signext i16 @c_add8(' "$T/cabi.ll" | grep -cE '= sext i16 %t[0-9]+ to i64')" 1
 expect_eq "call: uint32 result zero-extended" "$(grep -A1 -F '= call i32 @c_len(' "$T/cabi.ll" | grep -cE '= zext i32 %t[0-9]+ to i64')" 1

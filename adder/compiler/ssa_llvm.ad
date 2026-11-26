@@ -1442,7 +1442,11 @@ def llvm_emit_declares():
         # Never emit a `declare` for it (it collides with the `@name = global`).
         cdecl: uint32 = llvm_cabi_decl(ce_off[i], ce_len[i])
         if cdecl != 0 and llvm_name_in_defined(ce_off[i], ce_len[i]) == 0:
-            ll_puts("declare ")
+            # The marker lets a build check that C code is only ever reached
+            # through C-ABI declarations (see HackOS tests/check_c_link.sh).
+            ll_puts("; ADDER_CABI_IMPORT ")
+            ll_put_name(ce_off[i], ce_len[i])
+            ll_puts("\ndeclare ")
             llvm_put_cabi_signature(cdecl, 0)
             ll_putc(10)
         elif llvm_name_in_defined(ce_off[i], ce_len[i]) == 0 and glob_lookup(ce_off[i], ce_len[i]) == 0:
@@ -2282,6 +2286,10 @@ def llvm_emit_function(fn: uint32, entry: uint32):
     cab: uint32 = llvm_cabi_decl(nd_name_off[fn], nd_name_len[fn])
     if cab != 0 and nd_kind[cab] != ND_FUNCTION:
         cab = 0                           # declared extern "C" elsewhere, defined plainly here
+    if cab != 0:
+        ll_puts("; ADDER_CABI_EXPORT ")
+        ll_put_name(nd_name_off[fn], nd_name_len[fn])
+        ll_putc(10)
     ll_puts("define ")
     if cab != 0:
         llvm_cur_cabi = 1 + ll_ctype(nd_b[fn])
