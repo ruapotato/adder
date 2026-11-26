@@ -218,5 +218,56 @@ else
     bad "optsize/minsize modules rejected by clang"
 fi
 
+echo "$TAG (9) extern \"C\": natural C widths in both directions"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/cabi.ad "$T/cabi.ll" 2>"$T/err" || bad "cabi.ad: $(cat "$T/err")"
+has() { if grep -qF -- "$2" "$T/cabi.ll"; then ok "$1"; else bad "$1: missing '$2'"; fi; }
+has "import: sub-word integers carry extension attributes" 'declare signext i16 @c_add8(i8 zeroext, i8 signext)'
+has "import: pointer parameter, 32-bit result" 'declare i32 @c_len(ptr)'
+has "import: double and float" 'declare double @c_scale(double, float)'
+has "import: void result" 'declare void @c_log(i32)'
+has "import: 64-bit values stay 64-bit" 'declare i64 @c_wide(i64, i32)'
+has "import: function-pointer parameter, pointer result" 'declare ptr @c_find(ptr, i32, ptr)'
+has "import: bool is a zero-extended i8" 'declare zeroext i8 @c_flag(i8 zeroext)'
+has "export: i32 in, i32 out" 'define i32 @adder_cb(i32 %c0)'
+has "export: void, no parameters" 'define void @adder_isr()'
+has "export: sub-word parameters and result" 'define signext i16 @adder_narrow(i8 signext %c0, i16 zeroext %c1, ptr %c2)'
+has "export: double and int64" 'define double @adder_mix(double %c0, i64 %c1)'
+has "plain functions keep the i64 model" 'define i64 @plain(i64 %v'
+expect_eq "call: arguments truncated, result sign-extended" "$(count "$T/cabi.ll" main '= call signext i16 @c_add8[(]i8 zeroext %t[0-9]+, i8 signext %t[0-9]+[)]')" 1
+expect_eq "call: int16 result sign-extended" "$(grep -A1 -F '= call signext i16 @c_add8(' "$T/cabi.ll" | grep -cE '= sext i16 %t[0-9]+ to i64')" 1
+expect_eq "call: uint32 result zero-extended" "$(grep -A1 -F '= call i32 @c_len(' "$T/cabi.ll" | grep -cE '= zext i32 %t[0-9]+ to i64')" 1
+expect_eq "call: uint8 result zero-extended" "$(grep -A1 -F '= call zeroext i8 @c_flag(' "$T/cabi.ll" | grep -cE '= zext i8 %t[0-9]+ to i64')" 1
+expect_eq "call: pointer argument through inttoptr" "$(count "$T/cabi.ll" main '= call i32 @c_len[(]ptr %t[0-9]+[)]')" 1
+expect_eq "call: float64 literal narrowed for a float parameter" "$(count "$T/cabi.ll" main '= fptrunc double .* to float')" 1
+expect_eq "call: pointer result through ptrtoint" "$(count "$T/cabi.ll" main '= ptrtoint ptr %t[0-9]+ to i64')" 1
+expect_eq "call: Adder calls its own C-ABI function with the C signature" "$(count "$T/cabi.ll" main '= call i32 @adder_cb[(]i32 %t[0-9]+[)]')" 1
+expect_eq "export: parameters widened once on entry" "$(count "$T/cabi.ll" adder_narrow '= (sext i8|zext i16|ptrtoint ptr) %c[0-9]')" 3
+expect_eq "export: result narrowed on return" "$(count "$T/cabi.ll" adder_narrow '^  ret i16 %t')" 2
+if "$CLANG" $CF -O2 -c "$T/cabi.ll" -o "$T/cabi.o" 2>"$T/err" && "$CLANG" $CF -O2 -c tests/thumbv7em/cabi_c.c -o "$T/cabi_c.o" 2>>"$T/err"; then
+    ok "cabi.ll and cabi_c.c compile"
+    "$OBJDUMP" -d --no-show-raw-insn "$T/cabi.o" > "$T/cabi.dis"
+    expect_eq "Thumb-2 adder_cb: 3 instructions (32-bit in r0, 32-bit out r0)" "$(insns "$T/cabi.dis" adder_cb '^ +[0-9a-f]+:')" 3
+    expect_eq "Thumb-2 adder_cb: does not touch r1 (no 64-bit pair)" "$(insns "$T/cabi.dis" adder_cb 'r1')" 0
+    expect_eq "Thumb-2 adder_narrow: third argument used as a pointer in r2" "$(insns "$T/cabi.dis" adder_narrow 'str.r1, .r2.$')" 1
+    LD="${LD_LLD:-ld.lld}"; command -v "$LD" >/dev/null 2>&1 || LD=ld.lld-19
+    if "$LD" -r "$T/cabi.o" "$T/cabi_c.o" -o "$T/cabi_both.o" 2>"$T/err"; then
+        und="$(llvm-nm -u "$T/cabi_both.o" 2>/dev/null | awk '{print $NF}' | tr '\n' ' ')"
+        expect_eq "Adder and C objects resolve each other (only the int64->double helper is left)" "$und" "__aeabi_l2d "
+    else
+        bad "ld.lld -r failed: $(head -2 "$T/err")"
+    fi
+else
+    bad "clang rejected the C-ABI fixture: $(head -3 "$T/err")"
+fi
+rm -f "$T/negc.ll"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/neg_cabi_struct.ad "$T/negc.ll" 2>"$T/err"; rc=$?
+if [ $rc -ne 0 ] && [ ! -e "$T/negc.ll" ] && grep -q "reason=21" "$T/err"; then ok "aggregate by value is rejected (reason 21)"; else bad "neg_cabi_struct: exit $rc: $(cat "$T/err")"; fi
+for tg in "" "--target=aarch64"; do
+    "$HOST_AC" --backend=llvm $tg tests/thumbv7em/cabi.ad "$T/cabi_o.ll" 2>/dev/null \
+        && grep -qF 'declare signext i16 @c_add8(i8 zeroext, i8 signext)' "$T/cabi_o.ll" \
+        && grep -qF 'define i32 @adder_cb(i32 %c0)' "$T/cabi_o.ll" \
+        && ok "the same C signatures on ${tg:-x86_64}" || bad "C ABI on ${tg:-x86_64}"
+done
+
 if [ $fails -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
 echo "$TAG FAIL ($fails assertion(s))"; exit 1
