@@ -1084,7 +1084,16 @@ def llvm_emit_globals():
             gno: uint32 = glob_name_off[gi]
             gnl: uint32 = glob_name_len[gi]
             if gnl >= 2 and strbuf[gno] == 46 and strbuf[gno + 1] == 76:
-                ll_puts(" = internal global [")
+                if cg_llvm_target == LLT_THUMBV7EM:
+                    # String literals are read-only data on the microcontroller
+                    # target: `constant` puts them in .rodata (flash) instead
+                    # of .data (RAM plus a start-up copy).  Not `unnamed_addr`:
+                    # two literals keep distinct addresses, as before.  Writing
+                    # through a literal's address is undefined on this target
+                    # (docs/cortex_m7.md).  x86_64/aarch64 output is unchanged.
+                    ll_puts(" = internal constant [")
+                else:
+                    ll_puts(" = internal global [")
             else:
                 # dso_local: mark named module globals as non-preemptible so
                 # clang materializes their address with DIRECT addressing
