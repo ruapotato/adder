@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# thumbv7em: functions with no declared result are `define void`, unless their
+# address is taken; string literals are constant (read-only) data.
+counter: uint32 = 0
+hook: Fn[None, uint32]
+
+def bump(n: uint32):
+    counter = counter + n
+
+def bump_early(n: uint32):
+    if n == 0:
+        return
+    counter = counter + n
+
+def addr_taken(n: uint32):
+    counter = counter + n
+
+def typed(n: uint32) -> uint32:
+    return n + 1
+
+def greeting() -> Ptr[uint8]:
+    return "hello, flash"
+
+def other() -> Ptr[uint8]:
+    return "second literal"
+
+def main() -> int32:
+    bump(1)
+    bump_early(2)
+    hook = addr_taken
+    hook(3)
+    addr_taken(4)
+    s: Ptr[uint8] = greeting()
+    return cast[int32](typed(counter)) + cast[int32](s[0])
