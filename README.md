@@ -123,6 +123,30 @@ the seed disagree, the native compiler is wrong.
 | `x86_64-adder-user` | a Hamnix userland ELF |
 | `x86_64-bare-metal` | the Hamnix kernel image (safety checks structurally refused) |
 
+### ARM Cortex-M7 (this branch)
+
+Branch `cortex-m7` adds a third LLVM-lane target for bare-metal
+microcontrollers, and makes `volatile` work on the LLVM lane:
+
+| Target | What it is |
+|--|--|
+| `thumbv7em-none-eabihf` (alias `cortex-m7`) | Thumb-2, hard-float, no OS. `--backend=llvm` only; the compiler emits `.ll`, clang produces the object. |
+
+```sh
+build/cutover/host_ac.elf --backend=llvm --target=thumbv7em-none-eabihf prog.ad prog.ll
+clang --target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard \
+      -O2 -ffreestanding -c prog.ll -o prog.o
+bash scripts/test_llvm_thumbv7em.sh      # needs a clang with the ARM backend
+```
+
+Status: the output has only been run in an emulator (QEMU `mps2-an500`), by
+the HackOS firmware, which is the reference user and supplies the start-up
+code and run-time helpers. Not on real hardware. Values and pointers are still
+64 bits wide on this 32-bit target, which costs code size and memory; there is
+no 32-bit pointer mode. An unknown `--target=` is now an error on every lane
+instead of silently compiling for x86_64. Details, the calling convention
+between Adder and assembly, and the limits: [`docs/cortex_m7.md`](docs/cortex_m7.md).
+
 ## Build and run
 
 Requirements: Python 3.10+, `gcc` and `binutils` (to assemble the link

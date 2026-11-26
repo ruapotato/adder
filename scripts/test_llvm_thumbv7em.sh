@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
 # scripts/test_llvm_thumbv7em.sh — regression test for the LLVM lane's
 # thumbv7em-none-eabihf (ARM Cortex-M7, bare metal) target and for `volatile`.
 #

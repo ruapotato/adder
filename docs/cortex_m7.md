@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 David Hamner -->
 # Adder on ARM Cortex-M7 (`thumbv7em-none-eabihf`)
 
 The LLVM lane (`--backend=llvm`) has a third target next to x86_64 and AArch64:

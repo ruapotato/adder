@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
 cpu_tick: Percpu[uint64]
 
 def main() -> int32:
