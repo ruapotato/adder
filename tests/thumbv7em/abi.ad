@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # Fixture for scripts/test_llvm_thumbv7em.sh: the i64 value model on a 32-bit
 # target (alignment of globals, float conversions, inline asm, extern calls).

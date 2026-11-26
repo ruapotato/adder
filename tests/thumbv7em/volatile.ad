@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
 # Fixture for scripts/test_llvm_thumbv7em.sh: every supported `volatile` form,
 # each next to a non-volatile twin so the test can show that the optimiser
