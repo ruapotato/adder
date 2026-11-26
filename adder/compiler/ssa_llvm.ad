@@ -250,6 +250,15 @@ LLT_X86_64: uint32 = 0
 LLT_AARCH64: uint32 = 1
 LLT_THUMBV7EM: uint32 = 2
 
+# Size optimisation (driver: --llvm-optsize / --llvm-minsize).  clang's -Os/-Oz
+# on the command line do nothing for a textual .ll: the per-function attributes
+# govern, so the emitter must write them.  0 = none (default, output
+# unchanged), 1 = `optsize`, 2 = `minsize optsize`.  All LLVM targets.
+cg_llvm_optsize: uint32 = 0
+
+# ND_FUNCTION currently being emitted is `define void` (thumbv7em only).
+llvm_cur_void: uint32 = 0
+
 # Whether the current module has already emitted the aarch64 percpu-base
 # read-register plumbing (`declare @llvm.read_register.i64` + the
 # `!llvm.named.register.tpidr_el1` named metadata).  Emitted lazily on the first
@@ -1950,9 +1959,13 @@ def llvm_emit_function(fn: uint32, entry: uint32):
         ll_putc(34)
         ll_puts("no-builtins")
         ll_putc(34)
-        ll_puts(" {\n")
     else:
-        ll_puts(") noredzone {\n")
+        ll_puts(") noredzone")
+    if cg_llvm_optsize == 2:
+        ll_puts(" minsize optsize")
+    elif cg_llvm_optsize == 1:
+        ll_puts(" optsize")
+    ll_puts(" {\n")
     llvm_cur_fn = fn
 
     llvm_tmp = 1

@@ -1455,6 +1455,13 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             elif drv_arg_starts(astr, "--emit-llvm") != 0:
                 # Alias for --backend=llvm (mirrors clang's spelling).
                 want_llvm = 1
+            elif drv_arg_eq(astr, "--llvm-minsize") != 0:
+                # LLVM lane: every function gets `minsize optsize` (clang -Oz).
+                cg_llvm_optsize = 2
+            elif drv_arg_eq(astr, "--llvm-optsize") != 0:
+                # LLVM lane: every function gets `optsize` (clang -Os).  The
+                # -Os/-Oz clang flags do nothing for a textual .ll.
+                cg_llvm_optsize = 1
             elif drv_arg_starts(astr, "--target=") != 0:
                 # An UNKNOWN target used to fall through here and silently
                 # compile for x86_64 — a wrong-architecture object with exit
