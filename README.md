@@ -147,6 +147,19 @@ no 32-bit pointer mode. An unknown `--target=` is now an error on every lane
 instead of silently compiling for x86_64. Details, the calling convention
 between Adder and assembly, and the limits: [`docs/cortex_m7.md`](docs/cortex_m7.md).
 
+Also on this branch:
+
+- `extern "C" def f(a: uint8, p: Ptr[T]) -> int32` calls a C function with the
+  C calling convention and natural C widths; the same line with a body defines
+  an Adder function that C code can call (a callback, a driver's platform
+  layer). LLVM lane, all three targets. Structures go by pointer; no varargs.
+- On `thumbv7em`: functions with no result are `void`, string literals are
+  read-only data.
+- `--llvm-optsize` / `--llvm-minsize` emit the size-optimisation attributes
+  (clang's `-Os` does nothing for a `.ll` file).
+- `volatile` on a local, a parameter or an array element type is a compile
+  error on the LLVM lane instead of being silently ignored.
+
 ## Build and run
 
 Requirements: Python 3.10+, `gcc` and `binutils` (to assemble the link

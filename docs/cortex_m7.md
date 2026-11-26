@@ -28,6 +28,8 @@ backend; no emulator).
 | Global alignment | `align 1` | natural: 8 for objects of 8+ bytes, 4, 2, 1 below that |
 | Stack slots (`alloca`) | default | `align 8` (4 below 8 bytes) |
 | Function attributes | `noredzone` | `noredzone nounwind "no-builtins"` |
+| Function with no declared result | `define i64`, returns 0 | `define void` (unless its address is taken) |
+| String literals | `internal global` (writable data) | `internal constant` (`.rodata`) |
 | Inline asm | x86 text, remapped for AArch64 | passed through verbatim |
 | `__syscallN(...)` | `syscall` / `svc #0` | **compile error** (reason 16) |
 | `Percpu[T]` access | `%gs` / `TPIDR_EL1` | **compile error** (reason 17) |
@@ -40,6 +42,33 @@ they carry the type's ABI alignment, and ARMv7-M faults on a misaligned `LDRD`,
 
 Unknown `--target=` values are a hard error on every lane (they used to compile
 for x86_64 and exit 0).
+
+### Results of functions that return nothing
+
+A function that declares no result, never executes `return <value>` and whose
+address is never taken in the module is emitted as `define void`, and direct
+calls to it as `call void`. That removes the 64-bit zero every such function
+used to materialise. A function whose address is taken keeps the `i64` result
+(it returns 0): indirect call sites are typed `i64 (...)`, and a signature
+mismatch through a function pointer is undefined behaviour in LLVM IR. So
+thread entry points, callbacks and anything else reached through `Fn[...]`
+are unchanged. An `extern def` (assembly) is still declared `i64`; a routine
+whose result is not used need not set `r0:r1`.
+
+### String literals are read-only
+
+Literals are emitted as `internal constant` and land in `.rodata`, so they cost
+no RAM and no start-up copy. Not `unnamed_addr`: two literals keep distinct
+addresses. **Writing through a literal's address is undefined on this target**
+(LLVM may assume it never happens; on HackOS the MPU makes it a fault). Code
+that needs a writable buffer must use an `Array[N, uint8]`.
+
+### Size optimisation
+
+`--llvm-optsize` adds `optsize` to every function, `--llvm-minsize` adds
+`minsize optsize` (what clang's `-Os` / `-Oz` do for C). Available on all three
+LLVM targets, off by default. clang's own `-Os`/`-Oz` flags have **no effect**
+on a textual `.ll`: optimisation for size is a per-function attribute.
 
 ## The value model on a 32-bit target
 
@@ -80,7 +109,7 @@ integer or pointer parameter is a 64-bit integer:
 | `float64` arguments | `d0`..`d7`, in order; they use no core register |
 | `float32` arguments | `s0`..`s15` |
 | integer/pointer result | `r0` (low), `r1` (high) |
-| a function declared with no result | returns 0 in `r0:r1` |
+| a function declared with no result | returns nothing (`r0:r1` undefined), unless its address is taken, then 0 |
 | `float64` / `float32` result | `d0` / `s0` |
 | callee-saved | `r4`-`r11`, `sp`, `d8`-`d15` |
 | stack alignment at a call | 8 bytes |
@@ -114,9 +143,16 @@ by `\n`). It has no operands. The compiler declares the clobber set
 `r0-r3, r12, lr, memory, flags`, so a body:
 
 * may use `r0`-`r3`, `r12` and `lr` as scratch;
-* must preserve `r4`-`r11`, `sp` and all FP registers;
-* exchanges values with Adder through globals, addressed with
-  `movw rN, #:lower16:sym` / `movt rN, #:upper16:sym`.
+* must preserve `r4`-`r11`, `sp` and all FP registers.
+
+`cpsid i`, `cpsie i`, `wfi`, `svc #n`, `bkpt #n`, `mrs`, `msr`, `isb`, `dsb`
+are covered by the regression test.
+
+### Getting a value in or out: the rules
+
+Without operands, the only way a value can cross between Adder and an
+`asm_volatile` body is a global addressed with
+`movw rN, #:lower16:sym` / `movt rN, #:upper16:sym`:
 
 ```python
 cpu_scratch: volatile uint32 = 0
@@ -126,8 +162,27 @@ def cpu_primask() -> uint32:
     return cpu_scratch
 ```
 
-`cpsid i`, `cpsie i`, `wfi`, `svc #n`, `bkpt #n`, `mrs`, `msr`, `isb`, `dsb`
-are covered by the regression test.
+**That pattern is not re-entrant.** Between the `str` and the load in the
+`return`, an interrupt handler or another thread that runs the same function
+(or any function sharing the scratch global) overwrites the value. It is
+correct only when
+
+1. nothing that can preempt the code uses the same scratch global: one global
+   per function, and the function is never called from an interrupt handler
+   *and* from interruptible code; or
+2. the code runs with interrupts masked for the whole sequence, and the
+   masking itself does not go through such a function.
+
+An operating system cannot keep rule 1 for register accessors (a context
+switch is a preemption too), so **HackOS uses neither**: every routine that
+produces or consumes a value is a leaf function in an assembly file, declared
+with `extern def` (the HackOS tree's `arch/armv7m/cpu.S`: `cpu_irq_save`,
+`cpu_irq_restore`, `cpu_ipsr`, `cpu_control`, `cpu_psp`, ...). A 32-bit
+argument arrives zero-extended in `r0:r1`, the result goes back in `r0:r1`,
+no memory is touched, and the call is safe from any context. `asm_volatile`
+remains for instructions that exchange nothing (`cpsid i`, `wfi`, `udf`).
+The context switch itself (PendSV) and the SVC entry are assembly as well, so
+operands for inline assembly were not needed and were not added.
 
 ## `volatile`
 
@@ -144,8 +199,8 @@ layout of `T`, and accesses through it are emitted as `load volatile` /
 | `g: volatile T` scalar global | yes |
 | `s.f` / `p[0].f` where the field is `f: volatile T` | yes |
 | `s.f[i]` where the field is `f: Ptr[volatile T]` | yes |
-| a `volatile T` **local** | no (it is an SSA value; LLVM may do anything with it) |
-| elements of `Array[N, volatile T]` | no |
+| a `volatile T` **local** or **parameter** | **compile error** (reason 19): it is an SSA value and cannot be volatile |
+| `Array[N, volatile T]` (global, local or field) | **compile error** (reason 20): element accesses would not be volatile; index a `Ptr[volatile T]` instead |
 | any access after the pointer has been cast to a non-volatile pointer type | no |
 
 `sizeof(Type)` is also available on the LLVM lane (it was parsed as a call to a
@@ -154,6 +209,74 @@ function named `sizeof`).
 The hand-written x86_64 backend and the Python seed are unchanged: there
 `volatile T` is still an opaque 8-byte type and nothing is volatile. Do not use
 the keyword in code that must also build on those lanes.
+
+## Calling C, and being called from C: `extern "C"`
+
+Vendor drivers and third-party stacks are C. An Adder function cannot be
+called with a C prototype (every integer is a 64-bit slot), so there is a
+second kind of function: one with the platform's C calling convention and
+natural C widths.
+
+```python
+# a C function, called directly
+extern "C" def sht4x_measure_high_precision(temperature: Ptr[int32], humidity: Ptr[int32]) -> int16
+extern "C" def hal_delay(us: uint32)
+
+# an Adder function C can call (note the body): a callback, an interrupt
+# handler registered by a C driver, a platform-layer function a library wants
+extern "C" def sensirion_i2c_hal_read(address: uint8, data: Ptr[uint8], count: uint8) -> int8:
+    return cast[int8](i2c_read(cast[uint32](address), data, cast[uint32](count)))
+```
+
+The syntax is the existing `extern def` with the ABI string in front; with a
+body it is a definition. Type mapping (the same on all three LLVM targets):
+
+| Adder type | C type | LLVM |
+|--|--|--|
+| `int8` / `uint8` / `bool` / `char` | `int8_t` / `uint8_t` / `bool` / `char` | `i8 signext` / `i8 zeroext` |
+| `int16` / `uint16` | `int16_t` / `uint16_t` | `i16 signext` / `i16 zeroext` |
+| `int32` / `uint32` | `int32_t` / `uint32_t` | `i32` |
+| `int64` / `uint64` | `int64_t` / `uint64_t` | `i64` |
+| `Ptr[T]`, `Fn[...]` | any pointer, function pointer | `ptr` |
+| `float32` / `float64` | `float` / `double` | `float` / `double` |
+| no result | `void` | `void` |
+
+The compiler converts at the boundary and nowhere else. A call truncates each
+64-bit argument to the declared width (or makes a pointer of it) and widens the
+result by its signedness. A C-ABI definition widens its incoming parameters
+once on entry and narrows what it returns; its body is ordinary Adder. A
+`float64` value passed for a `float32` parameter is narrowed. An Adder function
+may call an `extern "C"` definition directly; the call uses the C signature.
+
+What is **not** supported:
+
+* aggregates by value (pass a pointer; an Adder `class` with only sized
+  scalar, float and array fields has the C layout of the same `struct`, but
+  **a `Ptr[...]` field is 8 bytes in Adder and 4 in C**: declare such a field
+  `uint32` on the Adder side);
+* varargs (`printf`-style functions);
+* `int` and `str` in a C signature (compile error 21: give a width);
+* calling a C function **pointer** from Adder: `Fn[...]` values are called with
+  the Adder convention. Hand C a pointer to an `extern "C"` Adder function
+  (works: C calls it), but to call back through a pointer C gave you, go
+  through a one-line C helper;
+* taking the address of an `extern "C"` function and calling it through an
+  Adder `Fn[...]` value (same reason; the compiler does not detect it);
+* pointers to results: C writes 4 bytes through an `int32_t *`. Give it the
+  address of a 4-byte cell (`Array[1, int32]`, a struct field, a global), not
+  of something whose other half you rely on.
+
+The emitted module names every such function in a comment
+(`; ADDER_CABI_IMPORT name`, `; ADDER_CABI_EXPORT name`), so a build can check
+that C and Adder code only meet through these declarations; HackOS does
+(`tests/check_c_link.sh`). On the native x86_64 lane the ABI string is
+accepted and ignored: there an `extern "C"` function behaves like a plain one.
+
+**C library names.** Adder code may define functions called `memcpy` or
+`memset` with the Adder convention (Hamnix sources do). A C object must never
+reference or define those bare names in the same image: the linker would bind
+the two conventions together. Rename them for C (`-Dmemcpy=prefix_memcpy` or a
+forced include) and check the objects.
 
 ## Run-time symbols the firmware must provide
 
@@ -172,8 +295,15 @@ aggregate copies), but LLVM is entitled to emit them.
 ## Known limits
 
 * No `naked`, `interrupt`, `section` or `weak` attributes; vector tables and
-  stubs that need them stay in assembly.
-* No operands for inline assembly.
+  stubs that need them stay in assembly. (Placing a particular global in a
+  particular memory region is done in the linker script by its
+  `-fdata-sections` section name.)
+* No operands for inline assembly (see the rules above).
+* A local `Array[N, float64]` is outside the lane's subset (compile error 18);
+  use an integer array and a `Ptr[float64]` cast, or a global.
+* A plain `extern def` that returns a float is typed `i64` at its call sites
+  (existing behaviour on every LLVM target, which produces invalid IR as soon
+  as the result is used in arithmetic). Declare such a function `extern "C"`.
 * `__syscallN` is refused. A system-call instruction for a Cortex-M kernel
   (`svc` with arguments in registers) needs its own builtin or an assembly stub.
 * No 32-bit pointer mode; see the HackOS milestone report for measurements.
