@@ -328,6 +328,15 @@ def drv_collect_exports():
                 p: uint32 = i + 7
                 while p < drv_file_len and drv_file[p] == 32:
                     p = p + 1
+                if p < drv_file_len and drv_file[p] == 34:
+                    # extern "C" def NAME( ... : skip the ABI string
+                    p = p + 1
+                    while p < drv_file_len and drv_file[p] != 34 and drv_file[p] != 10:
+                        p = p + 1
+                    if p < drv_file_len and drv_file[p] == 34:
+                        p = p + 1
+                    while p < drv_file_len and drv_file[p] == 32:
+                        p = p + 1
                 if drv_line_starts(p, "def ") != 0:
                     p = p + 4
                 while p < drv_file_len and drv_file[p] == 32:

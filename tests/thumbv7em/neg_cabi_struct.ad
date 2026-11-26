@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# extern "C" with an aggregate passed by value: compile error 21.
+class Pair:
+    a: uint32
+    b: uint32
+
+extern "C" def c_take(p: Pair) -> uint32
+
+def main() -> int32:
+    x: Pair
+    return cast[int32](c_take(x))

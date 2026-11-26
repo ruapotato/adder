@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# `extern "C"`: calling C from Adder and exporting Adder functions to C with
+# natural C widths (see docs/cortex_m7.md).  The C side is cabi_c.c.
+counter: uint32 = 0
+
+extern "C" def c_add8(a: uint8, b: int8) -> int16
+extern "C" def c_len(s: Ptr[uint8]) -> uint32
+extern "C" def c_scale(x: float64, k: float32) -> float64
+extern "C" def c_log(code: int32)
+extern "C" def c_wide(a: uint64, b: int32) -> int64
+extern "C" def c_find(buf: Ptr[uint8], n: uint32, cb: Fn[uint32, uint32]) -> Ptr[uint8]
+extern "C" def c_flag(v: bool) -> uint8
+
+
+extern "C" def adder_cb(x: uint32) -> uint32:
+    return x * 3 + 1
+
+
+extern "C" def adder_isr():
+    counter = counter + 1
+
+
+extern "C" def adder_narrow(a: int8, b: uint16, p: Ptr[uint32]) -> int16:
+    p[0] = cast[uint32](b)
+    if a < 0:
+        return -2
+    return cast[int16](a) - 1
+
+
+extern "C" def adder_mix(d: float64, n: int64) -> float64:
+    return d + cast[float64](n)
+
+
+def plain(x: uint32) -> uint32:
+    return x + 1
+
+
+def main() -> int32:
+    buf: Array[16, uint8]
+    buf[0] = 65
+    buf[1] = 0
+    s: int16 = c_add8(200, -3)
+    n: uint32 = c_len(&buf[0])
+    d: float64 = c_scale(1.5, 2.0)
+    c_log(-7)
+    w: int64 = c_wide(0x1122334455667788, -1)
+    p: Ptr[uint8] = c_find(&buf[0], 16, adder_cb)
+    f: uint8 = c_flag(True)
+    adder_isr()
+    r: uint32 = adder_cb(plain(n))
+    q: int16 = adder_narrow(-1, 7, &counter)
+    return cast[int32](s) + cast[int32](n) + cast[int32](w) + cast[int32](p[0]) + cast[int32](f) + cast[int32](r) + cast[int32](q) + cast[int32](d)

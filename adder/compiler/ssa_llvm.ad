@@ -1149,6 +1149,145 @@ def llvm_emit_globals():
 
 
 # =======================================================================
+# C ABI (`extern "C" def`)
+# =======================================================================
+# A function declared or defined with `extern "C"` uses the platform C calling
+# convention with each parameter and the result at its natural C width,
+# instead of the canonical i64 slot of an Adder function:
+#     int8/uint8/bool/char -> i8  (signext/zeroext)     Ptr[T], Fn[...] -> ptr
+#     int16/uint16         -> i16 (signext/zeroext)     float32 -> float
+#     int32/uint32         -> i32                       float64 -> double
+#     int64/uint64         -> i64                       no result -> void
+# The emitter converts at the boundary: a call truncates each i64 argument (or
+# makes a pointer of it) and widens the result according to its signedness; a
+# C-ABI definition widens its incoming parameters once in the entry block and
+# narrows what it returns.  Everything in between stays in the i64 model.
+# Not supported: aggregates by value, varargs, `int`/`str` (give a width).
+LLC_VOID: uint32 = 0
+LLC_I8: uint32 = 1
+LLC_I16: uint32 = 2
+LLC_I32: uint32 = 3
+LLC_I64: uint32 = 4
+LLC_PTR: uint32 = 5
+LLC_F32: uint32 = 6
+LLC_F64: uint32 = 7
+LLC_BAD: uint32 = 99
+
+# Set while a C-ABI definition is being emitted: 1 + its result class.
+llvm_cur_cabi: uint32 = 0
+
+
+def ll_ctype(tnode: uint32) -> uint32:
+    if tnode == 0:
+        return LLC_VOID
+    k: uint32 = nd_kind[tnode]
+    if k == ND_PTR_TYPE or k == ND_FN_TYPE:
+        return LLC_PTR
+    if k != ND_TYPE:
+        return LLC_BAD
+    code: uint32 = nd_aux[tnode]
+    if code == 1:
+        return LLC_VOID
+    if code == 2 or code == 6 or code == 12 or code == 13:
+        return LLC_I8
+    if code == 3 or code == 7:
+        return LLC_I16
+    if code == 4 or code == 8:
+        return LLC_I32
+    if code == 5 or code == 9:
+        return LLC_I64
+    if code == 10:
+        return LLC_F32
+    if code == 11:
+        return LLC_F64
+    return LLC_BAD
+
+
+def ll_put_cty(c: uint32):
+    if c == LLC_VOID:
+        ll_puts("void")
+    elif c == LLC_I8:
+        ll_puts("i8")
+    elif c == LLC_I16:
+        ll_puts("i16")
+    elif c == LLC_I32:
+        ll_puts("i32")
+    elif c == LLC_PTR:
+        ll_puts("ptr")
+    elif c == LLC_F32:
+        ll_puts("float")
+    elif c == LLC_F64:
+        ll_puts("double")
+    else:
+        ll_puts("i64")
+
+
+# " zeroext" / " signext" for a sub-word integer, as the C ABI requires the
+# value to be extended to a full register.
+def ll_put_cext(c: uint32, tnode: uint32):
+    if c == LLC_I8 or c == LLC_I16:
+        if type_is_unsigned(tnode) != 0:
+            ll_puts(" zeroext")
+        else:
+            ll_puts(" signext")
+
+
+# The `extern "C"` declaration/definition node for a function name, or 0.
+def llvm_cabi_decl(off: uint32, len_: uint32) -> uint32:
+    i: uint32 = 0
+    while i < p_cabi_n:
+        d: uint32 = p_cabi[i]
+        if llvm_name_eq(nd_name_off[d], nd_name_len[d], off, len_) != 0:
+            return d
+        i = i + 1
+    return 0
+
+
+# Type node of parameter `idx` of declaration `decl` (0 when out of range).
+def llvm_param_type(decl: uint32, idx: uint32) -> uint32:
+    p: uint32 = nd_a[decl]
+    i: uint32 = 0
+    while p != 0:
+        if i == idx:
+            return nd_a[p]
+        i = i + 1
+        p = nd_next[p]
+    return 0
+
+
+# `<result type> @name(<parameter types>)` of a C-ABI function, shared by the
+# `declare` and the `define` lines; with_names adds `%cN` to each parameter.
+def llvm_put_cabi_signature(decl: uint32, with_names: uint32):
+    rc: uint32 = ll_ctype(nd_b[decl])
+    if rc == LLC_BAD:
+        cg_fail(21, decl)
+    if rc == LLC_I8 or rc == LLC_I16:
+        if type_is_unsigned(nd_b[decl]) != 0:
+            ll_puts("zeroext ")
+        else:
+            ll_puts("signext ")
+    ll_put_cty(rc)
+    ll_puts(" @")
+    ll_put_name(nd_name_off[decl], nd_name_len[decl])
+    ll_putc(40)                           # '('
+    i: uint32 = 0
+    while i < nd_aux[decl]:
+        pt: uint32 = llvm_param_type(decl, i)
+        c: uint32 = ll_ctype(pt)
+        if c == LLC_BAD or c == LLC_VOID:
+            cg_fail(21, decl)
+        if i > 0:
+            ll_puts(", ")
+        ll_put_cty(c)
+        ll_put_cext(c, pt)
+        if with_names != 0:
+            ll_puts(" %c")
+            ll_put_u32(i)
+        i = i + 1
+    ll_putc(41)                           # ')'
+
+
+# =======================================================================
 # defined / called name sets
 # =======================================================================
 def llvm_name_eq(o1: uint32, l1: uint32, o2: uint32, l2: uint32) -> uint32:
@@ -1198,6 +1337,8 @@ def llvm_note_void_candidate(fn: uint32):
         return
     if nd_b[fn] != 0:
         return
+    if llvm_cabi_decl(nd_name_off[fn], nd_name_len[fn]) != 0:
+        return                            # its signature is the C one
     v: uint32 = 1
     while v < sv_count:
         if sv_op[v] == SVO_RET and sv_a[v] != 0:
@@ -1299,7 +1440,12 @@ def llvm_emit_declares():
         # A callee name that is ALSO a module global VARIABLE is NOT a function —
         # it is a global fn-pointer that should have lowered to an INDIRECT call.
         # Never emit a `declare` for it (it collides with the `@name = global`).
-        if llvm_name_in_defined(ce_off[i], ce_len[i]) == 0 and glob_lookup(ce_off[i], ce_len[i]) == 0:
+        cdecl: uint32 = llvm_cabi_decl(ce_off[i], ce_len[i])
+        if cdecl != 0 and llvm_name_in_defined(ce_off[i], ce_len[i]) == 0:
+            ll_puts("declare ")
+            llvm_put_cabi_signature(cdecl, 0)
+            ll_putc(10)
+        elif llvm_name_in_defined(ce_off[i], ce_len[i]) == 0 and glob_lookup(ce_off[i], ce_len[i]) == 0:
             ll_puts("declare i64 @")
             ll_put_name(ce_off[i], ce_len[i])
             ll_putc(40)                    # '('
@@ -1859,6 +2005,110 @@ def llvm_emit_value(v: uint32):
             ll_puts(" = inttoptr i64 ")
             ll_put_operand(callind)
             ll_puts(" to ptr\n")
+        # A direct call to an `extern "C"` function: arguments and result
+        # cross the boundary at their C widths.
+        ccd: uint32 = 0
+        if callind == 0:
+            ccd = llvm_cabi_decl(nd_name_off[callee], nd_name_len[callee])
+        if ccd != 0:
+            if n != nd_aux[ccd]:
+                cg_fail(12, callnode)
+                return
+            ccv: Array[32, uint32]
+            cci: uint32 = 0
+            while cci < n:
+                cpt: uint32 = llvm_param_type(ccd, cci)
+                ccl: uint32 = ll_ctype(cpt)
+                ccv[cci] = 0
+                if ccl == LLC_I8 or ccl == LLC_I16 or ccl == LLC_I32 or ccl == LLC_PTR:
+                    ccv[cci] = ll_new_tmp()
+                    ll_puts("  ")
+                    ll_put_tmp(ccv[cci])
+                    if ccl == LLC_PTR:
+                        ll_puts(" = inttoptr i64 ")
+                    else:
+                        ll_puts(" = trunc i64 ")
+                    ll_put_operand_ct(ca[cci], cat[cci])
+                    ll_puts(" to ")
+                    ll_put_cty(ccl)
+                    ll_putc(10)
+                elif ccl == LLC_F32 and sv_type[ca[cci]] != SVT_F32:
+                    # a float64 value for a C `float` parameter
+                    ccv[cci] = ll_new_tmp()
+                    ll_puts("  ")
+                    ll_put_tmp(ccv[cci])
+                    ll_puts(" = fptrunc double ")
+                    ll_put_operand(ca[cci])
+                    ll_puts(" to float\n")
+                elif ccl == LLC_F64 and sv_type[ca[cci]] == SVT_F32:
+                    ccv[cci] = ll_new_tmp()
+                    ll_puts("  ")
+                    ll_put_tmp(ccv[cci])
+                    ll_puts(" = fpext float ")
+                    ll_put_operand(ca[cci])
+                    ll_puts(" to double\n")
+                elif ccl == LLC_BAD or ccl == LLC_VOID:
+                    cg_fail(21, callnode)
+                    return
+                cci = cci + 1
+            crc: uint32 = ll_ctype(nd_b[ccd])
+            crt: uint32 = 0
+            if crc == LLC_BAD:
+                cg_fail(21, callnode)
+                return
+            if crc == LLC_VOID:
+                ll_puts("  call void")
+            elif crc == LLC_I64 or crc == LLC_F32 or crc == LLC_F64:
+                ll_put_result(v)
+                ll_puts("call ")
+                ll_put_cty(crc)
+            else:
+                crt = ll_new_tmp()
+                ll_puts("  ")
+                ll_put_tmp(crt)
+                ll_puts(" = call ")
+                if crc == LLC_I8 or crc == LLC_I16:
+                    if type_is_unsigned(nd_b[ccd]) != 0:
+                        ll_puts("zeroext ")
+                    else:
+                        ll_puts("signext ")
+                ll_put_cty(crc)
+            ll_puts(" @")
+            ll_put_name(nd_name_off[callee], nd_name_len[callee])
+            ll_putc(40)                   # '('
+            cci = 0
+            while cci < n:
+                if cci > 0:
+                    ll_puts(", ")
+                cpt2: uint32 = llvm_param_type(ccd, cci)
+                ccl2: uint32 = ll_ctype(cpt2)
+                ll_put_cty(ccl2)
+                ll_put_cext(ccl2, cpt2)
+                ll_putc(32)
+                if ccv[cci] != 0:
+                    ll_put_tmp(ccv[cci])
+                else:
+                    ll_put_operand_ct(ca[cci], cat[cci])
+                cci = cci + 1
+            ll_puts(")\n")
+            if crc == LLC_VOID:
+                ll_put_result(v)
+                ll_puts("add i64 0, 0\n")
+            elif crt != 0:
+                ll_put_result(v)
+                if crc == LLC_PTR:
+                    ll_puts("ptrtoint ptr ")
+                elif type_is_unsigned(nd_b[ccd]) != 0:
+                    ll_puts("zext ")
+                    ll_put_cty(crc)
+                    ll_putc(32)
+                else:
+                    ll_puts("sext ")
+                    ll_put_cty(crc)
+                    ll_putc(32)
+                ll_put_tmp(crt)
+                ll_puts(" to i64\n")
+            return
         # A direct call to a `define void` function (thumbv7em): `call void`,
         # then bind the value id to the constant 0 a result-less function has
         # always yielded, so a (rare) use of the result stays well-formed.
@@ -1923,7 +2173,49 @@ def llvm_emit_value(v: uint32):
         return
 
     if op == SVO_RET:
-        if llvm_cur_void != 0:
+        if llvm_cur_cabi != 0:
+            # C-ABI definition: narrow the i64 value to the declared C type.
+            rcl: uint32 = llvm_cur_cabi - 1
+            if rcl == LLC_VOID:
+                ll_puts("  ret void\n")
+            elif sv_a[v] == 0:
+                ll_puts("  ret ")
+                ll_put_cty(rcl)
+                if rcl == LLC_F32 or rcl == LLC_F64:
+                    ll_puts(" 0.0\n")
+                elif rcl == LLC_PTR:
+                    ll_puts(" null\n")
+                else:
+                    ll_puts(" 0\n")
+            elif rcl == LLC_F32 or rcl == LLC_F64:
+                ll_puts("  ret ")
+                ll_put_vty(sv_a[v])
+                ll_putc(32)
+                ll_put_operand(sv_a[v])
+                ll_putc(10)
+            else:
+                rct: uint32 = ll_coerce_i64(sv_a[v])
+                if rcl == LLC_I64:
+                    ll_puts("  ret i64 ")
+                    ll_put_operand_ct(sv_a[v], rct)
+                    ll_putc(10)
+                else:
+                    rcn: uint32 = ll_new_tmp()
+                    ll_puts("  ")
+                    ll_put_tmp(rcn)
+                    if rcl == LLC_PTR:
+                        ll_puts(" = inttoptr i64 ")
+                    else:
+                        ll_puts(" = trunc i64 ")
+                    ll_put_operand_ct(sv_a[v], rct)
+                    ll_puts(" to ")
+                    ll_put_cty(rcl)
+                    ll_puts("\n  ret ")
+                    ll_put_cty(rcl)
+                    ll_putc(32)
+                    ll_put_tmp(rcn)
+                    ll_putc(10)
+        elif llvm_cur_void != 0:
             ll_puts("  ret void\n")
         elif sv_a[v] == 0:
             # implicit / void tail return: match the function's declared type.
@@ -1986,14 +2278,22 @@ def llvm_emit_function(fn: uint32, entry: uint32):
     else:
         llvm_ret_svt = 0                  # i64 (SVT_VOID id renders as i64)
     llvm_cur_void = llvm_name_is_void(nd_name_off[fn], nd_name_len[fn])
+    llvm_cur_cabi = 0
+    cab: uint32 = llvm_cabi_decl(nd_name_off[fn], nd_name_len[fn])
+    if cab != 0 and nd_kind[cab] != ND_FUNCTION:
+        cab = 0                           # declared extern "C" elsewhere, defined plainly here
     ll_puts("define ")
-    if llvm_cur_void != 0:
-        ll_puts("void")
+    if cab != 0:
+        llvm_cur_cabi = 1 + ll_ctype(nd_b[fn])
+        llvm_put_cabi_signature(fn, 1)
     else:
-        ll_put_svty(llvm_ret_svt)
-    ll_puts(" @")
-    ll_put_name(nd_name_off[fn], nd_name_len[fn])
-    ll_putc(40)                           # '('
+        if llvm_cur_void != 0:
+            ll_puts("void")
+        else:
+            ll_put_svty(llvm_ret_svt)
+        ll_puts(" @")
+        ll_put_name(nd_name_off[fn], nd_name_len[fn])
+        ll_putc(40)                       # '('
     # parameters: collect SVO_PARAM values from the entry block by param index.
     pv: Array[32, uint32]
     pcount: uint32 = 0
@@ -2007,6 +2307,8 @@ def llvm_emit_function(fn: uint32, entry: uint32):
                     pcount = ai + 1
         cur = sv_next[cur]
     i: uint32 = 0
+    if cab != 0:
+        i = pcount                        # the C signature is already complete
     while i < pcount:
         if i > 0:
             ll_puts(", ")
@@ -2031,12 +2333,16 @@ def llvm_emit_function(fn: uint32, entry: uint32):
         # contract — LLVM must not turn a byte loop into a memcpy/memset CALL
         # (the runtime's own memcpy/memset are written in Adder and would
         # recurse into themselves).
-        ll_puts(") noredzone nounwind ")
+        if cab == 0:
+            ll_putc(41)                   # ')'
+        ll_puts(" noredzone nounwind ")
         ll_putc(34)
         ll_puts("no-builtins")
         ll_putc(34)
     else:
-        ll_puts(") noredzone")
+        if cab == 0:
+            ll_putc(41)                   # ')'
+        ll_puts(" noredzone")
     if cg_llvm_optsize == 2:
         ll_puts(" minsize optsize")
     elif cg_llvm_optsize == 1:
@@ -2064,6 +2370,37 @@ def llvm_emit_function(fn: uint32, entry: uint32):
         ll_puts("bb")
         ll_put_u32(bb)
         ll_puts(":\n")
+        if cab != 0 and bi == 0:
+            # Entry block of a C-ABI definition: bring each incoming C-typed
+            # parameter %cN into the i64 (or float) value the body uses.
+            ci: uint32 = 0
+            while ci < pcount:
+                if pv[ci] != 0:
+                    cpt: uint32 = llvm_param_type(fn, ci)
+                    ccl: uint32 = ll_ctype(cpt)
+                    ll_put_result(pv[ci])
+                    if ccl == LLC_PTR:
+                        ll_puts("ptrtoint ptr %c")
+                        ll_put_u32(ci)
+                        ll_puts(" to i64\n")
+                    elif ccl == LLC_I8 or ccl == LLC_I16 or ccl == LLC_I32:
+                        if type_is_unsigned(cpt) != 0:
+                            ll_puts("zext ")
+                        else:
+                            ll_puts("sext ")
+                        ll_put_cty(ccl)
+                        ll_puts(" %c")
+                        ll_put_u32(ci)
+                        ll_puts(" to i64\n")
+                    else:
+                        ll_puts("bitcast ")
+                        ll_put_cty(ccl)
+                        ll_puts(" %c")
+                        ll_put_u32(ci)
+                        ll_puts(" to ")
+                        ll_put_cty(ccl)
+                        ll_putc(10)
+                ci = ci + 1
         v: uint32 = sb_first_val[bb]
         while v != 0:
             llvm_emit_value(v)

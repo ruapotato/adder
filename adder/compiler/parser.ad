@@ -340,6 +340,45 @@ p_llvm_lane: uint32 = 0
 # refuses the program (ssa_llvm.ad, error 20) instead of dropping the qualifier.
 p_vol_array: uint32 = 0
 
+# `extern "C" def ...` declarations and definitions (C-ABI functions): the node
+# ids, in source order.  A flag list rather than a per-node array keeps the
+# node arena unchanged.  Only the LLVM emitter gives the flag a meaning
+# (ssa_llvm.ad: parameters and result use their natural C widths); the native
+# x86_64 lane treats such a function exactly like a plain `extern def` / `def`.
+P_CABI_MAX: uint32 = 2048
+p_cabi: Array[2048, uint32]
+p_cabi_n: uint32 = 0
+
+
+def p_cabi_mark(id: uint32):
+    if p_cabi_n >= P_CABI_MAX:
+        p_err = 1
+        return
+    p_cabi[p_cabi_n] = id
+    p_cabi_n = p_cabi_n + 1
+
+
+def p_cabi_has(id: uint32) -> uint32:
+    i: uint32 = 0
+    while i < p_cabi_n:
+        if p_cabi[i] == id:
+            return 1
+        i = i + 1
+    return 0
+
+
+# At `extern "C" def`: does the logical line end in ':' (a definition with a
+# body) rather than being a declaration?
+def p_cabi_is_definition() -> uint32:
+    k: uint32 = 2
+    last: uint32 = TOK_DEF
+    while peek_type(k) != TOK_NEWLINE and peek_type(k) != TOK_EOF:
+        last = peek_type(k)
+        k = k + 1
+    if last == TOK_COLON:
+        return 1
+    return 0
+
 nd_count: uint32 = 1   # node id 0 reserved as null
 
 # Parser state: cursor into the lexer's token arrays.
@@ -357,6 +396,7 @@ def parser_init():
     p_err = 0
     p_err_line = 0
     p_vol_array = 0
+    p_cabi_n = 0
 
 
 def node_new(kind: uint32) -> uint32:
@@ -2571,6 +2611,13 @@ def parse_enum() -> uint32:
 def parse_extern() -> uint32:
     line: uint32 = cur_line()
     expect(TOK_EXTERN)
+    cabi: uint32 = 0
+    if check(TOK_STRING) != 0:
+        # extern "C" def f(...) -> T : a C function, called with the C ABI
+        if tok_text_is(p_pos, "C") == 0:
+            p_err = 1
+        advance()
+        cabi = 1
     expect(TOK_DEF)
     name_off: uint32 = 0
     name_len: uint32 = 0
@@ -2606,6 +2653,8 @@ def parse_extern() -> uint32:
     nd_a[id] = phead
     nd_aux[id] = nparams
     nd_b[id] = ret
+    if cabi != 0:
+        p_cabi_mark(id)
     return id
 
 
@@ -2761,6 +2810,23 @@ def parse_program() -> uint32:
             else:
                 nd_next[itail] = imp
             itail = imp
+            skip_newlines()
+            continue
+
+        if t == TOK_EXTERN and peek_type(1) == TOK_STRING and peek_type(2) == TOK_DEF and p_cabi_is_definition() != 0:
+            # extern "C" def f(...) -> T:  an Adder function with the C ABI
+            if tok_text_is(p_pos + 1, "C") == 0:
+                p_err = 1
+            advance()
+            advance()
+            d: uint32 = parse_function(dechead)
+            p_cabi_mark(d)
+            if dhead == 0:
+                dhead = d
+            else:
+                nd_next[dtail] = d
+            dtail = d
+            dechead = 0
             skip_newlines()
             continue
 
