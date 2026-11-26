@@ -891,6 +891,12 @@ def cg_err_text() -> Ptr[char]:
         return "List/Dict/Tuple/Optional type is not implemented"
     if cg_err_reason == 15:
         return "LLVM lane name table full (LL_NAME_MAX)"
+    if cg_err_reason == 16:
+        return "__syscallN (Linux syscall builtin) is not available on the bare-metal thumbv7em target"
+    if cg_err_reason == 18:
+        return "function uses a construct outside the LLVM-lane subset and this target has no fallback backend"
+    if cg_err_reason == 17:
+        return "Percpu[T] access is not available on the bare-metal thumbv7em target"
     return "unknown"
 
 

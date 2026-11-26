@@ -232,9 +232,23 @@ llvm_stat_bailed: uint32 = 0
 #   1 = aarch64 (svc/x8 syscall ABI + aarch64 Linux syscall-number table, and
 #                for the KERNEL lane: TPIDR_EL1 percpu base + aarch64 barrier
 #                mnemonics in place of the x86 %gs/addrspace(256) + hlt/cli/...)
+#   2 = thumbv7em-none-eabihf (ARM Cortex-M7, hard-float, BARE METAL).  A 32-bit
+#                target: the module carries an explicit datalayout (p:32:32), the
+#                i64 value model is kept (pointers are i64 VALUES that inttoptr
+#                truncates / ptrtoint zero-extends), globals and stack slots get
+#                natural alignment (ARMv7-M LDRD/STRD/VLDR fault on a misaligned
+#                address), functions are `nounwind "no-builtins"`, inline asm is
+#                passed through verbatim with an AAPCS scratch-register clobber
+#                list, and the Linux `__syscallN` builtin and `Percpu[T]` access
+#                are compile-time ERRORS (there is no kernel underneath and no
+#                per-CPU base register).
 # Read by: the module triple, the SVO_SYSCALL emitter, the addrspace(256)
-# percpu load/store path, and the SVO_INLINEASM barrier remap.
+# percpu load/store path, and the SVO_INLINEASM barrier remap.  Every aarch64-
+# specific arm tests `== 1`; arms shared by "not x86" test `!= 0`.
 cg_llvm_target: uint32 = 0
+LLT_X86_64: uint32 = 0
+LLT_AARCH64: uint32 = 1
+LLT_THUMBV7EM: uint32 = 2
 
 # Whether the current module has already emitted the aarch64 percpu-base
 # read-register plumbing (`declare @llvm.read_register.i64` + the
@@ -242,6 +256,18 @@ cg_llvm_target: uint32 = 0
 # TPIDR_EL1 percpu access so a module with no percpu use stays clean; reset per
 # program in llvm_emit_program.
 llvm_tpidr_meta_done: uint32 = 0
+
+# ND_FUNCTION node of the function being emitted (for target-error line
+# reporting via cg_fail).
+llvm_cur_fn: uint32 = 0
+
+# First function that bailed the SSA subset on a target with no fallback
+# backend (thumbv7em): its ND_FUNCTION node + the SSA bail reason/site/line,
+# printed by the driver alongside cg_fail(18).
+llvm_bail_fn: uint32 = 0
+llvm_bail_reason: uint32 = 0
+llvm_bail_site: uint32 = 0
+llvm_bail_line: uint32 = 0
 
 
 # =======================================================================
@@ -735,7 +761,11 @@ def ll_pcpu_eff_as(las: uint32) -> uint32:
 #      no GS-style address space).
 # Returns the SSA temp id holding the iW* pointer.
 def ll_emit_pcpu_ptr(addr_v: uint32, w: uint32, las: uint32) -> uint32:
-    if cg_llvm_target != 0 and las != 0:
+    if cg_llvm_target == LLT_THUMBV7EM and las != 0:
+        # No per-CPU base register on a single-core Cortex-M: refuse rather
+        # than emit an absolute access to a %gs template offset.
+        cg_fail(17, llvm_cur_fn)
+    if cg_llvm_target == LLT_AARCH64 and las != 0:
         llvm_tpidr_meta_done = 1          # request module-level plumbing emission
         base: uint32 = ll_new_tmp()
         ll_puts("  ")
@@ -947,6 +977,19 @@ def ll_put_icmp_pred(cc: uint32):
 # =======================================================================
 # globals
 # =======================================================================
+# Alignment for an opaque `[bytes x i8]` object on a target that needs natural
+# alignment (thumbv7em): the largest power of two <= min(bytes, 8).  An object
+# of >= 8 bytes may hold an i64/double/pointer slot, >= 4 an i32, >= 2 an i16.
+def ll_natural_align(bytes: uint32) -> uint32:
+    if bytes >= 8:
+        return 8
+    if bytes >= 4:
+        return 4
+    if bytes >= 2:
+        return 2
+    return 1
+
+
 # Total byte size of global `gi` (1-based): the full (possibly nested) array
 # size, or the scalar width.
 def llvm_glob_bytes(gi: uint32) -> uint32:
@@ -1057,7 +1100,16 @@ def llvm_emit_globals():
             # forces clang to assume nothing, so it emits unaligned (`movups`) /
             # scalar stores that are correct at any address. LLVM path only —
             # codegen.ad (native) is untouched and byte-identical.
-            ll_puts(", align 1\n")
+            if cg_llvm_target == LLT_THUMBV7EM:
+                # 32-bit ARM: there is no native hybrid link here (LLVM is the
+                # sole definer), and an i64/double access to a misaligned global
+                # would FAULT (LDRD/STRD/VLDR require alignment on ARMv7-M), so
+                # give every global its natural alignment.
+                ll_puts(", align ")
+                ll_put_u32(ll_natural_align(b))
+                ll_putc(10)
+            else:
+                ll_puts(", align 1\n")
         gi = gi + 1
     ll_putc(10)
 
@@ -1398,7 +1450,14 @@ def llvm_emit_value(v: uint32):
         ll_put_tmp(aslot)
         ll_puts(" = alloca [")
         ll_put_u32(asz)
-        ll_puts(" x i8]\n")
+        ll_puts(" x i8]")
+        if cg_llvm_target == LLT_THUMBV7EM:
+            # Loads/stores through the slot carry the type's ABI alignment (no
+            # explicit `align`), and ARMv7-M faults on a misaligned LDRD/STRD/
+            # VLDR, so the byte-array slot must be naturally aligned.
+            ll_puts(", align ")
+            ll_put_u32(ll_natural_align(asz))
+        ll_putc(10)
         ll_put_result(v)
         ll_puts("ptrtoint [")
         ll_put_u32(asz)
@@ -1563,14 +1622,21 @@ def llvm_emit_value(v: uint32):
         ll_puts("  call void asm sideeffect ")
         ll_putc(34)                       # opening '"'
         iaremap: uint32 = 0
-        if cg_llvm_target != 0:
+        if cg_llvm_target == LLT_AARCH64:
             iaremap = ll_emit_aarch64_asm(nd_name_off[astr], nd_name_len[astr])
         if iaremap == 0:
             ll_put_asm_string(nd_name_off[astr], nd_name_len[astr])
         ll_putc(34)                       # closing '"'
         ll_puts(", ")
         ll_putc(34)
-        if cg_llvm_target != 0:
+        if cg_llvm_target == LLT_THUMBV7EM:
+            # Thumb-2 pass-through: the body is emitted VERBATIM (no x86 remap).
+            # The Adder form has no operands, so the contract is the AAPCS
+            # call-clobbered integer set: the body may use r0-r3, r12 and lr as
+            # scratch and may write memory and flags; it must preserve r4-r11,
+            # sp and every FP register (docs/cortex_m7.md).
+            ll_puts("~{r0},~{r1},~{r2},~{r3},~{r12},~{lr},~{memory},~{cc}")
+        elif cg_llvm_target != 0:
             # aarch64 has no rax..r15 GPR names.  Barriers touch no GPRs; the
             # mul128/rng remaps (ll_emit_aarch64_asm) use x9..x13 as scratch, so
             # clobber those plus memory + condition flags.
@@ -1588,6 +1654,12 @@ def llvm_emit_value(v: uint32):
         # memory.  The N+1 lowered operands [num, a1..aN] live on the use-list in
         # REVERSE (head = last).  Emit ONE tied input register per operand in ABI
         # order and read the result (rax) as an i64.
+        if cg_llvm_target == LLT_THUMBV7EM:
+            # Bare metal: there is no Linux kernel to `svc` into, and the x86
+            # syscall numbers baked into `__syscallN` mean nothing here.  A
+            # silent `svc #0` with a Linux number would be a miscompile.
+            cg_fail(16, sv_ast[v])
+            return
         sn: uint32 = sv_argn[v]
         sca: Array[8, uint32]
         sidx: int32 = cast[int32](sn) - 1
@@ -1828,7 +1900,20 @@ def llvm_emit_function(fn: uint32, entry: uint32):
     # IR govern, and our defines carried none, so every function red-zoned. The
     # attribute must be emitted explicitly here. (Native backend is immune: it
     # builds real frames and never uses the red zone.)
-    ll_puts(") noredzone {\n")
+    if cg_llvm_target == LLT_THUMBV7EM:
+        # nounwind: no .ARM.exidx / __aeabi_unwind_cpp_pr0 reference (there is
+        # no unwinder on bare metal).  "no-builtins": the clang -ffreestanding
+        # contract — LLVM must not turn a byte loop into a memcpy/memset CALL
+        # (the runtime's own memcpy/memset are written in Adder and would
+        # recurse into themselves).
+        ll_puts(") noredzone nounwind ")
+        ll_putc(34)
+        ll_puts("no-builtins")
+        ll_putc(34)
+        ll_puts(" {\n")
+    else:
+        ll_puts(") noredzone {\n")
+    llvm_cur_fn = fn
 
     llvm_tmp = 1
     ssa_build_domtree()                   # populates sb_rpo (entry first)
@@ -1870,6 +1955,7 @@ def llvm_emit_program(prog: uint32):
     llvm_stat_emitted = 0
     llvm_stat_bailed = 0
     llvm_tpidr_meta_done = 0
+    llvm_bail_fn = 0
     if prog == 0:
         return
     # The LLVM backend models LOCAL MEMORY (address-taken scalars, local arrays,
@@ -1909,9 +1995,21 @@ def llvm_emit_program(prog: uint32):
     if cg_err != 0:
         return
 
+    if cg_llvm_target == LLT_THUMBV7EM:
+        # A 32-bit target MUST state its datalayout: without one LLVM assumes
+        # 64-bit pointers when it parses the module, and inttoptr/ptrtoint/GEP
+        # folding would be done at the wrong width.  This is clang's own string
+        # for thumbv7em-none-eabihf (clang 19).
+        ll_puts("target datalayout = ")
+        ll_putc(34)
+        ll_puts("e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64")
+        ll_putc(34)
+        ll_putc(10)
     ll_puts("target triple = ")
     ll_putc(34)
-    if cg_llvm_target != 0:
+    if cg_llvm_target == LLT_THUMBV7EM:
+        ll_puts("thumbv7em-none-eabihf")
+    elif cg_llvm_target != 0:
         ll_puts("aarch64-unknown-linux-gnu")
     else:
         ll_puts("x86_64-pc-linux-gnu")
@@ -1942,6 +2040,16 @@ def llvm_emit_program(prog: uint32):
                 llvm_stat_emitted = llvm_stat_emitted + 1
             else:
                 llvm_stat_bailed = llvm_stat_bailed + 1
+                if cg_llvm_target == LLT_THUMBV7EM and llvm_bail_fn == 0:
+                    # thumbv7em has NO fallback backend to supply a function the
+                    # SSA subset rejects (x86 has the hand-written codegen), so
+                    # a bail is a hard compile error, not a silent hole that
+                    # surfaces later as an undefined symbol at link time.
+                    llvm_bail_fn = cur
+                    llvm_bail_reason = ssa_bail_reason
+                    llvm_bail_site = ssa_bail_site
+                    llvm_bail_line = ssa_bail_line
+                    cg_fail(18, cur)
                 ll_puts("; BAILED @")
                 ll_put_name(nd_name_off[cur], nd_name_len[cur])
                 ll_puts(" reason=")
