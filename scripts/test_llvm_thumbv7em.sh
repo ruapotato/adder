@@ -320,5 +320,16 @@ done
 "$HOST_AC" --backend=llvm tests/thumbv7em/extern_float.ad "$T/xf_x86.ll" 2>/dev/null
 if "$CLANG" -Wno-override-module -O2 -c "$T/xf_x86.ll" -o "$T/xf_x86.o" 2>"$T/err"; then ok "x86_64 module assembles"; else bad "clang rejected the x86_64 module: $(head -3 "$T/err")"; fi
 
+echo "$TAG named array lengths"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/arrlen.ad "$T/al.ll" 2>"$T/err" || bad "arrlen.ad: $(cat "$T/err")"
+expect_eq "Array[AL_N, uint32] is 20 bytes" "$(grep -c '^@al_a = .*\[20 x i8\]' "$T/al.ll")" 1
+expect_eq "Array[AL_ROWS * AL_COLS, uint8] (imported constants) is 48 bytes" "$(grep -c '^@al_b = .*\[48 x i8\]' "$T/al.ll")" 1
+expect_eq "Array[2 * AL_N, uint16] is 20 bytes" "$(grep -c '^@al_c = .*\[20 x i8\]' "$T/al.ll")" 1
+expect_eq "Array[AL_ROWS, uint64] is 48 bytes" "$(grep -c '^@al_d = .*\[48 x i8\]' "$T/al.ll")" 1
+expect_eq "a local Array[AL_COLS, uint8] is 8 bytes" "$(count "$T/al.ll" al_use 'alloca .8 x i8.,')" 1
+rm -f "$T/nal.ll"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/neg_arrlen.ad "$T/nal.ll" 2>"$T/err"; rc=$?
+if [ $rc -ne 0 ] && grep -q "parse error at line 2" "$T/err"; then ok "an unknown name as an array length is a parse error"; else bad "neg_arrlen.ad accepted (exit $rc)"; fi
+
 if [ $fails -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
 echo "$TAG FAIL ($fails assertion(s))"; exit 1

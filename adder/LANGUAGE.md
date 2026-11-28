@@ -241,7 +241,12 @@ both are signed, the signed variant (`setl`/`setle`/`setg`/`setge`,
 # Pointer to T
 p: Ptr[uint32]
 
-# Fixed-size array. N must be a numeric literal. Stored inline:
+# Fixed-size array. N is a numeric literal, the name of a module-level
+# integer constant declared before the use (in this file, or in a module
+# this file imports: `NBUF: uint32 = 16` ... `Array[NBUF, uint8]`), or a
+# product of those (`Array[ROWS * COLS, uint8]`). The length is the
+# constant's initial value, folded at parse time (self-hosted compiler
+# only; the Python seed takes a literal). Stored inline:
 # in a local frame, on the stack; as a global, in .bss (zero-init)
 # or .data (string-initialised). NO heap involvement.
 buf: Array[16, uint8]

@@ -396,6 +396,7 @@ def parser_init():
     p_err = 0
     p_err_line = 0
     p_vol_array = 0
+    p_const_n = 0
     p_cabi_n = 0
 
 
@@ -527,6 +528,54 @@ def tok_text_is(tok_idx: uint32, lit: Ptr[uint8]) -> uint32:
 
 
 # -----------------------------------------------------------------------
+# Named array lengths.  `Array[N, T]` takes for N a number, the name of a
+# module-level integer constant (`N: uint32 = 64`, declared earlier in the
+# merged source: in this file above the use, or in an imported module), or a
+# product of those (`Array[ROWS * COLS, uint8]`).  The length is the
+# constant's initial value, folded here; the parser records every top-level
+# `NAME: <integer type> = <integer literal>` as it goes.
+# -----------------------------------------------------------------------
+P_CONST_MAX: uint32 = 16384
+p_const_off: Array[16384, uint32]
+p_const_len: Array[16384, uint32]
+p_const_val: Array[16384, uint64]
+p_const_n: uint32 = 0
+
+
+def p_const_note(name_off: uint32, name_len: uint32, val: uint64):
+    if p_const_n >= P_CONST_MAX:
+        return
+    p_const_off[p_const_n] = name_off
+    p_const_len[p_const_n] = name_len
+    p_const_val[p_const_n] = val
+    p_const_n = p_const_n + 1
+
+
+# One factor of an array length at the cursor: a number or a recorded
+# constant's name.  Anything else is a parse error.
+def parse_array_len_term() -> uint64:
+    if check(TOK_NUMBER) != 0:
+        v: uint64 = tok_num_val[p_pos]
+        advance()
+        return v
+    if check(TOK_IDENT) != 0:
+        toff: uint32 = tok_val_start[p_pos]
+        tlen: uint32 = tok_val_len[p_pos]
+        k: uint32 = p_const_n
+        while k > 0:
+            k = k - 1
+            if p_const_len[k] == tlen:
+                j: uint32 = 0
+                while j < tlen and strbuf[p_const_off[k] + j] == strbuf[toff + j]:
+                    j = j + 1
+                if j == tlen:
+                    advance()
+                    return p_const_val[k]
+    p_err = 1
+    return 0
+
+
+# -----------------------------------------------------------------------
 # Forward-declared mutual recursion is handled by Adder's two-pass
 # compile (all defs are visible regardless of order). The grammar is a
 # standard recursive-descent cascade mirroring compiler/parser.py.
@@ -650,12 +699,9 @@ def parse_type() -> uint32:
     if t == TOK_ARRAY:
         advance()
         expect(TOK_LBRACKET)
-        sz: uint64 = 0
-        if check(TOK_NUMBER) != 0:
-            sz = tok_num_val[p_pos]
-            advance()
-        else:
-            p_err = 1
+        sz: uint64 = parse_array_len_term()
+        while accept(TOK_STAR) != 0:
+            sz = sz * parse_array_len_term()
         expect(TOK_COMMA)
         et: uint32 = parse_type()
         expect(TOK_RBRACKET)
@@ -2895,6 +2941,8 @@ def parse_program() -> uint32:
                 gv: uint32 = node_new(ND_VAR_DECL)
                 nd_name_off[gv] = name_off
                 nd_name_len[gv] = name_len
+                if val != 0 and ty != 0 and nd_kind[val] == ND_INT_LIT and nd_kind[ty] == ND_TYPE:
+                    p_const_note(name_off, name_len, nd_num[val])
                 nd_a[gv] = ty
                 nd_b[gv] = val
                 if dhead == 0:

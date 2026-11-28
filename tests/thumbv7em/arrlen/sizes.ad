@@ -1,0 +1,3 @@
+# Constants another module imports as array lengths (tests/thumbv7em/arrlen.ad).
+AL_ROWS: uint32 = 6
+AL_COLS: uint64 = 8

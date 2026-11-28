@@ -1,0 +1,6 @@
+# An array length that is no number and no constant declared before it.
+nal_a: Array[NAL_UNKNOWN, uint8]
+
+
+def nal_f() -> uint32:
+    return 0

@@ -1,0 +1,17 @@
+# Named array lengths: a module-level integer constant, one imported from
+# another module, and products of those and numbers.
+from tests.thumbv7em.arrlen.sizes import AL_ROWS, AL_COLS
+
+AL_N: uint32 = 5
+al_a: Array[AL_N, uint32]
+al_b: Array[AL_ROWS * AL_COLS, uint8]
+al_c: Array[2 * AL_N, uint16]
+al_d: Array[AL_ROWS, uint64]
+
+
+def al_use(i: uint32) -> uint32:
+    loc: Array[AL_COLS, uint8]
+    loc[0] = 1
+    al_a[i] = AL_N
+    al_d[0] = 0
+    return al_a[i] + cast[uint32](al_b[1]) + cast[uint32](loc[0]) + cast[uint32](al_c[1])
