@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# &a[i] where the elements are a class (24 bytes here): the element address
+# must step by the class's size.  It stepped by 8 (prim_type_size of a class
+# name) for a Ptr[Class] parameter or local, a global Ptr[Class], and a local
+# Array[N, Class] -- whose slot was also N*8 bytes.  run_all() returns 0, or
+# the number of the first case that is wrong.  scripts/test_llvm_thumbv7em.sh.
+class Op:
+    kind: uint32
+    x: int32
+    y: int32
+    w: uint64
+
+ops: Array[8, Op]
+gop: Ptr[Op]
+
+
+def addr_global(i: uint32) -> uint64:
+    return cast[uint64](&ops[i])
+
+
+def addr_param(base: Ptr[Op], i: uint32) -> uint64:
+    return cast[uint64](&base[i])
+
+
+def addr_gptr(i: uint32) -> uint64:
+    return cast[uint64](&gop[i])
+
+
+def local_array() -> int64:
+    lo: Array[4, Op]
+    k: uint32 = 0
+    while k < 4:
+        lo[k].kind = k + 1
+        lo[k].w = cast[uint64](k) * 1000
+        k = k + 1
+    if cast[uint64](&lo[3]) - cast[uint64](&lo[0]) != 72:
+        return 1
+    p: Ptr[Op] = &lo[2]
+    if p.kind != 3 or p.w != 2000:
+        return 2
+    if lo[3].kind != 4:
+        return 3
+    return 0
+
+
+def run_all() -> int64:
+    b: uint64 = cast[uint64](&ops[0])
+    if addr_global(5) != b + 120:
+        return 10
+    if addr_param(&ops[0], 3) != b + 72:
+        return 11
+    gop = &ops[0]
+    if addr_gptr(2) != b + 48:
+        return 12
+    q: Ptr[Op] = &ops[0]
+    if cast[uint64](&q[7]) != b + 168:
+        return 13
+    ops[6].y = 77
+    if q[6].y != 77:
+        return 14
+    return local_array()

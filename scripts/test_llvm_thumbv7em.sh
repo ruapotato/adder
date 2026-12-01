@@ -331,5 +331,26 @@ rm -f "$T/nal.ll"
 "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/neg_arrlen.ad "$T/nal.ll" 2>"$T/err"; rc=$?
 if [ $rc -ne 0 ] && grep -q "parse error at line 2" "$T/err"; then ok "an unknown name as an array length is a parse error"; else bad "neg_arrlen.ad accepted (exit $rc)"; fi
 
+echo "$TAG &a[i] on class elements"
+# Thumb-2: the element step is the class's 24 bytes; the local Array[4, Op] is
+# 96 bytes.
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/classidx.ad "$T/ci.ll" 2>"$T/err" || bad "classidx.ad: $(cat "$T/err")"
+expect_eq "&base[i] on a Ptr[Op] parameter steps 24" "$(count "$T/ci.ll" addr_param 'mul i64 %v[0-9]+, 24')" 1
+expect_eq "&gop[i] on a global Ptr[Op] steps 24" "$(count "$T/ci.ll" addr_gptr 'mul i64 %v[0-9]+, 24')" 1
+expect_eq "a local Array[4, Op] is 96 bytes" "$(count "$T/ci.ll" local_array 'alloca .96 x i8.,')" 1
+if "$CLANG" $CF -O2 -c "$T/ci.ll" -o "$T/ci.o" 2>"$T/err"; then ok "clang -O2 accepts the module"; else bad "clang: $(head -3 "$T/err")"; fi
+# Run it on the host through the x86_64 LLVM lane (the same front end and
+# SSA lowering): run_all() must return 0.
+printf '#include <stdio.h>\n#include <stdint.h>\nextern int64_t run_all(void);\nint main(void){int64_t r=run_all();printf("%%lld\\n",(long long)r);return r!=0;}\n' > "$T/drv.c"
+for f in classidx; do
+    if "$HOST_AC" --backend=llvm tests/thumbv7em/$f.ad "$T/$f.x.ll" 2>"$T/err" \
+            && "$CLANG" -Wno-override-module -O2 -c "$T/$f.x.ll" -o "$T/$f.x.o" 2>>"$T/err" \
+            && "$CLANG" -no-pie "$T/$f.x.o" "$T/drv.c" -o "$T/$f.x" 2>>"$T/err"; then
+        r=$("$T/$f.x"); expect_eq "$f.ad run on the host (x86_64 LLVM lane): run_all()" "$r" 0
+    else
+        bad "$f.ad does not build for the host: $(head -3 "$T/err")"
+    fi
+done
+
 if [ $fails -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
 echo "$TAG FAIL ($fails assertion(s))"; exit 1
