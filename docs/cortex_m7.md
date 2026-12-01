@@ -65,6 +65,10 @@ addresses. **Writing through a literal's address is undefined on this target**
 (LLVM may assume it never happens; on HackOS the MPU makes it a fault). Code
 that needs a writable buffer must use an `Array[N, uint8]`.
 
+A global `g: Ptr[uint8] = "text"` holds the literal's address (on every LLVM
+target; the native lane refuses it). Before branch `fixes-2026-12` it was
+silently a null pointer.
+
 ### Size optimisation
 
 `--llvm-optsize` adds `optsize` to every function, `--llvm-minsize` adds
