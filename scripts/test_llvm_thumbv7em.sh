@@ -331,18 +331,24 @@ rm -f "$T/nal.ll"
 "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/neg_arrlen.ad "$T/nal.ll" 2>"$T/err"; rc=$?
 if [ $rc -ne 0 ] && grep -q "parse error at line 2" "$T/err"; then ok "an unknown name as an array length is a parse error"; else bad "neg_arrlen.ad accepted (exit $rc)"; fi
 
-echo "$TAG &a[i] on class elements"
+echo "$TAG &a[i] on class elements; a global Ptr[uint8] = \"literal\""
 # Thumb-2: the element step is the class's 24 bytes; the local Array[4, Op] is
-# 96 bytes.
+# 96 bytes; the string global's initialiser is the literal's address.
 "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/classidx.ad "$T/ci.ll" 2>"$T/err" || bad "classidx.ad: $(cat "$T/err")"
 expect_eq "&base[i] on a Ptr[Op] parameter steps 24" "$(count "$T/ci.ll" addr_param 'mul i64 %v[0-9]+, 24')" 1
 expect_eq "&gop[i] on a global Ptr[Op] steps 24" "$(count "$T/ci.ll" addr_gptr 'mul i64 %v[0-9]+, 24')" 1
 expect_eq "a local Array[4, Op] is 96 bytes" "$(count "$T/ci.ll" local_array 'alloca .96 x i8.,')" 1
-if "$CLANG" $CF -O2 -c "$T/ci.ll" -o "$T/ci.o" 2>"$T/err"; then ok "clang -O2 accepts the module"; else bad "clang: $(head -3 "$T/err")"; fi
-# Run it on the host through the x86_64 LLVM lane (the same front end and
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/strglobal.ad "$T/sg.ll" 2>"$T/err" || bad "strglobal.ad: $(cat "$T/err")"
+expect_eq "SG_LONG holds the address of an 85-byte literal" "$(grep -cE '^@SG_LONG = dso_local global <[{] ptr, i32 [}]> <[{] ptr @[.]Lstr[0-9]+, i32 0 [}]>, align 8$' "$T/sg.ll")/$(grep -c '^@[.]Lstr[0-9]* = internal constant .85 x i8.' "$T/sg.ll")" 1/1
+expect_eq "SG_ZERO stays a zero slot" "$(grep -c '^@SG_ZERO = dso_local global .8 x i8. zeroinitializer' "$T/sg.ll")" 1
+if "$CLANG" $CF -O2 -c "$T/sg.ll" -o "$T/sg.o" 2>"$T/err" && "$CLANG" $CF -O2 -c "$T/ci.ll" -o "$T/ci.o" 2>>"$T/err"; then ok "clang -O2 accepts both modules"; else bad "clang: $(head -3 "$T/err")"; fi
+rm -f "$T/sgn.o"
+"$HOST_AC" --target=x86_64-adder-user tests/thumbv7em/strglobal.ad "$T/sgn.o" 2>"$T/err"; rc=$?
+if [ $rc -ne 0 ] && grep -q "needs the LLVM lane" "$T/err"; then ok "the native lane refuses it (no silent null pointer)"; else bad "native lane: exit $rc: $(cat "$T/err")"; fi
+# Run both on the host through the x86_64 LLVM lane (the same front end and
 # SSA lowering): run_all() must return 0.
 printf '#include <stdio.h>\n#include <stdint.h>\nextern int64_t run_all(void);\nint main(void){int64_t r=run_all();printf("%%lld\\n",(long long)r);return r!=0;}\n' > "$T/drv.c"
-for f in classidx; do
+for f in classidx strglobal; do
     if "$HOST_AC" --backend=llvm tests/thumbv7em/$f.ad "$T/$f.x.ll" 2>"$T/err" \
             && "$CLANG" -Wno-override-module -O2 -c "$T/$f.x.ll" -o "$T/$f.x.o" 2>>"$T/err" \
             && "$CLANG" -no-pie "$T/$f.x.o" "$T/drv.c" -o "$T/$f.x" 2>>"$T/err"; then

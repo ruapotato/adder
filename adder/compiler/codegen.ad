@@ -903,6 +903,8 @@ def cg_err_text() -> Ptr[char]:
         return "`volatile` on a local variable or parameter has no effect (it is an SSA value); use a global or a Ptr[volatile T]"
     if cg_err_reason == 20:
         return "Array[N, volatile T] is not supported (element accesses would not be volatile); index a Ptr[volatile T] instead"
+    if cg_err_reason == 22:
+        return "a global Ptr initialised with a string literal needs the LLVM lane (--backend=llvm)"
     return "unknown"
 
 
@@ -1375,6 +1377,13 @@ glob_is_percpu: Array[1024, uint32]
 # 1 => the global was declared `volatile T` (LLVM lane only; see parser.ad
 # nd_tvol).  Read by ssa.ad's scalar-global load/store to mark them volatile.
 glob_is_vol: Array[1024, uint32]
+# `g: Ptr[T] = "text"`: 1 + the ND_STRING_LIT node of the initialiser (0: none).
+# The slot's data bytes are zero; the LLVM lane emits the pointer to the
+# literal as the global's initialiser (llvm_emit_globals).  The native lane
+# has no absolute data relocation for it and rejects the declaration.
+glob_init_str: Array[1024, uint32]
+# 1 while llvm_emit_program lays out the globals (set by ssa_llvm.ad).
+cg_llvm_lane: uint32 = 0
 glob_count: uint32 = 0
 
 # Per-CPU template byte size accumulated as Percpu[T] globals are laid out.
@@ -2856,6 +2865,7 @@ def glob_define(name_off: uint32, name_len: uint32, data_off: uint32, elem_size:
     glob_is_float[glob_count] = 0
     glob_is_percpu[glob_count] = 0
     glob_is_vol[glob_count] = 0
+    glob_init_str[glob_count] = 0
     glob_count = glob_count + 1
     return data_off
 
@@ -18513,6 +18523,18 @@ def layout_global(decl: uint32):
                 gdata[pbase + pi] = cast[uint8](pv & 255)
                 pv = pv >> 8
                 pi = pi + 1
+        elif val != 0 and nd_kind[val] == ND_STRING_LIT:
+            # `g: Ptr[uint8] = "text"`: the slot holds the literal's address.
+            # It used to fall to the .bss branch below and read as a null
+            # pointer (on Cortex-M: whatever bytes the vector table at 0 held).
+            if cg_llvm_lane == 0:
+                cg_fail(22, val)
+                return
+            sbase: uint32 = gdata_reserve(8)
+            glob_define(nd_name_off[decl], nd_name_len[decl], sbase, 0, 8)
+            glob_set_ptr_size(psz)
+            glob_set_type_node(tnode)
+            glob_init_str[glob_count - 1] = val + 1
         else:
             pbss: uint32 = bss_reserve(8)
             glob_define(nd_name_off[decl], nd_name_len[decl], pbss, 0, 8)

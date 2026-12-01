@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A global Ptr[uint8] initialised with a string literal points at the whole
+# literal.  It was laid out as a zero (.bss) slot: a null pointer, which on a
+# Cortex-M reads the vector table at address 0 (the "6 characters" seen).
+# run_all() returns 0 or the number of the first wrong case.
+SG_LONG: Ptr[uint8] = "# a test card\nfill 0 0 480 320 #000080\nglyphs 18 130 \"Hello from /dev/draw\" #ffff00\n"
+SG_SHORT: Ptr[uint8] = "ok"
+SG_EMPTY: Ptr[uint8] = ""
+SG_ZERO: Ptr[uint8] = 0
+
+
+def sg_len(p: Ptr[uint8]) -> int64:
+    i: int64 = 0
+    while p[i] != 0:
+        i = i + 1
+    return i
+
+
+def run_all() -> int64:
+    if cast[uint64](SG_LONG) == 0:
+        return 1
+    if sg_len(SG_LONG) != 84:
+        return 2
+    if SG_LONG[83] != 10 or SG_LONG[54] != 72:
+        return 3
+    if sg_len(SG_SHORT) != 2 or SG_SHORT[1] != 107:
+        return 4
+    if cast[uint64](SG_EMPTY) == 0 or SG_EMPTY[0] != 0:
+        return 5
+    if cast[uint64](SG_ZERO) != 0:
+        return 6
+    SG_SHORT = "changed"
+    if sg_len(SG_SHORT) != 7:
+        return 7
+    return 0
