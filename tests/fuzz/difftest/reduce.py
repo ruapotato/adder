@@ -57,6 +57,13 @@ def interesting(src, a, b, work):
     return kb == "ok" and oa != ob
 
 
+# The generator clears every local aggregate right after its declaration (no
+# lane zeroes them); deleting a clearing line would make the program read
+# garbage, so such lines are kept.
+ZEROING = re.compile(r"^\s+[A-Za-z_]\w*(\[\d+\])*(\.\w+(\[\d+\])*)* = "
+                     r"(cast\[\w+\]\(0(\.0)?\)|0\.0)$")
+
+
 def block_end(lines, i):
     """Index past the indented block that line i heads (or i + 1)."""
     ind = len(lines[i]) - len(lines[i].lstrip())
@@ -79,7 +86,7 @@ def reduce(src, a, b, work):
         changed = False
         i = len(lines) - 1
         while i >= 0:
-            if not lines[i].strip() or lines[i].startswith("    return "):
+            if not lines[i].strip() or lines[i].startswith("    return ") or ZEROING.match(lines[i]):
                 # keep blank lines and each function's final return (a
                 # function that falls off its end returns garbage)
                 i -= 1
