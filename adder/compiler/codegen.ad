@@ -18618,6 +18618,17 @@ def layout_global(decl: uint32):
     have_const: uint32 = 0
     if val != 0:
         have_const = const_int_value(val, &folded_v)
+        if have_const == 0 and (nd_kind[val] == ND_BOOL_LIT or nd_kind[val] == ND_CHAR_LIT):
+            # `flag: bool = True`, `sep: char = ':'`: literals with an integer
+            # value (they used to fall to the zero-filled .bss below).
+            folded_v = cast[int64](nd_num[val])
+            have_const = 1
+        if have_const == 0:
+            # Anything else (`n: int32 = A * 4`, a call, a name) is refused, as
+            # the seed refuses it ("must have an integer initializer"); it was
+            # silently zero.
+            cg_fail(1, val)
+            return
     if have_const != 0 and folded_v != 0:
         base: uint32 = gdata_reserve(sz)
         glob_define(nd_name_off[decl], nd_name_len[decl], base, 0, sz)

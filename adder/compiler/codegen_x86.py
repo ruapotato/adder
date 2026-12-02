@@ -1652,6 +1652,12 @@ class X86CodeGen:
                     and isinstance(value.operand, IntLiteral):
                 neg = True
                 value = value.operand
+            # `flag: bool = True` / `sep: char = ':'` are literals with an
+            # integer value too (the self-hosted compiler used to zero them).
+            if isinstance(value, BoolLiteral):
+                value = IntLiteral(1 if value.value else 0)
+            elif isinstance(value, CharLiteral) and len(value.value) == 1:
+                value = IntLiteral(ord(value.value))
             if not isinstance(value, IntLiteral):
                 raise CodeGenError(
                     f"x86: global '{g.name}' must have an integer "

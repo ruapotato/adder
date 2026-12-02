@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Scalar globals initialised with literals, including `bool = True` and
+# `char = 'z'`: the self-hosted compiler (native and LLVM) zero-filled those
+# two, and every initialiser it could not fold (the seed refuses them),
+# silently.  Narrow signed values must load sign-extended.
+# lanes: seed llvm thumb ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+g1: int8 = -5
+g2: uint16 = 65535
+g3: int32 = -2147483648
+g4: uint64 = 18446744073709551615
+g7: bool = True
+g7f: bool = False
+g8: int16 = -32768
+g9: uint8 = 0xFF
+g10: int64 = -9223372036854775808
+g13: char = 'z'
+g14: uint8 = ':'
+
+def main() -> int32:
+    pr(cast[uint64](g1))
+    pr(cast[uint64](g2))
+    pr(cast[uint64](g3))
+    pr(g4)
+    pr(cast[uint64](g7))
+    pr(cast[uint64](g7f))
+    pr(cast[uint64](g8))
+    pr(cast[uint64](g9))
+    pr(cast[uint64](g10))
+    pr(cast[uint64](g13))
+    pr(cast[uint64](g14))
+    if g7:
+        pr(1)
+    g1 = g1 - 1
+    pr(cast[uint64](g1))
+    return 0
