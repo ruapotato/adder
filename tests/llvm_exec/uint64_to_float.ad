@@ -4,7 +4,9 @@
 # float of 2^63 or more converts to uint64 as that number.  The LLVM lane
 # used sitofp for every source, the seed and the native backend cvtsi2sd
 # (a uint64 of 2^63 or more became negative) and cvttsd2si (2^63 or more
-# became 2^63).
+# became 2^63).  On thumbv7em a conversion whose source is a sign-extended
+# 32-bit value is done from i32 -- but not when it is unsigned: a negative
+# int32 cast to uint64 is 2^64 - k.
 # lanes: seed llvm thumb ad adopt
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
@@ -26,6 +28,7 @@ def pr(val: uint64):
 
 _fb: Array[1, float64]
 gu: uint64 = 18446744073709549568
+gi: int32 = -5
 
 def bits(x: float64) -> uint64:
     _fb[0] = x
@@ -50,4 +53,7 @@ def main() -> int32:
     f32: float32 = cast[float32](9.3e18)
     pr(cast[uint64](f32))
     pr(bits(1.0 + gu))
+    pr(bits(cast[float64](cast[uint64](gi))))
+    pr(bits(cast[float64](gi)))
+    pr(bits(cast[float64](cast[uint64](cast[uint32](gi)))))
     return 0

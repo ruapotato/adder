@@ -1586,7 +1586,11 @@ def llvm_emit_value(v: uint32):
         # load) convert from i32 instead: sext source -> sitofp i32, zext source
         # -> uitofp i32 (equal to the signed i64 conversion, the value being
         # non-negative).  Other targets keep the i64 form (byte-identical).
-        if cg_llvm_target == LLT_THUMBV7EM and ll_i2f_narrow_src(sv_a[v]) != 0:
+        # Only when the 32-bit conversion gives the same value: a zero-extended
+        # source either way, a sign-extended one only for a SIGNED conversion
+        # (`cast[float64](cast[uint64](i32))` of a negative i32 is a uint64 of
+        # 2^64 - k, which sitofp i32 made negative).
+        if cg_llvm_target == LLT_THUMBV7EM and ll_i2f_narrow_src(sv_a[v]) != 0 and (sv_c[sv_a[v]] == 0 or sv_c[v] != 0):
             nsrc: uint32 = sv_a[v]
             nt32: uint32 = ll_new_tmp()
             ll_puts("  ")
