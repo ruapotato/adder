@@ -150,6 +150,7 @@ from compiler.codegen import (
     type_is_unsigned,
     binop_use_signed,
     ps_report,
+    call_fn_type,
     rel_setcc,
     syscall_builtin_args,
     io_intrinsic_id,
@@ -3920,10 +3921,25 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # Direct call to a named function only.  Callee (nd_a) must be a bare
     # ident that is NOT a local (a function symbol); args are lowered values.
     callee: uint32 = nd_a[node]
-    if callee == 0 or nd_kind[callee] != ND_IDENT:
+    if callee == 0:
         ssa_set_bail_at(SBR_NONSUBSET_EXPR, 27)
         return 0
-    cid: uint32 = nm_intern(nd_name_off[callee], nd_name_len[callee])
+    cid: uint32 = NM_MAX
+    callee_val: uint32 = 0
+    fnty: uint32 = 0                          # Fn[R, A...] of an indirect callee
+    if nd_kind[callee] != ND_IDENT:
+        # A call through a Fn-typed array element or field (`fns[i]()`,
+        # `s.f()`, `p[0].f()`; codegen.ad's prepass recorded the Fn type):
+        # an indirect call through the callee expression's value.
+        fnty = call_fn_type(node)
+        if fnty == 0 or ssa_mm_call() == 0:
+            ssa_set_bail_at(SBR_NONSUBSET_EXPR, 27)
+            return 0
+        callee_val = ssa_lower_expr(callee, ssa_cur_bb)
+        if callee_val == 0:
+            return 0
+    else:
+        cid = nm_intern(nd_name_off[callee], nd_name_len[callee])
     # INDIRECT call through a function-POINTER value (LLVM path only): the callee
     # is either a LOCAL fn-pointer variable (`p()`) or a MODULE-SCOPE global
     # fn-pointer variable (`hook()`, e.g. kmod_linux_load_hook).  Lower the callee
@@ -3931,9 +3947,9 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # the emitter renders `inttoptr i64 <val> to ptr` + a `call` through it.  The
     # native path (ssa_mem_model==0) is UNCHANGED — a local fn-pointer still bails
     # and a global-fn-pointer call still lowers directly in codegen.ad.
-    callee_val: uint32 = 0
-    fnty: uint32 = 0                          # Fn[R, A...] of an indirect callee
-    if cid < NM_MAX and ssa_islocal[cid] != 0:
+    if callee_val != 0:
+        pass
+    elif cid < NM_MAX and ssa_islocal[cid] != 0:
         fnty = ssa_local_fntype[cid]
         if ssa_mm_call() == 0:
             # calling through a local (fn-pointer) -> bail (indirect not modeled).

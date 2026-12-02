@@ -644,6 +644,22 @@ class X86CodeGen:
                     if isinstance(ft, FunctionPointerType):
                         return ft.return_type
                 return rt
+            # a call through a Fn[R, ...] element or field returns R
+            ft2 = self.get_expr_type(expr.func)
+            if isinstance(ft2, FunctionPointerType):
+                return ft2.return_type
+            return None
+        from .ast_nodes import MethodCallExpr as _MCE
+        if isinstance(expr, _MCE):
+            # `obj.f(...)` through a Fn[R, ...] field (not a method) returns R
+            ot = self.get_expr_type(expr.obj)
+            if isinstance(ot, PointerType):
+                ot = ot.base_type
+            sn = getattr(ot, "name", None)
+            if sn in self.structs and expr.method not in self.class_methods.get(sn, {}):
+                for fname, ftype, _ in self.structs[sn].fields:
+                    if fname == expr.method and isinstance(ftype, FunctionPointerType):
+                        return ftype.return_type
             return None
         if isinstance(expr, ContainerOfExpr):
             # Result is a pointer to the enclosing struct, so subsequent
@@ -6582,6 +6598,13 @@ class X86CodeGen:
 
         table = self.class_methods.get(class_name)
         if table is None or mc.method not in table:
+            # `obj.f(args)` where f is a Fn[...] FIELD (not a method): a call
+            # through the field's function pointer, as in C.
+            for fname, ftype, _ in self.structs[class_name].fields:
+                if fname == mc.method and isinstance(ftype, FunctionPointerType):
+                    self.gen_call(CallExpr(MemberExpr(mc.obj, mc.method, span=getattr(mc, "span", None)),
+                                           list(mc.args), span=getattr(mc, "span", None)))
+                    return
             span = getattr(mc, "span", None)
             raise CodeGenError(
                 f"x86: class '{class_name}' has no method "

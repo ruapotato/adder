@@ -667,6 +667,23 @@ def register_handler(fn: Fn[int32, Ptr[uint8], uint64]):
     on_packet = fn
 ```
 
+A function pointer held in an array element or a class field is called
+straight through it, as in C:
+
+```python
+handlers: Array[4, Fn[int32, Ptr[uint8], uint64]]
+rc = handlers[i](buf, n)
+
+class Dev:
+    busy: Fn[uint32]
+rc2: uint32 = devs[i].busy()        # devs: Array[N, Dev]
+rc3: uint32 = d[0].busy()           # d: Ptr[Dev]
+```
+
+`obj.f(args)` is a method call when obj's class has a method `f`, and a
+call through the field `f` when it has a `Fn[...]` field of that name
+instead. The call's result has the `Fn` type's result type.
+
 And null-check before invoking (cast `0` to the matching `Fn[…]` type):
 
 ```python

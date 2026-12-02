@@ -13218,10 +13218,15 @@ def arity_check_direct_call(node: uint32, fnnode: uint32, argc: uint32) -> uint3
 
 def gen_call(node: uint32):
     callee: uint32 = nd_a[node]
+    # A call through a Fn-typed array element or field (`fns[i]()`, `s.f()`):
+    # an indirect call through the value of the callee expression.  Any other
+    # non-name callee is outside this backend.
+    nonid: uint32 = 0
     if nd_kind[callee] != ND_IDENT:
-        # Only direct calls to a bare name are in scope.
-        cg_fail(8, node)
-        return
+        if call_fn_type(node) == 0:
+            cg_fail(8, node)
+            return
+        nonid = 1
     argc: uint32 = nd_aux[node]
 
     # --- len(slice) sugar -> the fat pointer's runtime len field ---------
@@ -13346,7 +13351,7 @@ def gen_call(node: uint32):
             if gci != 0:
                 is_glob_fnptr = 1
     is_indirect: uint32 = 0
-    if is_local_call != 0 or is_glob_fnptr != 0:
+    if is_local_call != 0 or is_glob_fnptr != 0 or nonid != 0:
         is_indirect = 1
 
     # By-value aggregate ARGUMENTS (roadmap increment 9): a DIRECT, positional
@@ -13365,7 +13370,9 @@ def gen_call(node: uint32):
     # (keeps %rsp 16-aligned at the call), reclaimed into %r11 before the call.
     # Mirrors codegen_x86.gen_call's indirect path.
     if is_indirect != 0:
-        if is_local_call != 0:
+        if nonid != 0:
+            gen_expr(callee)                  # the element / field's pointer value
+        elif is_local_call != 0:
             emit_load_local_rax(icall_off)    # local function pointer -> %rax
         else:
             gci2: uint32 = glob_lookup(nd_name_off[callee], nd_name_len[callee])
@@ -13804,6 +13811,10 @@ def member_index_elem(memnode: uint32, out_signed: Ptr[uint32]) -> uint32:
 def call_return_type(callnode: uint32) -> uint32:
     callee: uint32 = nd_a[callnode]
     if nd_kind[callee] != ND_IDENT:
+        # a call through a Fn[R, ...] element or field returns R
+        cft: uint32 = call_fn_type(callnode)
+        if cft != 0:
+            return nd_a[cft]
         return 0
     cur: uint32 = cg_prog_decls
     while cur != 0:
@@ -19655,6 +19666,47 @@ def ps_note_sgn(e: uint32):
         ps_note_ctx(nd_b[e], sg)
 
 
+# The Fn type of a call through a non-identifier callee (ps_expr), 0 if none.
+def call_fn_type(callnode: uint32) -> uint32:
+    return nd_sgn[callnode] >> 4
+
+
+# Rewrite ND_METHOD_CALL `e` (`obj.f(args)`) into ND_CALL through the member
+# `obj.f` when f is a Fn-typed field of obj's class and the class has no method
+# f.  Returns 1 when it did.
+def ps_fn_field_call(e: uint32) -> uint32:
+    ot: uint32 = ps_expr_type(nd_a[e])
+    if ot == 0:
+        return 0
+    if nd_kind[ot] == ND_PTR_TYPE:
+        ot = nd_a[ot]
+    si: uint32 = struct_lookup_by_node(ot)
+    if si == 0:
+        return 0
+    cls: uint32 = st_decl[si - 1]
+    if cls != 0 and method_owner(cls, nd_name_off[e], nd_name_len[e]) != 0:
+        return 0
+    fb: uint32 = st_field_base[si - 1]
+    fi: uint32 = 0
+    while fi < st_nfields[si - 1]:
+        if name_match(sf_name_off[fb + fi], sf_name_len[fb + fi], nd_name_off[e], nd_name_len[e]) != 0:
+            ft: uint32 = sf_decl_type[fb + fi]
+            if ft == 0 or nd_kind[ft] != ND_FN_TYPE:
+                return 0
+            m: uint32 = node_new(ND_MEMBER)
+            nd_a[m] = nd_a[e]
+            nd_name_off[m] = nd_name_off[e]
+            nd_name_len[m] = nd_name_len[e]
+            nd_line[m] = nd_line[e]
+            nd_kind[e] = ND_CALL
+            nd_a[e] = m
+            nd_name_off[e] = 0
+            nd_name_len[e] = 0
+            return 1
+        fi = fi + 1
+    return 0
+
+
 def ps_expr(e: uint32):
     if e == 0:
         return
@@ -19673,6 +19725,18 @@ def ps_expr(e: uint32):
                 # an integer converted to a float: by its own type's sign
                 ps_note_ctx(nd_b[e], ps_ity_sgn(ps_ity(nd_b[e])))
         return
+    if k == ND_METHOD_CALL:
+        # `obj.f(args)` where f is a Fn[...] FIELD of obj's class (and not a
+        # method): a call through the field, as in C (`s.f()`, `p[0].f()`)
+        if ps_fn_field_call(e) != 0:
+            k = ND_CALL
+    if k == ND_CALL and nd_kind[nd_a[e]] != ND_IDENT:
+        # a call through any Fn[R, ...]-typed expression (`fns[i]()`,
+        # `s.f()`): its Fn type is kept on the call node (nd_sgn bits 4-)
+        # for the backends: the result type, the parameter types
+        cft: uint32 = ps_expr_type(nd_a[e])
+        if cft != 0 and nd_kind[cft] == ND_FN_TYPE:
+            nd_sgn[e] = (nd_sgn[e] & 15) | (cft << 4)
     if k == ND_CALL or k == ND_METHOD_CALL or k == ND_SLICE_NEW:
         if k != ND_SLICE_NEW:
             ps_expr(nd_a[e])
