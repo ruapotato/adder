@@ -140,6 +140,30 @@ def main() -> int:
         print(f"[lexer_test] FAIL '9P2000: int32 = 100' tokens: {toks}")
         fail += 1
 
+    # ---- end of input: no hang, no phantom string ----------------------
+    # current_char() is '' at the end, and '' is `in` every string: a file
+    # ending in a space, a tab or a lone `f` used to loop forever in
+    # skip_whitespace / be taken for the start of an f-string.  Run each in a
+    # thread so a regression fails instead of hanging the test.
+    import threading
+    for src in ("x: int32 = 1\nclass ", "x: int32 = 1\n\t", "x: int32 = 1\n   ",
+                "x: int32 = 0x1F", "y: int32 = 2\nf", "z = 1.5e"):
+        box = {}
+
+        def lex(src=src, box=box):
+            try:
+                box["toks"] = tokenize(src)
+            except Exception as e:  # a diagnostic is fine, a hang is not
+                box["err"] = e
+        th = threading.Thread(target=lex, daemon=True)
+        th.start()
+        th.join(5)
+        if th.is_alive():
+            print(f"[lexer_test] FAIL end of input {src!r}: lexer hangs")
+            fail += 1
+        else:
+            print(f"[lexer_test] OK  end of input {src!r} terminates")
+
     print(f"[lexer_test] failures={fail}")
     if fail:
         print("[lexer_test] FAIL")

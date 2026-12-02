@@ -340,7 +340,7 @@ class Lexer:
 
     def skip_whitespace(self) -> None:
         """Skip spaces and tabs (not newlines)."""
-        while self.current_char() in ' \t':
+        while self.current_char() != '' and self.current_char() in ' \t':
             self.advance()
 
     def skip_comment(self) -> None:
@@ -477,7 +477,7 @@ class Lexer:
                 # Hex
                 value.append(self.advance())
                 value.append(self.advance())
-                while self.current_char() in '0123456789abcdefABCDEF_':
+                while self.current_char() != '' and self.current_char() in '0123456789abcdefABCDEF_':
                     if self.current_char() != '_':
                         value.append(self.current_char())
                     self.advance()
@@ -490,7 +490,7 @@ class Lexer:
                 # Binary
                 value.append(self.advance())
                 value.append(self.advance())
-                while self.current_char() in '01_':
+                while self.current_char() != '' and self.current_char() in '01_':
                     if self.current_char() != '_':
                         value.append(self.current_char())
                     self.advance()
@@ -503,7 +503,7 @@ class Lexer:
                 # Octal
                 value.append(self.advance())
                 value.append(self.advance())
-                while self.current_char() in '01234567_':
+                while self.current_char() != '' and self.current_char() in '01234567_':
                     if self.current_char() != '_':
                         value.append(self.current_char())
                     self.advance()
@@ -514,7 +514,7 @@ class Lexer:
                     raise LexerError("Invalid octal literal", start_line, start_col)
 
         # Decimal integer or float
-        while self.current_char() in '0123456789_':
+        while self.current_char() != '' and self.current_char() in '0123456789_':
             if self.current_char() != '_':
                 value.append(self.current_char())
             self.advance()
@@ -524,18 +524,18 @@ class Lexer:
         if self.current_char() == '.' and self.peek_char() != '.':
             is_float = True
             value.append(self.advance())
-            while self.current_char() in '0123456789_':
+            while self.current_char() != '' and self.current_char() in '0123456789_':
                 if self.current_char() != '_':
                     value.append(self.current_char())
                 self.advance()
 
         # Check for exponent
-        if self.current_char() in 'eE':
+        if self.current_char() != '' and self.current_char() in 'eE':
             is_float = True
             value.append(self.advance())
-            if self.current_char() in '+-':
+            if self.current_char() != '' and self.current_char() in '+-':
                 value.append(self.advance())
-            while self.current_char() in '0123456789_':
+            while self.current_char() != '' and self.current_char() in '0123456789_':
                 if self.current_char() != '_':
                     value.append(self.current_char())
                 self.advance()
@@ -700,7 +700,7 @@ class Lexer:
         # on `e` or `E` and the next char is `+`/`-` followed by a digit.
         # (Plain `e5` is already captured by the first greedy read; only
         # the signed-exponent form leaks out because `-`/`+` aren't alnum.)
-        if word and word[-1] in 'eE' and self.current_char() in '+-' and self.peek_char().isdigit():
+        if word and word[-1] in 'eE' and self.current_char() != '' and self.current_char() in '+-' and self.peek_char().isdigit():
             word += self.advance()  # consume sign
             word += self.read_alnum_word()
 
@@ -773,8 +773,9 @@ class Lexer:
             indent += 8  # Tabs are 8 spaces
             self.advance()
 
-        # Skip blank lines and comment-only lines
-        if self.current_char() == '\n' or self.current_char() == '#':
+        # Skip blank lines and comment-only lines (a whitespace-only last line
+        # without a newline is blank too: current_char() is '' there)
+        if self.current_char() in ('\n', '#', ''):
             return
 
         current_indent = self.indent_stack[-1]
@@ -848,19 +849,19 @@ class Lexer:
                 continue
 
             # F-strings
-            if ch == 'f' and self.peek_char() in '"\'':
+            if ch == 'f' and self.peek_char() != '' and self.peek_char() in '"\'':
                 self.tokens.append(self.read_fstring(self.peek_char()))
                 continue
 
             # Raw strings
-            if ch == 'r' and self.peek_char() in '"\'':
+            if ch == 'r' and self.peek_char() != '' and self.peek_char() in '"\'':
                 # For now, treat as regular string
                 self.advance()
                 self.tokens.append(self.read_string(self.current_char()))
                 continue
 
             # Byte strings
-            if ch == 'b' and self.peek_char() in '"\'':
+            if ch == 'b' and self.peek_char() != '' and self.peek_char() in '"\'':
                 self.advance()
                 token = self.read_string(self.current_char())
                 token.type = TokenType.STRING  # Could add BYTES type later
