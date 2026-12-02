@@ -14529,6 +14529,16 @@ def gen_stmt(node: uint32):
         if try_tail_self_return(nd_a[node]) != 0:
             return
         gen_expr(nd_a[node])
+        # A narrow integer result is cut to the declared type, as a store or a
+        # cast is: `-> uint16` returning 90000 gives 24464 (LANGUAGE.md).
+        rtn: uint32 = cg_cur_return_type
+        if nd_a[node] != 0 and rtn != 0 and nd_kind[rtn] == ND_TYPE and type_float_width(rtn) == 0 and type_signedness(rtn) != 0:
+            rsz: uint32 = prim_type_size(rtn)
+            if rsz < 8:
+                rsg: uint32 = 0
+                if type_is_unsigned(rtn) == 0:
+                    rsg = 1
+                emit_ext_rax(rsz, rsg)
         emit_function_epilogue()
         return
 

@@ -870,12 +870,10 @@ class Program:
         t = self.cur.ret
         if e.t != t:
             e = self.expr(t, 1)
-        if is_int(t):
-            # No lane narrows a returned value to the declared type (and the
-            # seed re-extends a signed one where it is cast wider): the
-            # program narrows it itself.  See README.
+        if is_int(t) and self.chance(0.2):
             self.emit(ind, f"return cast[{t}]({e.a})", f"return ({CTYPE[t]})({e.c});")
         else:
+            # the value is narrowed to the declared result type
             self.emit(ind, f"return {e.a}", f"return ({CTYPE[t]})({e.c});")
 
     def if_stmt(self, ind, depth):

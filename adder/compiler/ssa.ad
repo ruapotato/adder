@@ -3497,6 +3497,10 @@ def ssa_lower_addr_of(operand: uint32) -> uint32:
 # ND_BINARY path does (lnode = the target value operand, rnode = the RHS expr).
 # Float width the current function returns (0 = not a float), for ND_RETURN.
 ssa_cur_ret_fw: uint32 = 0
+# Width (1/2/4, 0 = none) and signedness (1 = sign-extend) a narrow integer
+# result is cut to at a `return`.
+ssa_cur_ret_isz: uint32 = 0
+ssa_cur_ret_isgn: uint32 = 0
 
 # Convert value `v` to a float of `w` bytes (4/8) in the current block, the way
 # the seed's _emit_operand_to_float does: an integer is converted (signed), a
@@ -5419,6 +5423,17 @@ def ssa_lower_stmt(bb: uint32, stmt: uint32) -> uint32:
                 rv = ssa_conv_float(rv, ssa_cur_ret_fw)   # `return f64` from `-> float32`
                 if rv == 0:
                     return 0
+            if rv != 0 and ssa_cur_ret_fw == 0 and ssa_cur_ret_isz != 0:
+                # a narrow integer result is cut to the declared type, as a
+                # store or a cast is (`-> uint16` returning 90000 gives 24464)
+                rt: uint32 = sv_new(SVO_TRUNC)
+                if rt == 0:
+                    return 0
+                sv_a[rt] = rv
+                sv_aux[rt] = ssa_cur_ret_isz
+                sv_c[rt] = ssa_cur_ret_isgn
+                bb_append(ssa_cur_bb, rt)
+                rv = rt
         bb = ssa_cur_bb                  # return value may have split control
         ret: uint32 = sv_new(SVO_RET)
         if ret == 0:
@@ -5739,6 +5754,14 @@ def ssa_prealloc_scan(head: uint32):
 # =======================================================================
 def ssa_build_function(fn: uint32) -> uint32:
     ssa_cur_ret_fw = type_float_width(nd_b[fn])
+    ssa_cur_ret_isz = 0
+    ssa_cur_ret_isgn = 0
+    rtn: uint32 = nd_b[fn]
+    if rtn != 0 and nd_kind[rtn] == ND_TYPE and ssa_cur_ret_fw == 0 and type_signedness(rtn) != 0:
+        if prim_type_size(rtn) < 8:
+            ssa_cur_ret_isz = prim_type_size(rtn)
+            if type_signedness(rtn) == 2:
+                ssa_cur_ret_isgn = 1
     # Reuse cfg.ad's name interning + escape scan for the promotability test.
     ok: uint32 = cfg_build_function(fn)
     if ok == 0:

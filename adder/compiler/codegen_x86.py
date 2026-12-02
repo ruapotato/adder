@@ -2506,6 +2506,10 @@ class X86CodeGen:
                             value, self._cur_return_type):
                         self.gen_expr(self._float_coerced(
                             value, self._cur_return_type))
+                        # A narrow integer result is cut to the declared
+                        # type, as a store or a cast is (`-> uint16`
+                        # returning 90000 gives 24464; LANGUAGE.md).
+                        self._emit_cast_widen_from_i64(self._cur_return_type)
                 # Canary-protected functions route every return through
                 # the shared epilogue label so the check happens exactly
                 # once per function regardless of how many `return`s the

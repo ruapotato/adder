@@ -75,14 +75,15 @@ declared type, stores and casts truncate, arithmetic is 64-bit and wraps,
 `/ % >> < <= > >=` are signed or unsigned by C's usual arithmetic
 conversions on Adder's widths (LANGUAGE.md "Signedness of operations":
 `-x`, `~x` and `x >> n` have x's type, `a op b` and `a if c else b` the
-common type of a and b; `gen.common_type`). Divisors
+common type of a and b; `gen.common_type`), and a narrow result is cut to
+the declared type at `return`. Divisors
 are never 0 or -1 under a minimum, shift counts are 0..63, a float is
 clamped into range before it becomes an integer, every loop has a constant
 bound, and operands have no side effects (Adder evaluates a binary operator's
 right operand first). The C side computes the same thing on `uint64_t` words.
 The `mixsign` feature mixes two integer types in `/ % >> < <= > >=` and
 `/= %=`; unary and conditional results and operator results are used
-unwrapped.
+unwrapped, and returns are mostly not cast.
 
 Locals are not initialised (LANGUAGE.md, as in C), so the program clears a
 local array or class itself before it reads one.

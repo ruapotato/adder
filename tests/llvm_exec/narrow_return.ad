@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A narrow integer result is cut to the declared type at the `return`, as a
+# store or a cast is: `-> uint16` returning 90000 gives 24464 (LANGUAGE.md).
+# No lane cut it (90000 came back), and the seed then re-sign-extended a
+# signed narrow result where the call was cast wider, so `cast[int64]` of an
+# `-> int8` returning 200 gave -56 in the seed and 200 in the others.
+# lanes: seed llvm thumb ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def f16(x: uint32) -> uint16:
+    return x
+
+def fs8(x: int32) -> int8:
+    return x
+
+def fi16(x: int64) -> int16:
+    return x + 1
+
+def fu8(x: int64) -> uint8:
+    return x
+
+def fu32(x: uint64) -> uint32:
+    return x * 3
+
+def main() -> int32:
+    pr(cast[uint64](f16(90000)))
+    pr(cast[uint64](fs8(200)))
+    pr(cast[uint64](cast[int64](fs8(200))))
+    pr(cast[uint64](cast[int64](fi16(39999))))
+    pr(cast[uint64](fu8(-1)))
+    v: uint64 = cast[uint64](f16(70000)) + 1
+    pr(v)
+    if f16(65537) < 2:
+        pr(1)
+    else:
+        pr(0)
+    if fs8(255) < 0:
+        pr(1)
+    else:
+        pr(0)
+    pr(cast[uint64](fu32(0x60000000)))
+    return 0

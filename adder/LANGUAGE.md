@@ -589,6 +589,19 @@ The codegen uses SysV AMD64: integer/pointer args in
 in `%rax`. Functions emit `endbr64` at entry (IBT-ready), frame with
 `%rbp`, and never use the red zone (invalid in kernel context).
 
+A result narrower than 64 bits is **cut to the declared type** at the
+`return`, as a store or a `cast[T]` is: the function returns the value
+truncated to the type's width and sign- or zero-extended by its
+signedness (C converts a returned value to the function's type the same
+way).
+
+```python
+def low16(x: uint32) -> uint16:
+    return x            # low16(90000) == 24464
+def s8(x: int32) -> int8:
+    return x            # s8(200) == -56, also as cast[int64](s8(200))
+```
+
 There are no default-argument values, no keyword-only parameters, no
 `*args`/`**kwargs`, and no nested/closure-capturing function
 definitions. Every parameter and return type must be declared. The
