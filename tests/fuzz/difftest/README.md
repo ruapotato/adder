@@ -82,8 +82,10 @@ clamped into range before it becomes an integer, every loop has a constant
 bound, and operands have no side effects (Adder evaluates a binary operator's
 right operand first). The C side computes the same thing on `uint64_t` words.
 The `mixsign` feature mixes two integer types in `/ % >> < <= > >=` and
-`/= %=`; unary and conditional results and operator results are used
-unwrapped, and returns are mostly not cast.
+`/= %=`; `arrinit` initialises local arrays from lists (the rest is
+zero); unary and conditional results and operator results are used
+unwrapped, returns are mostly not cast, and float places get `op=` with
+a value of either float width.
 
 Locals are not initialised (LANGUAGE.md, as in C), so the program clears a
 local array or class itself before it reads one.
