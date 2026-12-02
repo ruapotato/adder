@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A `for i in range(...)` whose i is declared before the loop keeps the
+# declared type.  The seed gave the loop's i the range arguments' type (or
+# int64), so with an int32 i, `i > v` against a uint32 v compared signed
+# there (int64 is wider than uint32) and unsigned in the other lanes, as the
+# common type of int32 and uint32 is uint32.  (`for` is outside the LLVM
+# lane.)
+# lanes: seed ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def idu(x: uint32) -> uint32:
+    return x
+
+def main() -> int32:
+    v: uint32 = idu(100)
+    i: int32 = 0
+    n: uint64 = 0
+    for i in range(-3, 5, 2):
+        if i > v:
+            n = n + 1
+    pr(n)
+    return 0

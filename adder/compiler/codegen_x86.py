@@ -3888,7 +3888,12 @@ class X86CodeGen:
         # Induction-variable type: prefer an annotated arg type, else the
         # language default integer (int64). All ints live in a 64-bit
         # slot so this only affects sized load/store + compare signedness.
-        loop_type = (self.get_expr_type(start_expr)
+        # A variable declared before the loop keeps its declared type (the
+        # other lanes' rule: it decides the signedness of `i < n` & co.).
+        prev = self.ctx.locals.get(var) if self.ctx is not None else None
+        loop_type = ((prev.var_type if prev is not None
+                      and self._ity_of_type(prev.var_type) is not None else None)
+                     or self.get_expr_type(start_expr)
                      or self.get_expr_type(stop_expr)
                      or Type("int64"))
 
