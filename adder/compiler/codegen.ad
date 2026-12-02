@@ -9985,7 +9985,10 @@ def expr_leaf_float_width(node: uint32) -> uint32:
         # IR guard refuses any binary node with a member operand. (Lowering never
         # forms a member leaf either, so this only adds a safe fallback.)
         return 8
-    return 0
+    # `-x` of a float, a float-returning call, a float operation: it said
+    # "integer", and `f(-(g) / -(g))` under --opt divided the bit patterns
+    # as integers (a SIGFPE for g == 0.0)
+    return expr_float_width(node)
 
 
 # =======================================================================

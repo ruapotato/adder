@@ -151,6 +151,7 @@ from compiler.codegen import (
     binop_use_signed,
     ps_report,
     call_fn_type,
+    expr_leaf_float_width,
     rel_setcc,
     syscall_builtin_args,
     io_intrinsic_id,
@@ -4340,6 +4341,12 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
         # (lowering does not mutate the AST, but read them plainly).
         lnode: uint32 = nd_a[node]
         rnode: uint32 = nd_b[node]
+        if ssa_mem_model == 0 and (expr_leaf_float_width(lnode) != 0 or expr_leaf_float_width(rnode) != 0):
+            # The native SSA path has no float values: a float operand (a float
+            # global, `-g`, a float element...) was taken for an integer one
+            # (`f(g / g)` divided the bit patterns: a SIGFPE for g == 0.0).
+            ssa_set_bail_at(SBR_FLOAT, 96)
+            return 0
         la: uint32 = ssa_lower_expr(lnode, ssa_cur_bb)
         if la == 0:
             return 0
