@@ -321,6 +321,7 @@ HOST_BUFFER_OVERRIDES = {
         ("ssa_local_struct: Array[256, uint32]", "ssa_local_struct: Array[2048, uint32]"),
         ("ssa_local_struct_is_ptr: Array[256, uint32]", "ssa_local_struct_is_ptr: Array[2048, uint32]"),
         ("ssa_local_fw: Array[256, uint32]", "ssa_local_fw: Array[2048, uint32]"),
+        ("ssa_local_fntype: Array[256, uint32]", "ssa_local_fntype: Array[2048, uint32]"),
         ("SSA_BB_MAX: uint32 = 1024", "SSA_BB_MAX: uint32 = 4096"),
         ("sb_first_val: Array[1024, uint32]", "sb_first_val: Array[4096, uint32]"),
         ("sb_last_val: Array[1024, uint32]", "sb_last_val: Array[4096, uint32]"),
@@ -403,7 +404,8 @@ _NM_INDEXED = {
     "ssa.ad": ["ssa_islocal", "ssa_local_sgn", "ssa_local_size", "ssa_ismem",
                "ssa_mem_addr", "ssa_mem_esz", "ssa_mem_esgn", "ssa_mem_isarr",
                "ssa_mem_rowstride", "ssa_ptr_esz", "ssa_ptr_esgn",
-               "ssa_local_struct", "ssa_local_struct_is_ptr", "ssa_local_fw"],
+               "ssa_local_struct", "ssa_local_struct_is_ptr", "ssa_local_fw",
+               "ssa_local_fntype"],
 }
 
 

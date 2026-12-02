@@ -1453,6 +1453,7 @@ def se_function_lowerable() -> uint32:
 # SSA pipeline, 0 if it bailed (escape hatch -> caller emits legacy).
 # =======================================================================
 def ssa_emit_function(fn: uint32) -> uint32:
+    cg_cur_fn_node = fn
     ssa_emit_stat_funcs = ssa_emit_stat_funcs + 1
     entry: uint32 = ssa_build_function(fn)
     if entry == 0 or ssa_bail != 0:

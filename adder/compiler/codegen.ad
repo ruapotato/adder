@@ -13641,6 +13641,64 @@ def call_return_type(callnode: uint32) -> uint32:
             if name_match(nd_name_off[cur], nd_name_len[cur], nd_name_off[callee], nd_name_len[callee]) != 0:
                 return nd_b[cur]
         cur = nd_next[cur]
+    # A call through a Fn[R, ...] local, parameter or global returns R, as
+    # the seed's get_expr_type(CallExpr) has it (a float result was otherwise
+    # taken for an integer).
+    ft: uint32 = fn_var_type(nd_name_off[callee], nd_name_len[callee])
+    if ft != 0:
+        return nd_a[ft]
+    return 0
+
+
+# The function whose body is being compiled (for fn_var_type).
+cg_cur_fn_node: uint32 = 0
+
+
+def fn_decl_in(head: uint32, off: uint32, len_: uint32) -> uint32:
+    s: uint32 = head
+    while s != 0:
+        k: uint32 = nd_kind[s]
+        if k == ND_VAR_DECL and nd_a[s] != 0 and nd_kind[nd_a[s]] == ND_FN_TYPE:
+            if name_match(nd_name_off[s], nd_name_len[s], off, len_) != 0:
+                return nd_a[s]
+        r: uint32 = 0
+        if k == ND_IF:
+            r = fn_decl_in(nd_b[s], off, len_)
+            el: uint32 = nd_c[s]
+            while r == 0 and el != 0:
+                r = fn_decl_in(nd_b[el], off, len_)
+                el = nd_next[el]
+            if r == 0:
+                r = fn_decl_in(nd_d[s], off, len_)
+        elif k == ND_WHILE or k == ND_DO_WHILE or k == ND_FOR:
+            r = fn_decl_in(nd_b[s], off, len_)
+        elif k == ND_UNSAFE:
+            r = fn_decl_in(nd_a[s], off, len_)
+        if r != 0:
+            return r
+        s = nd_next[s]
+    return 0
+
+
+# The Fn[...] type node of a function-pointer variable visible by that name
+# in the current function (parameter or local) or at module scope; 0 if none.
+def fn_var_type(off: uint32, len_: uint32) -> uint32:
+    if cg_cur_fn_node != 0:
+        p: uint32 = nd_a[cg_cur_fn_node]
+        while p != 0:
+            if nd_kind[p] == ND_PARAM and name_match(nd_name_off[p], nd_name_len[p], off, len_) != 0:
+                if nd_a[p] != 0 and nd_kind[nd_a[p]] == ND_FN_TYPE:
+                    return nd_a[p]
+                return 0
+            p = nd_next[p]
+        lt: uint32 = fn_decl_in(nd_c[cg_cur_fn_node], off, len_)
+        if lt != 0:
+            return lt
+    gi: uint32 = glob_lookup(off, len_)
+    if gi != 0:
+        gt: uint32 = glob_type_node[gi - 1]
+        if gt != 0 and nd_kind[gt] == ND_FN_TYPE:
+            return gt
     return 0
 
 
@@ -18055,6 +18113,7 @@ def spill_params(params: uint32):
 
 def gen_function(fn: uint32) -> uint32:
     start: uint32 = code_len
+    cg_cur_fn_node = fn
 
     # Register this function's symbol so calls (forward or backward) can
     # be resolved against its entry offset after all functions are emitted.
@@ -18284,6 +18343,7 @@ def gen_function(fn: uint32) -> uint32:
 # holds the receiver address, and `self.field` resolves against `cls`'s
 # struct layout via cg_self_struct/cg_self_off.
 def gen_method(cls: uint32, m: uint32) -> uint32:
+    cg_cur_fn_node = m
     start: uint32 = code_len
     # Register the mangled (owner class, method) symbol for call resolution.
     mfn_define(nd_name_off[cls], nd_name_len[cls], nd_name_off[m], nd_name_len[m], start)

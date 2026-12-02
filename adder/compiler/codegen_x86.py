@@ -635,7 +635,14 @@ class X86CodeGen:
             # None — those go through function pointers whose return
             # type isn't carried in our metadata yet.
             if isinstance(expr.func, Identifier):
-                return self.func_return_types.get(expr.func.name)
+                rt = self.func_return_types.get(expr.func.name)
+                if rt is None:
+                    # a call through a Fn[R, ...] local or global returns R
+                    # (a float result was otherwise taken for an integer)
+                    ft = self.get_expr_type(expr.func)
+                    if isinstance(ft, FunctionPointerType):
+                        return ft.return_type
+                return rt
             return None
         if isinstance(expr, ContainerOfExpr):
             # Result is a pointer to the enclosing struct, so subsequent
