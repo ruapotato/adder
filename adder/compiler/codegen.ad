@@ -1364,6 +1364,7 @@ glob_signedness: Array[1024, uint32]
 # ArrayType and recursing through element_type. 0 for scalars/pointers/1-D
 # where the flat glob_elem_size already suffices (kept for back-compat).
 glob_type_node: Array[1024, uint32]
+glob_decl_type: Array[1024, uint32]      # every global's declared type (ptr_scale_program)
 # Per-global struct-table index (+1) for a struct-typed global (an in-place
 # struct value in .bss/.data); 0 for non-struct globals. Member access on a
 # global resolves the layout via this.
@@ -18799,7 +18800,10 @@ def layout_globals(prog: uint32):
     cur: uint32 = nd_b[prog]
     while cur != 0:
         if nd_kind[cur] == ND_VAR_DECL:
+            gc0: uint32 = glob_count
             layout_global(cur)
+            if glob_count > gc0:
+                glob_decl_type[glob_count - 1] = nd_a[cur]
             # `g: volatile T` (nd_tvol is only ever set on the LLVM lane).
             if nd_a[cur] != 0 and nd_tvol[nd_a[cur]] != 0:
                 vgi: uint32 = glob_lookup(nd_name_off[cur], nd_name_len[cur])
@@ -19003,7 +19007,7 @@ def ps_ident_type(node: uint32) -> uint32:
             return ps_l_ty[i]
     gi: uint32 = glob_lookup(nd_name_off[node], nd_name_len[node])
     if gi != 0:
-        return glob_type_node[gi - 1]
+        return glob_decl_type[gi - 1]
     return 0
 
 
@@ -19065,6 +19069,73 @@ def ps_expr_type(e: uint32) -> uint32:
     return 0
 
 
+# Float width (4/8) of expression `e` as the seed's get_expr_type sees it, 0
+# for an integer / unknown.
+def ps_float_width(e: uint32) -> uint32:
+    if e == 0:
+        return 0
+    k: uint32 = nd_kind[e]
+    if k == ND_FLOAT_LIT:
+        return 8
+    if k == ND_CAST:
+        return type_float_width(nd_a[e])
+    if k == ND_UNARY:
+        if nd_aux[e] == UNOP_NEG:
+            return ps_float_width(nd_a[e])
+        return 0
+    if k == ND_BINARY:
+        op: uint32 = nd_aux[e]
+        if op == BINOP_ADD or op == BINOP_SUB or op == BINOP_MUL or op == BINOP_DIV or op == BINOP_IDIV:
+            lw: uint32 = ps_float_width(nd_a[e])
+            rw: uint32 = ps_float_width(nd_b[e])
+            if lw >= rw:
+                return lw
+            return rw
+        return 0
+    if k == ND_CONDITIONAL:
+        tw: uint32 = ps_float_width(nd_b[e])
+        ew: uint32 = ps_float_width(nd_c[e])
+        if tw >= ew:
+            return tw
+        return ew
+    return type_float_width(ps_expr_type(e))
+
+
+# `v` as a value of float type `tnode` when it is a float of the other width
+# (the seed's _float_coerced): a cast node around it, else `v` itself.
+def ps_float_coerced(v: uint32, tnode: uint32) -> uint32:
+    tw: uint32 = type_float_width(tnode)
+    if tw == 0 or v == 0:
+        return v
+    vw: uint32 = ps_float_width(v)
+    if vw == 0 or vw == tw:
+        return v
+    c: uint32 = node_new(ND_CAST)
+    if c == 0:
+        return v
+    nd_a[c] = tnode
+    nd_b[c] = v
+    nd_line[c] = nd_line[v]
+    nd_next[c] = nd_next[v]
+    nd_next[v] = 0
+    return c
+
+
+# The `def` or `extern def` named like call `node`'s callee, 0 if none.
+def ps_callee_decl(node: uint32) -> uint32:
+    callee: uint32 = nd_a[node]
+    if callee == 0 or nd_kind[callee] != ND_IDENT:
+        return 0
+    cur: uint32 = cg_prog_decls
+    while cur != 0:
+        k: uint32 = nd_kind[cur]
+        if k == ND_FUNCTION or k == ND_EXTERN:
+            if name_match(nd_name_off[cur], nd_name_len[cur], nd_name_off[callee], nd_name_len[callee]) != 0:
+                return cur
+        cur = nd_next[cur]
+    return 0
+
+
 # sizeof(T) when `e` is a Ptr[T], else 0.
 def ps_ptr_scale(e: uint32) -> uint32:
     t: uint32 = ps_expr_type(e)
@@ -19105,6 +19176,24 @@ def ps_expr(e: uint32):
         while arg != 0:
             ps_expr(arg)
             arg = nd_next[arg]
+        if k == ND_CALL:
+            # a float argument for a float parameter of the other width is
+            # converted (the seed's gen_call / _float_coerced)
+            cd: uint32 = ps_callee_decl(e)
+            if cd != 0 and nd_aux[cd] == nd_aux[e]:
+                prm: uint32 = nd_a[cd]
+                prev: uint32 = 0
+                a2: uint32 = nd_b[e]
+                while a2 != 0 and prm != 0:
+                    na: uint32 = ps_float_coerced(a2, nd_a[prm])
+                    if na != a2:
+                        if prev == 0:
+                            nd_b[e] = na
+                        else:
+                            nd_next[prev] = na
+                    prev = na
+                    a2 = nd_next[na]
+                    prm = nd_next[prm]
         return
     if k == ND_LIST_LIT or k == ND_TUPLE_LIT:
         el: uint32 = nd_a[e]
@@ -19161,11 +19250,42 @@ def ps_stmt(s: uint32):
     k: uint32 = nd_kind[s]
     if k == ND_VAR_DECL:
         ps_expr(nd_b[s])
+        if nd_b[s] != 0 and nd_a[s] != 0:
+            nd_b[s] = ps_float_coerced(nd_b[s], nd_a[s])
         ps_local_add(nd_name_off[s], nd_name_len[s], nd_a[s])
         return
     if k == ND_ASSIGN:
         ps_expr(nd_a[s])
         ps_expr(nd_b[s])
+        if nd_aux[s] == AUGOP_NONE:
+            nd_b[s] = ps_float_coerced(nd_b[s], ps_expr_type(nd_a[s]))
+        elif nd_kind[nd_a[s]] == ND_IDENT and nd_aux[s] <= AUGOP_DIV:
+            # `f32 op= f64expr` on a variable: the seed desugars it to
+            # `f32 = f32 op f64expr` (a float64 operation) and converts the
+            # result for the store; do the same.
+            at: uint32 = ps_expr_type(nd_a[s])
+            atw: uint32 = type_float_width(at)
+            avw: uint32 = ps_float_width(nd_b[s])
+            if atw != 0 and avw != 0 and avw != atw:
+                bop: uint32 = BINOP_ADD
+                if nd_aux[s] == AUGOP_SUB:
+                    bop = BINOP_SUB
+                elif nd_aux[s] == AUGOP_MUL:
+                    bop = BINOP_MUL
+                elif nd_aux[s] == AUGOP_DIV:
+                    bop = BINOP_DIV
+                rd: uint32 = node_new(ND_IDENT)
+                bn: uint32 = node_new(ND_BINARY)
+                if rd != 0 and bn != 0:
+                    nd_name_off[rd] = nd_name_off[nd_a[s]]
+                    nd_name_len[rd] = nd_name_len[nd_a[s]]
+                    nd_line[rd] = nd_line[s]
+                    nd_aux[bn] = bop
+                    nd_a[bn] = rd
+                    nd_b[bn] = nd_b[s]
+                    nd_line[bn] = nd_line[s]
+                    nd_aux[s] = AUGOP_NONE
+                    nd_b[s] = ps_float_coerced(bn, at)
         aug: uint32 = nd_aux[s]
         if (aug == AUGOP_ADD or aug == AUGOP_SUB) and nd_kind[nd_a[s]] == ND_IDENT:
             sc: uint32 = ps_ptr_scale(nd_a[s])
@@ -19174,6 +19294,8 @@ def ps_stmt(s: uint32):
         return
     if k == ND_EXPR_STMT or k == ND_RETURN or k == ND_YIELD or k == ND_RAISE:
         ps_expr(nd_a[s])
+        if k == ND_RETURN and nd_a[s] != 0 and ps_cur_fn != 0:
+            nd_a[s] = ps_float_coerced(nd_a[s], nd_b[ps_cur_fn])
         return
     if k == ND_IF:
         ps_expr(nd_a[s])
@@ -19229,8 +19351,12 @@ def ps_stmt(s: uint32):
     return
 
 
+ps_cur_fn: uint32 = 0
+
+
 def ps_function(fn: uint32, self_class: uint32):
     ps_l_count = 0
+    ps_cur_fn = fn
     p: uint32 = nd_a[fn]
     while p != 0:
         if nd_kind[p] == ND_PARAM:

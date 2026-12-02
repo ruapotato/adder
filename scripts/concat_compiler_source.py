@@ -181,6 +181,7 @@ HOST_BUFFER_OVERRIDES = {
         ("glob_is_signed: Array[1024, uint32]", "glob_is_signed: Array[32768, uint32]"),
         ("glob_signedness: Array[1024, uint32]", "glob_signedness: Array[32768, uint32]"),
         ("glob_type_node: Array[1024, uint32]", "glob_type_node: Array[32768, uint32]"),
+        ("glob_decl_type: Array[1024, uint32]", "glob_decl_type: Array[32768, uint32]"),
         ("glob_struct_idx: Array[1024, uint32]", "glob_struct_idx: Array[32768, uint32]"),
         ("glob_is_float: Array[1024, uint32]", "glob_is_float: Array[32768, uint32]"),
         ("glob_is_percpu: Array[1024, uint32]", "glob_is_percpu: Array[32768, uint32]"),
