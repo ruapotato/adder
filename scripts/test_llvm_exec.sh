@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# scripts/test_llvm_exec.sh -- execution regressions: every tests/llvm_exec/*.ad
+# is compiled and RUN, and its output compared with the .expected file next
+# to it, on each lane named in the program's `# lanes:` line:
+#
+#   seed   the Python seed, x86_64-linux
+#   llvm   host_ac --backend=llvm, clang -O2, x86_64 (host)
+#   thumb  host_ac --backend=llvm --target=thumbv7em-none-eabihf, clang -O2,
+#          tests/fuzz/difftest/rt_thumb.c, run under qemu-arm -cpu cortex-m7
+#          (skipped with a note when qemu-arm or ld.lld is missing)
+#
+# The fixtures are the reduced cases of bugs found by the differential
+# fuzzer (tests/fuzz/difftest).  Exit 0 = all pass, 1 = a failure.
+set -uo pipefail
+PROJ_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJ_ROOT"
+TAG="[llvm-exec]"
+CLANG="${BENCH_CLANG:-}"
+if [ -z "$CLANG" ]; then
+    if command -v clang-19 >/dev/null 2>&1; then CLANG=clang-19; else CLANG=clang; fi
+fi
+HOST_AC="${ADDER_HOST_AC:-build/cutover/host_ac.elf}"
+if [ ! -x "$HOST_AC" ]; then
+    # shellcheck disable=SC1091
+    source scripts/_adder_cc.sh && adder_cc_bootstrap >/dev/null || { echo "$TAG FAIL: bootstrap"; exit 1; }
+fi
+W="build/llvm_exec"
+rm -rf "$W"; mkdir -p "$W"
+TF="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -ffreestanding -fno-builtin -w"
+have_thumb=1
+if ! command -v qemu-arm >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 \
+        || ! $CLANG $TF -O2 -c tests/fuzz/difftest/rt_thumb.c -o "$W/rt_thumb.o" 2>/dev/null; then
+    have_thumb=0
+    echo "$TAG note: no qemu-arm / ld.lld / ARM clang: thumb lane skipped"
+fi
+
+fails=0
+run_lane() {   # <lane> <src> <base>
+    local lane="$1" src="$2" b="$3" out="$3.$1.out"
+    case "$lane" in
+        seed)
+            timeout 120 python3 -m compiler.adder compile --target=x86_64-linux "$src" -o "$b.seed" >"$b.seed.log" 2>&1 \
+                || { echo "compile failed: $(grep -m1 -i error "$b.seed.log")"; return 1; }
+            timeout 20 "$b.seed" >"$out" 2>&1 ;;
+        llvm)
+            timeout 120 "$HOST_AC" --backend=llvm "$src" "$b.ll" >"$b.llvm.log" 2>&1 \
+                || { echo "emit failed: $(head -c 300 "$b.llvm.log")"; return 1; }
+            if grep -q '^; BAILED' "$b.ll"; then echo "bailed: $(grep -m1 '^; BAILED' "$b.ll")"; return 1; fi
+            $CLANG -O2 -w "$b.ll" scripts/adder_llvm_runtime.c -o "$b.llvm" >>"$b.llvm.log" 2>&1 \
+                || { echo "clang failed: $(grep -m1 error "$b.llvm.log")"; return 1; }
+            timeout 20 "$b.llvm" >"$out" 2>&1 ;;
+        thumb)
+            timeout 120 "$HOST_AC" --backend=llvm --target=thumbv7em-none-eabihf "$src" "$b.tl" >"$b.thumb.log" 2>&1 \
+                || { echo "emit failed: $(head -c 300 "$b.thumb.log")"; return 1; }
+            $CLANG $TF -O2 -x ir -c "$b.tl" -o "$b.to" >>"$b.thumb.log" 2>&1 \
+                || { echo "clang failed: $(grep -m1 error "$b.thumb.log")"; return 1; }
+            ld.lld -static -e _start "$b.to" "$W/rt_thumb.o" -o "$b.arm" >>"$b.thumb.log" 2>&1 \
+                || { echo "link failed: $(head -c 300 "$b.thumb.log")"; return 1; }
+            timeout 20 qemu-arm -cpu cortex-m7 "$b.arm" >"$out" 2>&1 ;;
+    esac
+    local rc=$?
+    echo "exit $rc" >>"$out"
+    return 0
+}
+
+for src in tests/llvm_exec/*.ad; do
+    name="$(basename "$src" .ad)"
+    exp="tests/llvm_exec/$name.expected"
+    lanes="$(sed -n 's/^# lanes: *//p' "$src" | head -1)"
+    [ -n "$lanes" ] || lanes="seed llvm thumb"
+    for lane in $lanes; do
+        if [ "$lane" = thumb ] && [ "$have_thumb" = 0 ]; then continue; fi
+        b="$W/$name"
+        if ! why="$(run_lane "$lane" "$src" "$b")"; then
+            echo "$TAG   FAIL: $name [$lane]: $why"; fails=$((fails+1)); continue
+        fi
+        if cmp -s "$b.$lane.out" "$exp"; then
+            echo "$TAG   ok: $name [$lane]"
+        else
+            echo "$TAG   FAIL: $name [$lane]: output differs from $exp:"
+            diff "$exp" "$b.$lane.out" | head -10 | sed 's/^/        /'
+            fails=$((fails+1))
+        fi
+    done
+done
+if [ "$fails" -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
+echo "$TAG $fails failure(s)"; exit 1

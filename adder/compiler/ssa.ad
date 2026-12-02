@@ -3458,8 +3458,45 @@ def ssa_lower_addr_of(operand: uint32) -> uint32:
 # Build the SVO_BINOP for an augmented assignment `x op= e` == `x op e`, setting
 # the div/mod/shr signedness hint (sv_c) from the operand AST nodes exactly as the
 # ND_BINARY path does (lnode = the target value operand, rnode = the RHS expr).
-def ssa_build_aug_binop(aug: uint32, cur: uint32, rhs: uint32, lnode: uint32,
+# The parser records an augmented assignment's operator as an AUGOP_* code
+# (parser.ad aug_op_code), a numbering of its own: AUGOP_MOD is 5 where BINOP_MOD
+# is 6, AUGOP_SHL is 9 where BINOP_SHL is 23.  Only + - * / coincide.  Every
+# `x op= e` must translate before the code reaches the SSA binop (whose sv_aux
+# is a BINOP_*): `x %= 7` used to divide, `x &= m` took a remainder, `|=` `^=`
+# `<<=` `>>=` added.
+def ssa_aug_binop(aug: uint32) -> uint32:
+    if aug == AUGOP_ADD:
+        return BINOP_ADD
+    if aug == AUGOP_SUB:
+        return BINOP_SUB
+    if aug == AUGOP_MUL:
+        return BINOP_MUL
+    if aug == AUGOP_DIV:
+        return BINOP_DIV
+    if aug == AUGOP_MOD:
+        return BINOP_MOD
+    if aug == AUGOP_BIT_AND:
+        return BINOP_BIT_AND
+    if aug == AUGOP_BIT_OR:
+        return BINOP_BIT_OR
+    if aug == AUGOP_BIT_XOR:
+        return BINOP_BIT_XOR
+    if aug == AUGOP_SHL:
+        return BINOP_SHL
+    if aug == AUGOP_SHR:
+        return BINOP_SHR
+    return 0
+
+
+def ssa_build_aug_binop(augop: uint32, cur: uint32, rhs: uint32, lnode: uint32,
                         rnode: uint32, stmt: uint32, bb: uint32) -> uint32:
+    aug: uint32 = ssa_aug_binop(augop)
+    if aug == 0:
+        ssa_set_bail_at(SBR_NONSUBSET_STMT, 93)
+        return 0
+    if ssa_val_fw(cur) != 0 and aug != BINOP_ADD and aug != BINOP_SUB and aug != BINOP_MUL and aug != BINOP_DIV:
+        ssa_set_bail_at(SBR_FLOAT, 94)       # float %= / bitwise / shift: not modeled
+        return 0
     v5: uint32 = sv_new(SVO_BINOP)
     if v5 == 0:
         return 0

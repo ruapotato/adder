@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Every augmented-assignment operator on every kind of target.  The LLVM lane
+# took the parser's AUGOP_* code for a BINOP_*: `%=` divided, `&=` took a
+# remainder, and `|=` `^=` `<<=` `>>=` added (found by tests/fuzz/difftest).
+# lanes: seed llvm thumb
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+class Box:
+    a: int32
+    b: uint16
+
+g: int64 = 0
+ga: Array[4, uint32]
+gb: Box
+
+def ops_local(x0: int64) -> int64:
+    x: int64 = x0
+    x += 7
+    pr(cast[uint64](x))
+    x -= 9
+    pr(cast[uint64](x))
+    x *= 3
+    pr(cast[uint64](x))
+    x /= 4
+    pr(cast[uint64](x))
+    x %= 11
+    pr(cast[uint64](x))
+    x &= 0x5C
+    pr(cast[uint64](x))
+    x |= 0x103
+    pr(cast[uint64](x))
+    x ^= 0xFF
+    pr(cast[uint64](x))
+    x <<= 5
+    pr(cast[uint64](x))
+    x >>= 3
+    pr(cast[uint64](x))
+    return x
+
+def ops_narrow(u0: uint8, s0: int16) -> int64:
+    u: uint8 = u0
+    u <<= 3
+    pr(cast[uint64](u))
+    u >>= 1
+    pr(cast[uint64](u))
+    u |= 0x81
+    pr(cast[uint64](u))
+    u %= 10
+    pr(cast[uint64](u))
+    s: int16 = s0
+    s >>= 2
+    pr(cast[uint64](s))
+    s %= 7
+    pr(cast[uint64](s))
+    s ^= -1
+    pr(cast[uint64](s))
+    s &= 0x7F0
+    pr(cast[uint64](s))
+    return cast[int64](u) + cast[int64](s)
+
+def ops_memory(p: Ptr[uint32], k: int64):
+    g = 100
+    g %= 7
+    pr(cast[uint64](g))
+    g = 100
+    g ^= 7
+    pr(cast[uint64](g))
+    g <<= 4
+    pr(cast[uint64](g))
+    ga[1] = 0xF0F0
+    ga[1] &= 0x3C3C
+    pr(cast[uint64](ga[1]))
+    ga[2] = 5
+    ga[2] <<= 30
+    pr(cast[uint64](ga[2]))
+    ga[2] >>= 29
+    pr(cast[uint64](ga[2]))
+    gb.a = -50
+    gb.a %= 8
+    pr(cast[uint64](gb.a))
+    gb.a >>= 1
+    pr(cast[uint64](gb.a))
+    gb.b = 0x1234
+    gb.b |= 0x8001
+    pr(cast[uint64](gb.b))
+    gb.b ^= 0x00FF
+    pr(cast[uint64](gb.b))
+    p[k] = 77
+    p[k] %= 10
+    pr(cast[uint64](p[k]))
+    p[k] |= 0x100
+    pr(cast[uint64](p[k]))
+    p[k] <<= 2
+    pr(cast[uint64](p[k]))
+    la: Array[3, int64]
+    la[0] = -9
+    la[0] %= 4
+    pr(cast[uint64](la[0]))
+    la[0] &= 0xFF
+    pr(cast[uint64](la[0]))
+    la[0] >>= 2
+    pr(cast[uint64](la[0]))
+
+def main() -> int32:
+    pr(cast[uint64](ops_local(100)))
+    pr(cast[uint64](ops_local(-12345)))
+    pr(cast[uint64](ops_narrow(0x37, -1000)))
+    ops_memory(&ga[0], 3)
+    return 0
