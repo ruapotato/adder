@@ -80,6 +80,19 @@ expect_eq "aarch64 header" "$(head -1 "$T/a64.ll")" 'target triple = "aarch64-un
 expect_eq "x86_64/aarch64 emit no datalayout" "$(cat "$T/x86.ll" "$T/a64.ll" | grep -c datalayout)" 0
 expect_eq "x86_64 globals stay align 1" "$(grep -c '^@g_.*align 1$' "$T/x86.ll")" 7
 
+echo "$TAG (1b) --ropi: no absolute address of code or read-only data in data"
+# A global Ptr initialised with a string literal is an R_ARM_ABS32 into
+# .rodata, wrong in a program that runs in place from flash (ROPI/RWPI).
+rm -f "$T/ropi.ll"
+"$HOST_AC" --backend=llvm --target=$TRIPLE --ropi tests/thumbv7em/strglobal.ad "$T/ropi.ll" 2>"$T/err"; rc=$?
+if [ $rc -ne 0 ] && grep -q -- "--ropi: a global Ptr cannot be initialised with a string literal" "$T/err"; then
+    ok "strglobal.ad refused under --ropi"
+else
+    bad "strglobal.ad under --ropi: exit $rc, stderr: $(cat "$T/err")"
+fi
+"$HOST_AC" --backend=llvm --target=$TRIPLE --ropi tests/thumbv7em/abi.ad "$T/ropi_abi.ll" 2>"$T/err" \
+    && ok "abi.ad still compiles under --ropi" || bad "abi.ad under --ropi: $(cat "$T/err")"
+
 echo "$TAG (2) constructs that must be compile errors on bare metal"
 for neg in "neg_syscall:__syscallN" "neg_percpu:Percpu" "neg_bail:outside the LLVM-lane subset"; do
     f="${neg%%:*}"; msg="${neg#*:}"

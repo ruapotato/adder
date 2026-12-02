@@ -1467,6 +1467,11 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             elif drv_arg_eq(astr, "--llvm-minsize") != 0:
                 # LLVM lane: every function gets `minsize optsize` (clang -Oz).
                 cg_llvm_optsize = 2
+            elif drv_arg_eq(astr, "--ropi") != 0 or drv_arg_eq(astr, "--rwpi") != 0:
+                # position-independent code and read-only data (clang
+                # -fropi/-frwpi): refuse data that would need an absolute
+                # address of them (codegen.ad cg_ropi)
+                cg_ropi = 1
             elif drv_arg_eq(astr, "--llvm-optsize") != 0:
                 # LLVM lane: every function gets `optsize` (clang -Os).  The
                 # -Os/-Oz clang flags do nothing for a textual .ll.

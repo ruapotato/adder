@@ -66,7 +66,12 @@ addresses. **Writing through a literal's address is undefined on this target**
 that needs a writable buffer must use an `Array[N, uint8]`.
 
 A global `g: Ptr[uint8] = "text"` holds the literal's address (on every LLVM
-target; the native lane refuses it). Before branch `fixes-2026-12` it was
+target; the native lane refuses it).  That address is a link-time absolute
+(`R_ARM_ABS32` into `.rodata`), so it is wrong in a program whose code runs
+somewhere it was not linked for (`-fropi -frwpi`: Hamnix Micro's RWPI
+programs run in place from flash).  Pass `--ropi` to host_ac for such
+programs: the initialiser is then refused (reason 27); assign the pointer in
+code instead. Before branch `fixes-2026-12` it was
 silently a null pointer.
 
 ### Size optimisation
