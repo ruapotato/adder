@@ -3846,6 +3846,14 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # ---- keyword args / omitted defaults (BOTH paths) --------------------
     # See ssa_call_needs_normalization: the builder marshals the argument chain
     # positionally, so any call legacy would re-shape must go to legacy.
+    # Too many arguments for an in-unit `def` (the native backend's reason 12):
+    # the LLVM lane (and --opt) emitted the call anyway, and clang accepts a
+    # direct call whose arguments do not match the callee.
+    if callee_val == 0 and (cid >= NM_MAX or ssa_islocal[cid] == 0):
+        adecl: uint32 = ssa_callee_decl(nd_name_off[callee], nd_name_len[callee])
+        if adecl != 0 and nd_kind[adecl] == ND_FUNCTION and nd_aux[node] > nd_aux[adecl]:
+            cg_fail(12, node)
+            return 0
     if ssa_call_needs_normalization(node, nd_name_off[callee], nd_name_len[callee]) != 0:
         ssa_set_bail_at(SBR_CALL, 91)
         return 0
