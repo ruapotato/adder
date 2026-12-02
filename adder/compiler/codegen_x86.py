@@ -592,6 +592,16 @@ class X86CodeGen:
                     if fname == expr.member:
                         return ftype
             return None
+        if isinstance(expr, ConditionalExpr):
+            # `a if c else b` of floats is a float (the wider arm); without
+            # this `(a if c else b) * 2.0` multiplied the bit pattern as an
+            # integer and `cast[int64](a if c else b)` kept the bits.  An
+            # integer conditional stays None (unknown), as before.
+            tf = self._float_width(self.get_expr_type(expr.then_expr))
+            ef = self._float_width(self.get_expr_type(expr.else_expr))
+            if tf is not None or ef is not None:
+                return Type("float64" if max(tf or 0, ef or 0) == 8 else "float32")
+            return None
         if isinstance(expr, UnaryExpr) and expr.op is UnaryOp.NEG:
             # `-x` of a float is a float of the same width (gen_unary flips
             # the sign bit).  Without this `a / -b`, `cast[int64](-x)` and

@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# `a if c else b` of floats is a float.  The seed typed a conditional as
+# unknown, so `(a if c else b) * 2.0` multiplied the bit pattern as an
+# integer and `cast[int64](a if c else b)` kept the bits.  (The conditional
+# expression is outside the LLVM lane's and the native backend's subset.)
+# lanes: seed
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+_fb: Array[1, float64]
+
+def bits(x: float64) -> uint64:
+    _fb[0] = x
+    p: Ptr[uint64] = cast[Ptr[uint64]](&_fb[0])
+    return p[0]
+
+def main() -> int32:
+    a: float64 = 1.5
+    b: float64 = 2.5
+    k: int32 = 1
+    pr(bits((a if k > 0 else b) * 2.0))
+    pr(cast[uint64](cast[int64](a if k > 0 else b)))
+    pr(bits(1.0 + (a if k < 0 else b)))
+    pr(cast[uint64]((a if k < 0 else b) > 2.0))
+    return 0
