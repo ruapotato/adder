@@ -1397,37 +1397,41 @@ def _classify_digit_word(word: Ptr[uint8], wlen: uint32) -> int32:
                     return 0
                 i = i + 1
             return 1
-    # Pure decimal: digits and underscores only
-    all_dec: int32 = 1
-    has_dot: int32 = 0
+    # Decimal: [0-9_]+ ( '.' [0-9_]+ )? ( [eE] [+-]? [0-9_]+ )?, each digit
+    # run holding at least one digit, the whole word consumed -- the shape
+    # lexer.py _try_classify_number accepts.  `9e5` and `1e10` are numbers
+    # (they used to become identifiers here); `9P2000` stays an identifier.
     i: uint32 = 0
-    while i < wlen:
-        ch: uint8 = word[i]
-        if is_digit(ch) != 0 or ch == 95:
-            pass
-        elif ch == 46:
-            has_dot = 1
-        elif ch == 101 or ch == 69:
-            # exponent — pass, we'll accept this form
-            pass
-        elif ch == 43 or ch == 45:
-            pass
-        else:
-            all_dec = 0
-            break
+    nd: uint32 = 0
+    while i < wlen and (is_digit(word[i]) != 0 or word[i] == 95):
+        if word[i] != 95:
+            nd = nd + 1
         i = i + 1
-    if all_dec != 0 and has_dot == 0:
-        # check all non-underscore are digits
-        j: uint32 = 0
-        while j < wlen:
-            ch: uint8 = word[j]
-            if ch != 95 and is_digit(ch) == 0:
-                return 0
-            j = j + 1
-        return 1
-    if all_dec != 0 and has_dot != 0:
-        return 1
-    return 0
+    if nd == 0:
+        return 0
+    if i < wlen and word[i] == 46:
+        i = i + 1
+        nd = 0
+        while i < wlen and (is_digit(word[i]) != 0 or word[i] == 95):
+            if word[i] != 95:
+                nd = nd + 1
+            i = i + 1
+        if nd == 0:
+            return 0
+    if i < wlen and (word[i] == 101 or word[i] == 69):
+        i = i + 1
+        if i < wlen and (word[i] == 43 or word[i] == 45):
+            i = i + 1
+        nd = 0
+        while i < wlen and (is_digit(word[i]) != 0 or word[i] == 95):
+            if word[i] != 95:
+                nd = nd + 1
+            i = i + 1
+        if nd == 0:
+            return 0
+    if i != wlen:
+        return 0
+    return 1
 
 
 U64_MAX: uint64 = 18446744073709551615

@@ -2,8 +2,9 @@
 # Copyright (C) 2026 David Hamner
 # Float literals are converted correctly rounded (as the seed's float() does)
 # by the self-hosted lexer: it used to drop the digits after the 15th and
-# scale by repeated *10 or /10 beyond 1e22, a few ULP off.  Each line prints
-# the IEEE bit pattern of one literal.
+# scale by repeated *10 or /10 beyond 1e22, a few ULP off; and a literal with
+# an exponent but no fraction (`1e10`, LANGUAGE.md "Numeric literals") was
+# an identifier.  Each line prints the IEEE bit pattern of one literal.
 # lanes: seed llvm thumb
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
@@ -56,6 +57,13 @@ def main() -> int32:
     pr(bits(1.00000000000000011102230246251565404236316680908203125))
     pr(bits(1.00000000000000011102230246251565404236316680908203124))
     pr(bits(1.00000000000000011102230246251565404236316680908203126))
+    pr(bits(1e10))
+    pr(bits(9e5))
+    pr(bits(1E5))
+    pr(bits(1e+5))
+    pr(bits(2e-3))
+    pr(bits(0e5))
+    pr(bits(1_0e1_0))
     pr(bits(2.2250738585072014e-308))
     pr(bits(6.43823381407654e-307))
     pr(bits(570.1372693422832490737e18))
