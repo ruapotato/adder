@@ -1335,7 +1335,21 @@ def main() -> int:
     asm_parser.set_defaults(func=cmd_asm)
 
     args = parser.parse_args()
-    return args.func(args)
+    # Each level of parenthesised expression costs the recursive-descent
+    # parser about fifteen Python frames, so the default limit (1000) stopped
+    # at some 60 levels.  From 3.11 Python-to-Python calls do not use the C
+    # stack, so a higher limit is safe there.
+    if sys.version_info >= (3, 11):
+        sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
+    try:
+        return args.func(args)
+    except RecursionError:
+        # A pathologically deep expression or statement nesting exhausts the
+        # recursive-descent parser / code generator: report it, not a
+        # Python traceback.
+        print("Error: the program nests expressions or blocks too deeply "
+              "for this compiler (Python recursion limit)", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
