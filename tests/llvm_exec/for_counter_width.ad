@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A `for` counter narrower than 64 bits.  The native backend stored it sized
+# (movl) but loaded it for the loop test with an 8-byte load, reading the
+# slot's stale upper bytes: `for i in range(5, -1, -1)` with `i: int32`
+# never ended.
+# lanes: seed ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def dirty() -> int64:
+    junk: Array[8, int64]
+    i: int64 = 0
+    while i < 8:
+        junk[i] = -1
+        i = i + 1
+    return junk[3]
+
+def down32() -> int64:
+    n: int64 = 0
+    i: int32 = 0
+    for i in range(5, -1, -1):
+        n = n * 10 + cast[int64](i)
+    return n
+
+def down16() -> int64:
+    n: int64 = 0
+    j: int16 = 0
+    for j in range(2, -4, -2):
+        n = n * 10 + cast[int64](j + cast[int16](5))
+    return n
+
+def up8() -> int64:
+    n: int64 = 0
+    k: uint8 = 0
+    for k in range(250, 255):
+        n = n + cast[int64](k)
+    return n
+
+def main() -> int32:
+    dirty()
+    pr(cast[uint64](down32()))
+    dirty()
+    pr(cast[uint64](down16()))
+    dirty()
+    pr(cast[uint64](up8()))
+    return 0

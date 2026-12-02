@@ -77,7 +77,7 @@ PROFILES = {
     # the seed and the native backend convert every integer to float as
     # signed, and a float of 2^63 or more to 2^63 (see README)
     "seed": ["u64float"],
-    "native": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr",
+    "native": ["ternary", "f32global", "localfarr", "ptrfloat", "forarr",
                "u64float", "float32", "structarr", "nested", "arrfield", "manyargs"],
 }
 

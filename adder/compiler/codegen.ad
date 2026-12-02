@@ -16987,6 +16987,17 @@ def gen_for_range(node: uint32):
 def emit_load_for_var(node: uint32):
     off: int32 = 0
     if lookup_local(nd_name_off[node], nd_name_len[node], &off) != 0:
+        # A sub-8-byte counter (`i: int32`) is stored sized, so it must be
+        # loaded sized and extended, as the seed loads Identifier(var): an
+        # 8-byte load read the slot's stale upper bytes, and a descending
+        # `for i in range(5, -1, -1)` with an int32 `i` never ended.
+        lsz: uint32 = lookup_local_scalar_size(nd_name_off[node], nd_name_len[node])
+        if lsz != 0 and lsz < 8:
+            if lookup_local_signedness(nd_name_off[node], nd_name_len[node]) == 2:
+                emit_load_local_rax_signed(off, lsz)
+            else:
+                emit_load_local_rax_unsigned(off, lsz)
+            return
         emit_load_local_rax(off)
         return
     cg_fail(8, node)
