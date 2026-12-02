@@ -7,7 +7,7 @@
 # returned from a float function is converted to that type.  The LLVM lane
 # emitted `fadd float %a, 1`, `fadd double %f32value, ...`, `store double`
 # into a float slot and the like, which clang refused.
-# lanes: llvm thumb
+# lanes: seed llvm thumb
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 _digs: Array[32, uint8]

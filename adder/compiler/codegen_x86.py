@@ -2370,7 +2370,7 @@ class X86CodeGen:
                         # `x: Option = None` -> the empty variant word.
                         self._emit_local_store(var, "%rax")
                     else:
-                        self.gen_expr(value)
+                        self.gen_expr(self._float_coerced(value, var_type))
                         # Sized store for sub-8-byte scalar locals so the
                         # slot's byte layout matches what `&local` exposes
                         # to a callee writing through Ptr[T]. Without this,
@@ -2458,7 +2458,8 @@ class X86CodeGen:
                     # empty variant, not the integer 0.
                     elif not self._maybe_gen_none_coercion(
                             value, self._cur_return_type):
-                        self.gen_expr(value)
+                        self.gen_expr(self._float_coerced(
+                            value, self._cur_return_type))
                 # Canary-protected functions route every return through
                 # the shared epilogue label so the check happens exactly
                 # once per function regardless of how many `return`s the
@@ -3295,8 +3296,23 @@ class X86CodeGen:
         '>>': BinOp.SHR,
     }
 
+    def _float_coerced(self, value: Expr, dst_t: Optional[Type]) -> Expr:
+        """`value` converted to the float type `dst_t` when it is a float of
+        the other width: a float64 stored to a float32 variable, field,
+        element or global, passed for a float32 parameter or returned from
+        a float32 function (and the converse) used to keep its bit pattern
+        and store its low half.  Anything else is returned unchanged."""
+        if not self._is_float_type(dst_t):
+            return value
+        vf = self._float_width(self.get_expr_type(value))
+        if vf is None or vf == self._float_width(dst_t):
+            return value
+        return CastExpr(dst_t, value, getattr(value, "span", None))
+
     def gen_assignment(self, target: Expr, value: Expr,
                        op: Optional[str]) -> None:
+        if op is None:
+            value = self._float_coerced(value, self.get_expr_type(target))
         if op is not None:
             # Compound assignment: `target OP= value`
             # Desugar to `target = target OP value` at codegen time.
@@ -5873,6 +5889,15 @@ class X86CodeGen:
             # Re-dispatch on a positional-only shape so the marshalling
             # below (and every intrinsic guard) sees a plain arg list.
             call = CallExpr(call.func, norm_args, {}, call.span)
+        # A float argument for a float parameter of the other width is
+        # converted (see _float_coerced).
+        if isinstance(call.func, Identifier):
+            fparams = self.func_params.get(call.func.name)
+            if fparams is not None and len(fparams) == len(call.args):
+                conv = [self._float_coerced(a, getattr(prm, "param_type", None))
+                        for a, prm in zip(call.args, fparams)]
+                if any(c is not a for c, a in zip(conv, call.args)):
+                    call = CallExpr(call.func, conv, {}, call.span)
 
         # ---- classify the call target -------------------------------------
         # A call is "direct" iff `call.func` is a bare Identifier naming a
