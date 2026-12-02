@@ -174,9 +174,14 @@ class TV:
     # corrected shift, not a logical shr. For a LEAF node vs is precisely the
     # get_expr_type view (`_shr_value_unsigned(leaf) == _is_unsigned_type(
     # get_expr_type(leaf))`); binop/div TVs pass an explicit combined vs.
-    __slots__ = ("src", "reg", "typ", "gt", "vs")
+    # `cls` = the integer CLASS of the expression by LANGUAGE.md "Signedness
+    # of operations" (C's usual arithmetic conversions on Adder's widths):
+    # (signed, bytes), "L" for an untyped literal, None when not modelled.
+    # It decides `/ % >> < <= > >=`; gt/vs remain the old view for an
+    # operand of unknown class.
+    __slots__ = ("src", "reg", "typ", "gt", "vs", "cls")
 
-    def __init__(self, src, reg, typ, gt=None, vs=_VS_AUTO):
+    def __init__(self, src, reg, typ, gt=None, vs=_VS_AUTO, cls=_VS_AUTO):
         self.src = src
         self.reg = reg & U64MASK   # the exact bits %rax would hold
         self.typ = typ             # the value's modelled type (for width/val)
@@ -184,6 +189,9 @@ class TV:
         # Structural value-signedness for the /%>> decision. A leaf's vs is its
         # get_expr_type view (unset default); binop/div TVs pass a combined vs.
         self.vs = _gt_is_unsigned(gt) if vs is _VS_AUTO else vs
+        if cls is _VS_AUTO:
+            cls = (gt.signed, gt.bits // 8) if gt is not None else None
+        self.cls = cls
 
     @property
     def val(self):
@@ -232,10 +240,38 @@ def _gt_is_unsigned(gt):
     return not gt.signed
 
 
+def cls_common(a, b):
+    """The common class of two operand classes (LANGUAGE.md): the wider if
+    both have one sign; if not, the signed one when it is wider than the
+    unsigned one, else the unsigned one; a literal takes the other's."""
+    if a is None or b is None:
+        return None
+    if a == "L":
+        return b
+    if b == "L":
+        return a
+    if a[0] == b[0]:
+        return a if a[1] >= b[1] else b
+    sg, un = (a, b) if a[0] else (b, a)
+    return sg if sg[1] > un[1] else un
+
+
+def cls_signed(c):
+    """True signed / False unsigned / None not modelled; literals only: signed."""
+    if c is None:
+        return None
+    if c == "L":
+        return True
+    return c[0]
+
+
 def cmp_is_unsigned(a, b):
-    """Mirror codegen _rel_cc: a relational compare uses the UNSIGNED family
-    if EITHER operand's get_expr_type() is unsigned; otherwise SIGNED (the
-    default, including when both operands are unknown/None)."""
+    """A relational compare is done in the common type of its operands
+    (LANGUAGE.md "Signedness of operations").  When a class is not modelled,
+    the old rule: UNSIGNED if EITHER operand's get_expr_type() is unsigned."""
+    sg = cls_signed(cls_common(a.cls, b.cls))
+    if sg is not None:
+        return not sg
     return (_gt_is_unsigned(a.gt) is True) or (_gt_is_unsigned(b.gt) is True)
 
 
@@ -277,6 +313,9 @@ def divshift_is_signed(a, b):
     types — the #102 fix. For a leaf operand vs == the old gt-based view, so
     identifier/cast/typed operands are unchanged; only integer sub-expression
     operands (previously "unknown" -> unsigned default) now resolve."""
+    sg = cls_signed(cls_common(a.cls, b.cls))
+    if sg is not None:
+        return sg
     au = a.vs
     bu = b.vs
     if au is True or bu is True:
@@ -321,7 +360,8 @@ class Gen:
         # An arithmetic BinaryExpr has NO get_expr_type() case -> gt=None, but its
         # STRUCTURAL value-signedness (for the /%>> decision that walks through it
         # since #102) combines its operands'.
-        return TV(src, _to_reg(r), typ, gt=None, vs=_combine_vs(a.vs, b.vs))
+        return TV(src, _to_reg(r), typ, gt=None, vs=_combine_vs(a.vs, b.vs),
+                  cls=cls_common(a.cls, b.cls))
 
     # ---- division / modulo: 64-bit idivq/divq; signedness chosen by the
     #      compiler's _binop_signed_op over the operands' get_expr_type().
@@ -357,7 +397,7 @@ class Gen:
             else:
                 dsrc = f"{d}"
                 dbits = _to_reg(d)
-            b = TV(dsrc, dbits, typ, gt=None)
+            b = TV(dsrc, dbits, typ, gt=None, cls="L")
         else:
             # cast[T](d) divisor: get_expr_type = typ. This form is NOT strength-
             # reduced (it is an ND_CAST, not a bare literal); it keeps the plain
@@ -374,7 +414,7 @@ class Gen:
         # divisor (1/-1 add nothing to coverage the pow2 path lacks).
         if _signed64(b.reg) in (1, -1) and op == "/" and _gt_is_unsigned(a.gt) is not True:
             # fall back to a safe small even divisor
-            b = TV("4", _to_reg(4), typ, gt=None)
+            b = TV("4", _to_reg(4), typ, gt=None, cls="L")
         use_signed = divshift_is_signed(a, b)
         if use_signed:
             av = _signed64(a.reg)             # %rax as signed 64-bit (idivq)
@@ -393,7 +433,8 @@ class Gen:
         # Division BinaryExpr -> gt=None (no get_expr_type case); structural vs
         # combines the operands (matching shr_value_signedness's DIV/MOD case so
         # a `(x / y) / z` nest resolves).
-        return TV(src, _to_reg(val), typ, gt=None, vs=_combine_vs(a.vs, b.vs))
+        return TV(src, _to_reg(val), typ, gt=None, vs=_combine_vs(a.vs, b.vs),
+                  cls=cls_common(a.cls, b.cls))
 
     # ---- comparison: yields a 0/1 register; signedness of the compare is the
     #      crux of two May bugs. Backend uses an unsigned compare if EITHER
@@ -2421,7 +2462,7 @@ class Program:
             cop = rng.choice(CMP)
             res = eval_cmp(a, b, cop)
             src = f"({a.src} {cop} {b.src})"
-            return src, TV(src, 1 if res else 0, I64, gt=None)
+            return src, TV(src, 1 if res else 0, I64, gt=None, cls=(False, 1))
 
         for _ in range(rng.randint(4, 7)):
             g = Gen(rng, env)
