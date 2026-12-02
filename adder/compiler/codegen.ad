@@ -19242,11 +19242,29 @@ def ps_float_coerced(v: uint32, tnode: uint32) -> uint32:
     if tw == 0 or v == 0:
         return v
     vw: uint32 = ps_float_width(v)
-    if vw == 0 or vw == tw:
+    if vw == tw:
         return v
+    u64: uint32 = 0
+    if vw == 0:
+        # an integer for a float destination is converted (it kept its bit
+        # pattern): an integer literal, a negated one, or an integer-typed
+        # expression
+        lit: uint32 = v
+        if nd_kind[lit] == ND_UNARY and nd_aux[lit] == UNOP_NEG:
+            lit = nd_a[lit]
+        vt: uint32 = ps_expr_type(v)
+        isint: uint32 = 0
+        if nd_kind[lit] == ND_INT_LIT:
+            isint = 1
+        elif vt != 0 and nd_kind[vt] == ND_TYPE and type_signedness(vt) != 0 and type_float_width(vt) == 0:
+            isint = 1
+        if isint == 0:
+            return v
+        u64 = ps_is_u64(vt)
     c: uint32 = node_new(ND_CAST)
     if c == 0:
         return v
+    nd_num[c] = cast[uint64](u64)
     nd_a[c] = tnode
     nd_b[c] = v
     nd_line[c] = nd_line[v]

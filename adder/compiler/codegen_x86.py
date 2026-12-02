@@ -3362,8 +3362,20 @@ class X86CodeGen:
         and store its low half.  Anything else is returned unchanged."""
         if not self._is_float_type(dst_t):
             return value
-        vf = self._float_width(self.get_expr_type(value))
-        if vf is None or vf == self._float_width(dst_t):
+        vt = self.get_expr_type(value)
+        vf = self._float_width(vt)
+        if vf is None:
+            # An integer value for a float destination (`x: float64 = 2`,
+            # `f(3)` for a float64 parameter, `return 4` from a float
+            # function) is converted too: it used to keep the integer's bit
+            # pattern, a denormal near zero.
+            lit = value
+            if isinstance(lit, UnaryExpr) and lit.op is UnaryOp.NEG:
+                lit = lit.operand
+            if isinstance(lit, IntLiteral) or getattr(vt, "name", None) in self._INT_NAMES:
+                return CastExpr(dst_t, value, getattr(value, "span", None))
+            return value
+        if vf == self._float_width(dst_t):
             return value
         return CastExpr(dst_t, value, getattr(value, "span", None))
 
