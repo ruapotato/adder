@@ -20110,7 +20110,12 @@ def ps_stmt(s: uint32):
         return
     if k == ND_EXPR_STMT or k == ND_RETURN or k == ND_YIELD or k == ND_RAISE:
         ps_expr(nd_a[s])
-        if ps_report != 0 and k == ND_RETURN and nd_a[s] != 0 and ps_cur_fn != 0:
+        if k == ND_RETURN and nd_a[s] != 0 and ps_cur_fn != 0:
+            # A value that already lies in a narrow result type's range (a
+            # call returning that type, a variable of it, a literal: it is
+            # not arithmetic that can leave its class's range) needs no cut:
+            # nd_sgn bit 4 on the return tells the SSA lane, which keeps the
+            # call in `return f(x)` a tail call that way.
             rtc: uint32 = ps_ity_of_type(nd_b[ps_cur_fn])
             rv: uint32 = nd_a[s]
             if rtc != 0 and (rtc >> 4) < 8 and nd_kind[nd_b[ps_cur_fn]] == ND_TYPE:
@@ -20123,9 +20128,13 @@ def ps_stmt(s: uint32):
                     rvc = rtc                    # a literal: lit-range checks it
                     islit = 1
                 if ps_ity_fits(rvc, rtc) == 0:
-                    ps_rep("ret", s)
+                    if ps_report != 0:
+                        ps_rep("ret", s)
                 elif islit == 0 and ps_may_overflow(rv) != 0:
-                    ps_rep("retarith", s)
+                    if ps_report != 0:
+                        ps_rep("retarith", s)
+                elif islit == 0:
+                    nd_sgn[s] = nd_sgn[s] | 16
         if k == ND_RETURN and nd_a[s] != 0 and ps_cur_fn != 0:
             nd_a[s] = ps_float_coerced(nd_a[s], nd_b[ps_cur_fn])
         return

@@ -371,5 +371,18 @@ for f in classidx strglobal; do
     fi
 done
 
+# A narrow result already in range is not cut at `return`, so `return f(x)`
+# stays a tail call (a cut there cost the Feather shell its recursion depth);
+# an arithmetic result is cut.
+if "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/narrow_tail.ad "$T/nt.ll" 2>"$T/err" \
+        && "$CLANG" $CF -O2 -c "$T/nt.ll" -o "$T/nt.o" 2>>"$T/err"; then
+    # (one trunc is the int32 parameter's own, on entry)
+    expect_eq "return leaf(x + 1) is not cut (one trunc: the parameter's)" "$(awk '/^define .*@tail\(/,/^}/' "$T/nt.ll" | grep -c trunc)" 1
+    expect_eq "return x * 3 is cut to int32 (two truncs)" "$(awk '/^define .*@arith\(/,/^}/' "$T/nt.ll" | grep -c 'trunc i64 .* to i32')" 2
+    expect_eq "tail() makes no call of its own (a tail branch)" "$("$OBJDUMP" -d --no-show-raw-insn "$T/nt.o" 2>/dev/null | awk '/<tail>:/,/^$/' | grep -cE '\sbl\s')" 0
+else
+    bad "narrow_tail.ad: $(head -3 "$T/err")"
+fi
+
 if [ $fails -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
 echo "$TAG FAIL ($fails assertion(s))"; exit 1

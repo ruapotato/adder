@@ -5561,7 +5561,7 @@ def ssa_lower_stmt(bb: uint32, stmt: uint32) -> uint32:
                 rv = ssa_conv_float(rv, ssa_cur_ret_fw)   # `return f64` from `-> float32`
                 if rv == 0:
                     return 0
-            if rv != 0 and ssa_cur_ret_fw == 0 and ssa_cur_ret_isz != 0:
+            if rv != 0 and ssa_cur_ret_fw == 0 and ssa_cur_ret_isz != 0 and (nd_sgn[stmt] & 16) == 0:
                 # a narrow integer result is cut to the declared type, as a
                 # store or a cast is (`-> uint16` returning 90000 gives 24464)
                 rt: uint32 = sv_new(SVO_TRUNC)

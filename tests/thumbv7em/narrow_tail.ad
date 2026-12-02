@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A narrow result is cut to its type at `return` only when the value can be
+# out of range: `return leaf(x)` (leaf returns int32 already) stays a tail
+# call; `return x * 3` is cut.  scripts/test_llvm_thumbv7em.sh.
+extern def sink(x: int32) -> int32
+
+def leaf(x: int32) -> int32:
+    return sink(x)
+
+def tail(x: int32) -> int32:
+    return leaf(x + 1)
+
+def arith(x: int32) -> int32:
+    return x * 3
