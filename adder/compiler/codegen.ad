@@ -905,6 +905,8 @@ def cg_err_text() -> Ptr[char]:
         return "Array[N, volatile T] is not supported (element accesses would not be volatile); index a Ptr[volatile T] instead"
     if cg_err_reason == 22:
         return "a global Ptr initialised with a string literal needs the LLVM lane (--backend=llvm)"
+    if cg_err_reason == 23:
+        return "a global array's string initializer is longer than the array"
     return "unknown"
 
 
@@ -18504,8 +18506,23 @@ def layout_global(decl: uint32):
         # String-initialised byte array: place the literal's NUL-terminated
         # bytes and register the global at that data offset (mirrors
         # codegen_x86's string-literal global path). Only a 1-D uint8 array.
+        # The array gets storage of its own, all N bytes, the literal's bytes
+        # first and zeros after (the seed's `.ascii` + `.zero`).  It used to
+        # be the interned literal itself: only len+1 bytes, so the rest of the
+        # array overlapped the next data, and shared with every equal literal
+        # in the program (a write to the array changed the literal).  A
+        # literal longer than the array is refused, as by the seed.
         if val != 0 and nd_kind[val] == ND_STRING_LIT and es == 1 and nd_kind[nd_a[tnode]] != ND_ARRAY_TYPE:
-            doff: uint32 = intern_string(nd_name_off[val], nd_name_len[val])
+            scap: uint32 = cast[uint32](nd_num[tnode])
+            slen: uint32 = nd_name_len[val]
+            if slen > scap:
+                cg_fail(23, val)
+                return
+            doff: uint32 = gdata_reserve(scap)
+            sj: uint32 = 0
+            while sj < slen:
+                gdata[doff + sj] = strbuf[nd_name_off[val] + sj]
+                sj = sj + 1
             glob_define(nd_name_off[decl], nd_name_len[decl], doff, es, 0)
             glob_set_type_node(tnode)
             return
