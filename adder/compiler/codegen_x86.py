@@ -3449,7 +3449,12 @@ class X86CodeGen:
                 self.emit("    pushq %rax")   # save addr
                 size = self.element_size_of(target.obj)
                 self.emit("    movq %rax, %rcx")
-                self.emit_load_sized(size, "%rcx", "%rax")  # old value -> rax
+                # old value -> rax, extended by the ELEMENT type: a signed
+                # narrow element was loaded zero-extended, so `a[i] /= 2` with
+                # an int8 -4 divided 252 (and `>>=`, `%=` likewise).
+                self.emit_load_sized_signed(
+                    size, self._compound_target_signed(target) is True,
+                    "%rcx", "%rax")
                 self.emit("    pushq %rax")   # old value on stack
                 self.gen_expr(value)          # rhs -> rax
                 self.emit("    movq %rax, %rcx")   # rhs -> rcx

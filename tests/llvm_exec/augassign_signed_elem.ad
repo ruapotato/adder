@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# `a[i] op= e` on a signed element narrower than 64 bits.  The seed loaded
+# the old value zero-extended, so `a[i] /= 2` with an int8 -4 divided 252
+# and `%=`, `>>=` went wrong the same way (a field or a variable was right).
+# lanes: seed llvm thumb adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+ga: Array[4, int8]
+gb: Array[4, int16]
+
+def main() -> int32:
+    la: Array[4, int32]
+    ga[1] = cast[int8](-4)
+    ga[1] /= cast[int8](2)
+    pr(cast[uint64](ga[1]))
+    ga[2] = cast[int8](-127)
+    ga[2] %= cast[int8](100)
+    pr(cast[uint64](ga[2]))
+    gb[0] = cast[int16](-1000)
+    gb[0] >>= cast[int16](2)
+    pr(cast[uint64](gb[0]))
+    la[3] = -8
+    la[3] /= 2
+    pr(cast[uint64](la[3]))
+    p: Ptr[int8] = &ga[0]
+    p[3] = cast[int8](-50)
+    p[3] /= cast[int8](5)
+    pr(cast[uint64](p[3]))
+    return 0
