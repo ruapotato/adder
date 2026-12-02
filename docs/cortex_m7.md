@@ -34,7 +34,7 @@ backend; no emulator).
 | `__syscallN(...)` | `syscall` / `svc #0` | **compile error** (reason 16) |
 | `Percpu[T]` access | `%gs` / `TPIDR_EL1` | **compile error** (reason 17) |
 | Function outside the SSA subset | `; BAILED` comment, body comes from the native backend | **compile error** (reason 18): there is no other backend |
-| `cast[float64](x)`, x at most 32 bits wide | `sitofp i64` | `sitofp`/`uitofp i32` (one `vcvt` instead of a call to `__aeabi_l2d`) |
+| `cast[float64](x)`, x at most 32 bits wide | `sitofp i64` (`uitofp` for an unsigned `x`) | `sitofp`/`uitofp i32` (one `vcvt` instead of a call to `__aeabi_l2d`) |
 
 Why alignment: loads and stores are emitted without an explicit `align`, so
 they carry the type's ABI alignment, and ARMv7-M faults on a misaligned `LDRD`,
@@ -96,7 +96,8 @@ Consequences:
 * 64-bit `/` and `%` call `__aeabi_uldivmod` / `__aeabi_ldivmod`; a division
   whose operands are both known to be 32 bits wide becomes a hardware
   `udiv`/`sdiv`.
-* `cast[float64](x)` of a 64-bit `x` calls `__aeabi_l2d`; `cast[int64](f)` /
+* `cast[float64](x)` of a 64-bit `x` calls `__aeabi_l2d` (`__aeabi_ul2d`
+  for a `uint64`, converted as unsigned since branch `harden-2026-12`); `cast[int64](f)` /
   `cast[uint64](f)` call `__aeabi_d2lz` / `__aeabi_d2ulz`. The float32 forms
   would call `__aeabi_l2f` / `__aeabi_f2lz` / `__aeabi_f2ulz`.
 * There is no `usize`. Use `uint64` for addresses, as the rest of the Adder
