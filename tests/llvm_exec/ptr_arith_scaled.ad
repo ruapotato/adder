@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# `Ptr[T] + n` and `Ptr[T] - n` move by n * sizeof(T) bytes (LANGUAGE.md
+# "Pointer arithmetic is element-scaled"; the seed's _pointer_arith_scale).
+# The native backend and the SSA/LLVM lane moved by n bytes.  Every pointer
+# form the seed scales: locals, parameters, globals, casts, calls, fields,
+# elements, `int + ptr`, `p += n`; and what it leaves alone: `ptr - ptr` (a
+# byte difference), one-byte pointees, `&x + n` and a second `+ n` on a
+# `p + n` (their type is unknown to the seed).
+# lanes: seed llvm thumb ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+class Rec:
+    a: int32
+    b: int64
+    c: uint8
+
+class Holder:
+    p: Ptr[int32]
+    n: int64
+
+ga: Array[8, int32]
+gr: Array[4, Rec]
+gp: Ptr[int32]
+gb: Array[8, uint8]
+gpp: Array[3, Ptr[int32]]
+
+def first(p: Ptr[int32]) -> Ptr[int32]:
+    return p
+
+def from_param(p: Ptr[int32], k: int64) -> int32:
+    q: Ptr[int32] = p + k
+    return q[0]
+
+def recs(r: Ptr[Rec]) -> int64:
+    s: Ptr[Rec] = r + 2
+    return s[0].b
+
+def main() -> int32:
+    i: int64 = 0
+    while i < 8:
+        ga[i] = cast[int32](i * 10)
+        gb[i] = cast[uint8](i + 100)
+        i = i + 1
+    gr[2].b = 77
+    p: Ptr[int32] = &ga[1]
+    q: Ptr[int32] = p + 2
+    pr(cast[uint64](q[0]))
+    pr(cast[uint64](q - p))
+    r: Ptr[int32] = q - 1
+    pr(cast[uint64](r[0]))
+    pr(cast[uint64](from_param(&ga[0], 5)))
+    t1: Ptr[int32] = 3 + p
+    pr(cast[uint64](t1[0]))
+    gp = &ga[0]
+    t2: Ptr[int32] = gp + 4
+    pr(cast[uint64](t2[0]))
+    t3: Ptr[int32] = first(&ga[2]) + 1
+    pr(cast[uint64](t3[0]))
+    t4: Ptr[int32] = cast[Ptr[int32]](&ga[0]) + 7
+    pr(cast[uint64](t4[0]))
+    pr(cast[uint64](recs(&gr[0])))
+    p += 3
+    pr(cast[uint64](p[0]))
+    p -= 1
+    pr(cast[uint64](p[0]))
+    h: Holder
+    h.p = &ga[0]
+    t5: Ptr[int32] = h.p + 6
+    pr(cast[uint64](t5[0]))
+    gpp[1] = &ga[0]
+    t6: Ptr[int32] = gpp[1] + 2
+    pr(cast[uint64](t6[0]))
+    b: Ptr[uint8] = &gb[0]
+    t7: Ptr[uint8] = b + 3
+    pr(cast[uint64](t7[0]))
+    # not scaled (the seed's rule): the address of an element, and a second
+    # `+ n` on a `p + n`; read back through a byte pointer
+    pb: Ptr[uint8] = cast[Ptr[uint8]](&ga[0] + 4)
+    pr(cast[uint64](pb[0]))
+    pc: Ptr[uint8] = cast[Ptr[uint8]](p + 1 + 4)
+    pr(cast[uint64](pc[0]))
+    return 0

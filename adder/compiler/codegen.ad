@@ -1541,6 +1541,7 @@ sf_elem_struct: Array[4096, uint32]
 # MULTI-DIMENSIONAL member array `obj.grid[i][j]` can be indexed level by
 # level (the outer index scales by the row stride). 0 for non-array fields.
 sf_type_node: Array[4096, uint32]
+sf_decl_type: Array[4096, uint32]
 # 1 => the field was declared `volatile T` (LLVM lane only; see parser.ad
 # nd_tvol); 2 => a `Ptr[volatile T]` field (its POINTEE is volatile).
 sf_is_vol: Array[4096, uint32]
@@ -13962,6 +13963,7 @@ def layout_emit_field(fld: uint32):
     if nd_kind[tnode] == ND_ARRAY_TYPE:
         fatn = tnode
     sf_type_node[sf_count] = fatn
+    sf_decl_type[sf_count] = tnode          # the declared type, whatever it is
     fvol: uint32 = 0
     if nd_tvol[tnode] != 0:
         fvol = 1
@@ -18757,6 +18759,290 @@ def check_program_accepted(prog: uint32):
         cur = nd_next[cur]
 
 
+# ---------------------------------------------------------------------------
+# Element-scaled pointer arithmetic (LANGUAGE.md "Pointer arithmetic is
+# element-scaled"): `p + n` and `p - n` on a `Ptr[T]` move by n * sizeof(T)
+# bytes, as the seed's gen_binary does (_pointer_arith_scale).  The native
+# backend and the SSA/LLVM lane added n bytes.  This AST pass, run once per
+# program before either backend (after the class and global layout, which the
+# sizes come from), rewrites the integer operand into `n * sizeof(T)`, so every
+# emitter sees an ordinary multiply.  It mirrors the seed's rule exactly:
+#   * the pointer side is an expression whose static type is a Ptr[T] by the
+#     seed's get_expr_type: a local, parameter or global declared Ptr[T], a
+#     cast to Ptr[T], a call of a function returning Ptr[T], an element of an
+#     array / pointer of Ptr[T], a field of type Ptr[T], `*pp` of a
+#     Ptr[Ptr[T]] -- not `&x` and not another `p + n` (their type is unknown
+#     to the seed, so `p + 1 + 1` moves sizeof(T) + 1 bytes there too);
+#   * `int + ptr` scales, `int - ptr` and `ptr - ptr` (a byte difference) do
+#     not; sizeof(T) <= 1 needs nothing;
+#   * `p += n` / `p -= n` on a pointer local, parameter or global scales;
+#     on a field or element target it does not (the seed's compound path).
+# ---------------------------------------------------------------------------
+PS_L_CAP: uint32 = 4096
+ps_l_off: Array[4096, uint32]
+ps_l_len: Array[4096, uint32]
+ps_l_ty: Array[4096, uint32]
+ps_l_count: uint32 = 0
+ps_done_prog: uint32 = 0
+
+
+def ps_local_add(off: uint32, len_: uint32, ty: uint32):
+    if ps_l_count >= PS_L_CAP:
+        return
+    ps_l_off[ps_l_count] = off
+    ps_l_len[ps_l_count] = len_
+    ps_l_ty[ps_l_count] = ty
+    ps_l_count = ps_l_count + 1
+
+
+# Declared type node of an identifier: the latest local / parameter of that
+# name seen so far in the function, else a global; 0 if unknown.
+def ps_ident_type(node: uint32) -> uint32:
+    i: uint32 = ps_l_count
+    while i > 0:
+        i = i - 1
+        if name_match(ps_l_off[i], ps_l_len[i], nd_name_off[node], nd_name_len[node]) != 0:
+            return ps_l_ty[i]
+    gi: uint32 = glob_lookup(nd_name_off[node], nd_name_len[node])
+    if gi != 0:
+        return glob_type_node[gi - 1]
+    return 0
+
+
+# Static type node of `e` as the seed's get_expr_type sees it (only the cases
+# that can produce a pointer type); 0 = unknown.
+def ps_expr_type(e: uint32) -> uint32:
+    if e == 0:
+        return 0
+    k: uint32 = nd_kind[e]
+    if k == ND_IDENT:
+        return ps_ident_type(e)
+    if k == ND_CAST:
+        return nd_a[e]
+    if k == ND_CALL:
+        return call_return_type(e)
+    if k == ND_INDEX:
+        t: uint32 = ps_expr_type(nd_a[e])
+        if t != 0 and (nd_kind[t] == ND_ARRAY_TYPE or nd_kind[t] == ND_PTR_TYPE):
+            return nd_a[t]
+        return 0
+    if k == ND_UNARY:
+        if nd_aux[e] == UNOP_DEREF:
+            t2: uint32 = ps_expr_type(nd_a[e])
+            if t2 != 0 and nd_kind[t2] == ND_PTR_TYPE:
+                return nd_a[t2]
+        return 0
+    if k == ND_MEMBER:
+        t3: uint32 = ps_expr_type(nd_a[e])
+        if t3 == 0:
+            return 0
+        if nd_kind[t3] == ND_PTR_TYPE:
+            t3 = nd_a[t3]                     # `self.f` through Ptr[Class]
+        si: uint32 = struct_lookup_by_node(t3)
+        if si == 0:
+            return 0
+        fb: uint32 = st_field_base[si - 1]
+        fi: uint32 = 0
+        while fi < st_nfields[si - 1]:
+            if name_match(sf_name_off[fb + fi], sf_name_len[fb + fi], nd_name_off[e], nd_name_len[e]) != 0:
+                return sf_decl_type[fb + fi]
+            fi = fi + 1
+        return 0
+    return 0
+
+
+# sizeof(T) when `e` is a Ptr[T], else 0.
+def ps_ptr_scale(e: uint32) -> uint32:
+    t: uint32 = ps_expr_type(e)
+    if t == 0 or nd_kind[t] != ND_PTR_TYPE:
+        return 0
+    if nd_a[t] == 0:
+        return 0
+    return type_size_of(nd_a[t])
+
+
+def ps_scaled(intnode: uint32, size: uint32, line: uint32) -> uint32:
+    lit: uint32 = node_new(ND_INT_LIT)
+    if lit == 0:
+        return intnode
+    nd_num[lit] = cast[uint64](size)
+    nd_line[lit] = line
+    m: uint32 = node_new(ND_BINARY)
+    if m == 0:
+        return intnode
+    nd_aux[m] = BINOP_MUL
+    nd_a[m] = intnode
+    nd_b[m] = lit
+    nd_line[m] = line
+    return m
+
+
+def ps_expr(e: uint32):
+    if e == 0:
+        return
+    k: uint32 = nd_kind[e]
+    if k == ND_CAST or k == ND_SIZEOF:
+        ps_expr(nd_b[e])
+        return
+    if k == ND_CALL or k == ND_METHOD_CALL or k == ND_SLICE_NEW:
+        if k != ND_SLICE_NEW:
+            ps_expr(nd_a[e])
+        arg: uint32 = nd_b[e]
+        while arg != 0:
+            ps_expr(arg)
+            arg = nd_next[arg]
+        return
+    if k == ND_LIST_LIT or k == ND_TUPLE_LIT:
+        el: uint32 = nd_a[e]
+        while el != 0:
+            ps_expr(el)
+            el = nd_next[el]
+        return
+    if k == ND_STRUCT_INIT:
+        sv: uint32 = nd_b[e]
+        while sv != 0:
+            ps_expr(sv)
+            sv = nd_next[sv]
+        return
+    if k == ND_INDEX or k == ND_BINARY:
+        ps_expr(nd_a[e])
+        ps_expr(nd_b[e])
+        if k == ND_BINARY and (nd_aux[e] == BINOP_ADD or nd_aux[e] == BINOP_SUB):
+            ls: uint32 = ps_ptr_scale(nd_a[e])
+            rs: uint32 = ps_ptr_scale(nd_b[e])
+            lp: uint32 = 0
+            rp: uint32 = 0
+            lt: uint32 = ps_expr_type(nd_a[e])
+            rt: uint32 = ps_expr_type(nd_b[e])
+            if lt != 0 and nd_kind[lt] == ND_PTR_TYPE:
+                lp = 1
+            if rt != 0 and nd_kind[rt] == ND_PTR_TYPE:
+                rp = 1
+            if lp != 0 and rp == 0 and ls > 1:
+                nd_b[e] = ps_scaled(nd_b[e], ls, nd_line[e])
+            elif rp != 0 and lp == 0 and rs > 1 and nd_aux[e] == BINOP_ADD:
+                nd_a[e] = ps_scaled(nd_a[e], rs, nd_line[e])
+        return
+    if k == ND_UNARY or k == ND_MEMBER or k == ND_TRY_EXPR or k == ND_UNWRAP or k == ND_CONTAINER_OF:
+        ps_expr(nd_a[e])
+        return
+    if k == ND_CONDITIONAL or k == ND_SLICE:
+        ps_expr(nd_a[e])
+        ps_expr(nd_b[e])
+        ps_expr(nd_c[e])
+        if k == ND_SLICE:
+            ps_expr(nd_d[e])
+        return
+    return
+
+
+def ps_chain(head: uint32):
+    s: uint32 = head
+    while s != 0:
+        ps_stmt(s)
+        s = nd_next[s]
+
+
+def ps_stmt(s: uint32):
+    k: uint32 = nd_kind[s]
+    if k == ND_VAR_DECL:
+        ps_expr(nd_b[s])
+        ps_local_add(nd_name_off[s], nd_name_len[s], nd_a[s])
+        return
+    if k == ND_ASSIGN:
+        ps_expr(nd_a[s])
+        ps_expr(nd_b[s])
+        aug: uint32 = nd_aux[s]
+        if (aug == AUGOP_ADD or aug == AUGOP_SUB) and nd_kind[nd_a[s]] == ND_IDENT:
+            sc: uint32 = ps_ptr_scale(nd_a[s])
+            if sc > 1:
+                nd_b[s] = ps_scaled(nd_b[s], sc, nd_line[s])
+        return
+    if k == ND_EXPR_STMT or k == ND_RETURN or k == ND_YIELD or k == ND_RAISE:
+        ps_expr(nd_a[s])
+        return
+    if k == ND_IF:
+        ps_expr(nd_a[s])
+        ps_chain(nd_b[s])
+        el: uint32 = nd_c[s]
+        while el != 0:
+            ps_expr(nd_a[el])
+            ps_chain(nd_b[el])
+            el = nd_next[el]
+        ps_chain(nd_d[s])
+        return
+    if k == ND_WHILE or k == ND_DO_WHILE:
+        ps_expr(nd_a[s])
+        ps_chain(nd_b[s])
+        return
+    if k == ND_FOR:
+        ps_expr(nd_a[s])
+        ps_chain(nd_b[s])
+        return
+    if k == ND_FOR_UNPACK:
+        ps_expr(nd_b[s])
+        ps_chain(nd_c[s])
+        return
+    if k == ND_UNSAFE:
+        ps_chain(nd_a[s])
+        return
+    if k == ND_DEFER:
+        ps_stmt(nd_a[s])
+        return
+    if k == ND_ASSERT:
+        ps_expr(nd_a[s])
+        ps_expr(nd_b[s])
+        return
+    if k == ND_MATCH:
+        ps_expr(nd_a[s])
+        arm: uint32 = nd_b[s]
+        while arm != 0:
+            ps_chain(nd_b[arm])
+            arm = nd_next[arm]
+        return
+    if k == ND_WITH:
+        ps_chain(nd_b[s])
+        return
+    if k == ND_TRY:
+        ps_chain(nd_a[s])
+        h: uint32 = nd_b[s]
+        while h != 0:
+            ps_chain(nd_a[h])
+            h = nd_next[h]
+        ps_chain(nd_c[s])
+        ps_chain(nd_d[s])
+        return
+    return
+
+
+def ps_function(fn: uint32, self_class: uint32):
+    ps_l_count = 0
+    p: uint32 = nd_a[fn]
+    while p != 0:
+        if nd_kind[p] == ND_PARAM:
+            ps_local_add(nd_name_off[p], nd_name_len[p], nd_a[p])
+        p = nd_next[p]
+    ps_chain(nd_c[fn])
+
+
+# Run the rewrite over every function and method of `prog`, once.
+def ptr_scale_program(prog: uint32):
+    if prog == 0 or ps_done_prog == prog:
+        return
+    ps_done_prog = prog
+    cur: uint32 = nd_b[prog]
+    while cur != 0:
+        if nd_kind[cur] == ND_FUNCTION:
+            ps_function(cur, 0)
+        elif nd_kind[cur] == ND_CLASS:
+            m: uint32 = nd_b[cur]
+            while m != 0:
+                if nd_kind[m] == ND_FUNCTION:
+                    ps_function(m, cur)
+                m = nd_next[m]
+        cur = nd_next[cur]
+
+
 def gen_program_with_globals(prog: uint32) -> uint32:
     # Reject what the parser accepts but this backend does not implement,
     # BEFORE any emission — otherwise the construct is silently dropped and
@@ -18775,6 +19061,7 @@ def gen_program_with_globals(prog: uint32) -> uint32:
     # AFTER classes (so struct names are known) and before any function codegen.
     register_enums(prog)
     layout_globals(prog)
+    ptr_scale_program(prog)
     decls: uint32 = nd_b[prog]
     cur: uint32 = decls
     first: uint32 = 0

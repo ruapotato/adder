@@ -1597,6 +1597,7 @@ def ssa_emit_program(prog: uint32) -> uint32:
     check_program_accepted(prog)
     if cg_err != 0:
         return 0
+    ptr_scale_program(prog)
     decls: uint32 = nd_b[prog]
     cur: uint32 = decls
     first: uint32 = 0
