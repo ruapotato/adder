@@ -42,6 +42,12 @@ def sub(a: int32, b: int32) -> int32:
 def half(x: float64) -> float64:
     return x / 2.0
 
+# a FUNCTION named like the Fn field below: `ops[0].op(a, b)` calls the
+# field (the member's name was taken for this function's: the LLVM lane
+# refused the call, its arity being 3, and the native backend called it)
+def op(x: int32, y: int32, z: int32) -> int32:
+    return 1000
+
 fns: Array[2, Fn[uint32]]
 
 class Op:

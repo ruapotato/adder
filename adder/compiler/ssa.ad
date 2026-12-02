@@ -3924,6 +3924,13 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     if callee == 0:
         ssa_set_bail_at(SBR_NONSUBSET_EXPR, 27)
         return 0
+    # the callee's NAME (none for an element or field: its member name must
+    # not be taken for a function's)
+    c_off: uint32 = 0
+    c_len: uint32 = 0
+    if nd_kind[callee] == ND_IDENT:
+        c_off = nd_name_off[callee]
+        c_len = nd_name_len[callee]
     cid: uint32 = NM_MAX
     callee_val: uint32 = 0
     fnty: uint32 = 0                          # Fn[R, A...] of an indirect callee
@@ -3939,7 +3946,7 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
         if callee_val == 0:
             return 0
     else:
-        cid = nm_intern(nd_name_off[callee], nd_name_len[callee])
+        cid = nm_intern(c_off, c_len)
     # INDIRECT call through a function-POINTER value (LLVM path only): the callee
     # is either a LOCAL fn-pointer variable (`p()`) or a MODULE-SCOPE global
     # fn-pointer variable (`hook()`, e.g. kmod_linux_load_hook).  Lower the callee
@@ -3958,10 +3965,10 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
         callee_val = ssa_lower_expr(callee, ssa_cur_bb)
         if callee_val == 0:
             return 0
-    elif ssa_mm_call() != 0 and glob_lookup(nd_name_off[callee], nd_name_len[callee]) != 0:
+    elif ssa_mm_call() != 0 and glob_lookup(c_off, c_len) != 0:
         # A global VARIABLE (not a function) invoked as a call == a global
         # fn-pointer; load its 8-byte value and call through it.
-        fgi: uint32 = glob_lookup(nd_name_off[callee], nd_name_len[callee])
+        fgi: uint32 = glob_lookup(c_off, c_len)
         if fgi != 0 and glob_type_node[fgi - 1] != 0 and nd_kind[glob_type_node[fgi - 1]] == ND_FN_TYPE:
             fnty = glob_type_node[fgi - 1]
         callee_val = ssa_lower_expr(callee, ssa_cur_bb)
@@ -3974,11 +3981,12 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # the LLVM lane (and --opt) emitted the call anyway, and clang accepts a
     # direct call whose arguments do not match the callee.
     if callee_val == 0 and (cid >= NM_MAX or ssa_islocal[cid] == 0):
-        adecl: uint32 = ssa_callee_decl(nd_name_off[callee], nd_name_len[callee])
+        adecl: uint32 = ssa_callee_decl(c_off, c_len)
         if adecl != 0 and nd_kind[adecl] == ND_FUNCTION and nd_aux[node] > nd_aux[adecl]:
             cg_fail(12, node)
             return 0
-    if ssa_call_needs_normalization(node, nd_name_off[callee], nd_name_len[callee]) != 0:
+    # (a call through an element or field has no name: no defaults to fill)
+    if nd_kind[callee] == ND_IDENT and ssa_call_needs_normalization(node, c_off, c_len) != 0:
         ssa_set_bail_at(SBR_CALL, 91)
         return 0
 
@@ -4003,17 +4011,17 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # whole function to legacy — the constructs stay outside the subset until
     # the native emitter grows real inline lowering for them.
     if ssa_mm_call() == 0:
-        if syscall_builtin_args(nd_name_off[callee], nd_name_len[callee]) != 0:
+        if syscall_builtin_args(c_off, c_len) != 0:
             ssa_set_bail_at(SBR_CALL, 87)
             return 0
-        if name_eq_cstr(nd_name_off[callee], nd_name_len[callee], "asm_volatile") != 0:
+        if name_eq_cstr(c_off, c_len, "asm_volatile") != 0:
             ssa_set_bail_at(SBR_CALL, 88)
             return 0
         if cid >= NM_MAX or ssa_islocal[cid] == 0:
-            if io_intrinsic_id(nd_name_off[callee], nd_name_len[callee]) != 0:
+            if io_intrinsic_id(c_off, c_len) != 0:
                 ssa_set_bail_at(SBR_CALL, 89)
                 return 0
-        if name_eq_cstr(nd_name_off[callee], nd_name_len[callee], "len") != 0:
+        if name_eq_cstr(c_off, c_len, "len") != 0:
             larg: uint32 = nd_b[node]
             if larg != 0 and nd_next[larg] == 0 and expr_slice_type(larg) != 0:
                 ssa_set_bail_at(SBR_CALL, 90)
@@ -4026,7 +4034,7 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
         # it an enum-variant constructor `Second(v)` lowered to a `call Second`
         # fixup: cg_fail(7) on userland, a silent PLT32 reloc against a
         # nonexistent symbol on a kernel target.
-        if ssa_callee_direct_symbol_ok(nd_name_off[callee], nd_name_len[callee]) == 0:
+        if ssa_callee_direct_symbol_ok(c_off, c_len) == 0:
             ssa_set_bail_at(SBR_CALL, 92)
             return 0
 
@@ -4039,7 +4047,7 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # (no GLOBALADDR / no @asm_volatile call).  The result is void (statement
     # position only — the Adder asm_volatile form yields no value; the kernel
     # parks any output in RIP-relative globals).
-    if ssa_mm_call() != 0 and name_eq_cstr(nd_name_off[callee], nd_name_len[callee], "asm_volatile") != 0:
+    if ssa_mm_call() != 0 and name_eq_cstr(c_off, c_len, "asm_volatile") != 0:
         # Require exactly one string-literal argument; anything else bails so we
         # never emit malformed inline asm.
         astr: uint32 = nd_b[node]
@@ -4061,7 +4069,7 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # (codegen.ad intercepts by name), so codegen.ad output is unchanged.
     scn: uint32 = 0
     if ssa_mm_call() != 0:
-        scn = syscall_builtin_args(nd_name_off[callee], nd_name_len[callee])
+        scn = syscall_builtin_args(c_off, c_len)
     if scn != 0:
         # __syscallN takes N+1 actual args (the syscall number + N syscall args).
         # Lower every operand left-to-right onto the use-list, then park them on
@@ -4092,16 +4100,16 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # direct callee is accepted for its side effect.
     cfw: uint32 = 0
     if result_used != 0:
-        if ssa_callee_rettype_ok(nd_name_off[callee], nd_name_len[callee]) == 0:
+        if ssa_callee_rettype_ok(c_off, c_len) == 0:
             # A float-returning in-unit callee is accepted on the LLVM path (the
             # result lands in xmm0 and is typed float).
-            cfw = ssa_callee_ret_fw(nd_name_off[callee], nd_name_len[callee])
+            cfw = ssa_callee_ret_fw(c_off, c_len)
             if ssa_mm_call() == 0:
                 # Native path: accept the raw-%rax i64 model for an extern /
                 # narrow-int / unknown callee (identical to legacy gen_call,
                 # which never narrows %rax); only float and by-value-aggregate
                 # returns still bail.  See ssa_callee_ret_native_ok.
-                if ssa_callee_ret_native_ok(nd_name_off[callee], nd_name_len[callee]) == 0:
+                if ssa_callee_ret_native_ok(c_off, c_len) == 0:
                     ssa_set_bail_at(SBR_CALL, 31)
                     return 0
                 cfw = 0                              # %rax integer model
@@ -4127,7 +4135,7 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     cparam: uint32 = 0
     cpty: uint32 = 0                           # 1: cparam walks a Fn type's param types
     if ssa_mem_model != 0 and callee_val == 0:
-        cdecl: uint32 = ssa_callee_decl(nd_name_off[callee], nd_name_len[callee])
+        cdecl: uint32 = ssa_callee_decl(c_off, c_len)
         if cdecl != 0:
             cparam = nd_a[cdecl]
     elif ssa_mem_model != 0 and fnty != 0:

@@ -13227,12 +13227,19 @@ def gen_call(node: uint32):
             cg_fail(8, node)
             return
         nonid = 1
+    # the callee's NAME (none for an element or field: its member name must
+    # not be taken for a function's)
+    c_off: uint32 = 0
+    c_len: uint32 = 0
+    if nonid == 0:
+        c_off = nd_name_off[callee]
+        c_len = nd_name_len[callee]
     argc: uint32 = nd_aux[node]
 
     # --- len(slice) sugar -> the fat pointer's runtime len field ---------
     # Only when the single argument is statically a Slice[T]; byte-inert for
     # code with no slices (and a user `len` over non-slice args is unaffected).
-    if argc == 1 and nd_name_eq(callee, "len") != 0:
+    if nonid == 0 and argc == 1 and nd_name_eq(callee, "len") != 0:
         if expr_slice_type(nd_b[node]) != 0:
             gen_slice_addr(nd_b[node])       # &{ptr,len} -> %rax
             emit_load_rax_disp8_rax(8)       # movq 8(%rax),%rax  (.len)
@@ -13242,8 +13249,8 @@ def gen_call(node: uint32):
     # Only intercept when NOT shadowed by a local of the same name (matches the
     # seed's intrinsic guard).
     iid_chk: int32 = 0
-    if lookup_local(nd_name_off[callee], nd_name_len[callee], &iid_chk) == 0:
-        iid: uint32 = io_intrinsic_id(nd_name_off[callee], nd_name_len[callee])
+    if lookup_local(c_off, c_len, &iid_chk) == 0:
+        iid: uint32 = io_intrinsic_id(c_off, c_len)
         if iid != 0:
             gen_io_intrinsic(node, iid)
             return
@@ -13254,8 +13261,8 @@ def gen_call(node: uint32):
     # (operand 0 = number -> %rax, operand 1 -> %rdi, ...), then `0F 05`.
     # Result is left in %rax (the syscall return value). No `call`, no
     # fixup — this is an inline instruction, not a function reference.
-    nargs: uint32 = syscall_builtin_args(nd_name_off[callee],
-                                         nd_name_len[callee])
+    nargs: uint32 = syscall_builtin_args(c_off,
+                                         c_len)
     if nargs != 0:
         if argc != nargs + 1:
             cg_fail(8, node)
@@ -13280,7 +13287,7 @@ def gen_call(node: uint32):
     # (codegen_x86.py) intercepts the call by NAME and emits each stripped
     # line as assembly text for GNU `as`; this self-contained emitter must
     # reproduce the exact bytes `as` produces.
-    if name_eq_cstr(nd_name_off[callee], nd_name_len[callee], "asm_volatile") != 0:
+    if name_eq_cstr(c_off, c_len, "asm_volatile") != 0:
         if argc != 1:
             cg_fail(8, node)
             return
@@ -13304,8 +13311,8 @@ def gen_call(node: uint32):
     # for an all-positional full-arity call, so existing sites are byte-inert.
     use_norm: uint32 = 0
     my_base: uint32 = 0
-    if is_program_function(nd_name_off[callee], nd_name_len[callee]) != 0:
-        fnnode: uint32 = find_prog_function(nd_name_off[callee], nd_name_len[callee])
+    if is_program_function(c_off, c_len) != 0:
+        fnnode: uint32 = find_prog_function(c_off, c_len)
         if fnnode != 0:
             use_norm = normalize_call_args(node, fnnode)
     if use_norm != 0:
@@ -13326,14 +13333,14 @@ def gen_call(node: uint32):
     # at kernel scope, an `ld`-resolved extern). Mirrors the seed's is_direct
     # (name in defined/extern funcs AND not shadowed by a local).
     icall_off: int32 = 0
-    is_local_call: uint32 = lookup_local(nd_name_off[callee], nd_name_len[callee], &icall_off)
+    is_local_call: uint32 = lookup_local(c_off, c_len, &icall_off)
 
     # ARITY CHECK. Only for a DIRECT call (name not shadowed by a local
     # function-pointer) to an in-unit `def`, and only on the un-normalized
     # path — kwargs/defaults were already resolved above.
     if use_norm == 0:
         if is_local_call == 0:
-            afn: uint32 = find_prog_function(nd_name_off[callee], nd_name_len[callee])
+            afn: uint32 = find_prog_function(c_off, c_len)
             if afn != 0:
                 if arity_check_direct_call(node, afn, argc) != 0:
                     return
@@ -13346,8 +13353,8 @@ def gen_call(node: uint32):
     # (name in defined_funcs or extern_funcs) and not shadowed by a local.
     is_glob_fnptr: uint32 = 0
     if is_local_call == 0:
-        if is_program_function(nd_name_off[callee], nd_name_len[callee]) == 0 and ext_lookup(nd_name_off[callee], nd_name_len[callee]) == 0:
-            gci: uint32 = glob_lookup(nd_name_off[callee], nd_name_len[callee])
+        if is_program_function(c_off, c_len) == 0 and ext_lookup(c_off, c_len) == 0:
+            gci: uint32 = glob_lookup(c_off, c_len)
             if gci != 0:
                 is_glob_fnptr = 1
     is_indirect: uint32 = 0
@@ -13375,7 +13382,7 @@ def gen_call(node: uint32):
         elif is_local_call != 0:
             emit_load_local_rax(icall_off)    # local function pointer -> %rax
         else:
-            gci2: uint32 = glob_lookup(nd_name_off[callee], nd_name_len[callee])
+            gci2: uint32 = glob_lookup(c_off, c_len)
             emit_lea_global_rax(glob_offset[gci2 - 1], glob_is_bss[gci2 - 1])
             emit_load_mem_rax(8)              # load the global's pointer value
         emit_sub_rsp(16)                       # 16-byte stash slot
@@ -13461,7 +13468,7 @@ def gen_call(node: uint32):
         emit_b(0xE8)
         at: uint32 = code_len
         emit_imm32(cast[uint64](0))
-        add_call_fixup(at, nd_name_off[callee], nd_name_len[callee])
+        add_call_fixup(at, c_off, c_len)
 
     # Reclaim the stack-arg block (args 6+).
     if stack_bytes > 0:
