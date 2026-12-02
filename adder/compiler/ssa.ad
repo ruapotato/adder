@@ -186,6 +186,7 @@ from compiler.codegen import (
     st_total,
     SF_NOFIELD,
     struct_lookup,
+    chain_is,
 )
 
 from compiler.lexer import (
@@ -3603,6 +3604,125 @@ def ssa_lower_shortcircuit(node: uint32, op: uint32) -> uint32:
     return phi
 
 
+# One comparison link `la OP rb` (operand AST nodes lnode/rnode give the
+# signedness), as the ND_BINARY compare path builds it: an FCMP for floats, an
+# ICMP with the resolved setcc otherwise.  Returns the i1 value (0 on bail).
+def ssa_build_cmp(op: uint32, la: uint32, rb: uint32, lnode: uint32, rnode: uint32,
+                  node: uint32) -> uint32:
+    if ssa_val_fw(la) != 0 or ssa_val_fw(rb) != 0:
+        vf: uint32 = sv_new(SVO_FCMP)
+        if vf == 0:
+            return 0
+        sv_aux[vf] = op
+        sv_a[vf] = la
+        sv_b[vf] = rb
+        sv_ast[vf] = node
+        sv_type[vf] = SVT_I1
+        bb_append(ssa_cur_bb, vf)
+        return vf
+    v3: uint32 = sv_new(SVO_ICMP)
+    if v3 == 0:
+        return 0
+    sv_aux[v3] = op
+    sv_a[v3] = la
+    sv_b[v3] = rb
+    sv_ast[v3] = node
+    sv_c[v3] = ssa_cmp_setcc(op, ssa_expr_sgn(lnode), ssa_expr_sgn(rnode))
+    sv_type[v3] = SVT_I1
+    bb_append(ssa_cur_bb, v3)
+    return v3
+
+
+# Python-style chained comparison `e0 op0 e1 op1 e2 ...` (parsed
+# left-associatively, recognised by codegen.ad chain_is): the value is
+# `(e0 op0 e1) and (e1 op1 e2) and ...`, each middle operand evaluated once and
+# the first false link deciding the result, as codegen_x86.gen_chained_compare
+# does.  Lowered like ssa_lower_shortcircuit: links in a chain of blocks, every
+# false link branching to one false block, a join phi of 1/0.  Without this
+# the SSA path compared the 0/1 result of the first link with the next operand.
+SSA_CHAIN_MAX: uint32 = 16
+
+def ssa_lower_chain_cmp(node: uint32) -> uint32:
+    links: Array[16, uint32]
+    n: uint32 = 0
+    cur: uint32 = node
+    while chain_is(cur) != 0:
+        if n >= SSA_CHAIN_MAX:
+            ssa_set_bail_at(SBR_NONSUBSET_EXPR, 95)
+            return 0
+        links[n] = cur
+        n = n + 1
+        cur = nd_a[cur]
+    # `cur` is the innermost comparison `e0 op0 e1`; links[n-1] .. links[0]
+    # add `op_j e_j+1` outward.
+    lnode: uint32 = nd_a[cur]
+    mnode: uint32 = nd_b[cur]
+    lv: uint32 = ssa_lower_expr(lnode, ssa_cur_bb)
+    if lv == 0:
+        return 0
+    mv: uint32 = ssa_lower_expr(mnode, ssa_cur_bb)
+    if mv == 0:
+        return 0
+    c: uint32 = ssa_build_cmp(nd_aux[cur], lv, mv, lnode, mnode, cur)
+    if c == 0:
+        return 0
+    tbb: uint32 = bb_new_ssa()
+    if tbb == 0:
+        return 0
+    fbb: uint32 = bb_new_ssa()
+    if fbb == 0:
+        return 0
+    join: uint32 = bb_new_ssa()
+    if join == 0:
+        return 0
+    j: uint32 = n
+    while j > 0:
+        j = j - 1
+        link: uint32 = links[j]
+        nbb: uint32 = bb_new_ssa()
+        if nbb == 0:
+            return 0
+        ssa_terminate_condbr(ssa_cur_bb, c, nbb, fbb)
+        ssa_seal_block(nbb)                       # single pred
+        ssa_cur_bb = nbb
+        rnode: uint32 = nd_b[link]
+        rv: uint32 = ssa_lower_expr(rnode, ssa_cur_bb)
+        if rv == 0:
+            return 0
+        c = ssa_build_cmp(nd_aux[link], mv, rv, mnode, rnode, link)
+        if c == 0:
+            return 0
+        mv = rv
+        mnode = rnode
+    ssa_terminate_condbr(ssa_cur_bb, c, tbb, fbb)
+    if ssa_bail != 0:
+        return 0
+    ssa_seal_block(tbb)
+    c1: uint32 = ssa_const_in(tbb, cast[uint64](1))
+    if c1 == 0:
+        return 0
+    sv_type[c1] = SVT_I1
+    ssa_terminate_br(tbb, join)
+    ssa_seal_block(fbb)
+    c0: uint32 = ssa_const_in(fbb, cast[uint64](0))
+    if c0 == 0:
+        return 0
+    sv_type[c0] = SVT_I1
+    ssa_terminate_br(fbb, join)
+    if ssa_bail != 0:
+        return 0
+    ssa_seal_block(join)
+    phi: uint32 = sv_new(SVO_PHI)
+    if phi == 0:
+        return 0
+    bb_prepend(join, phi)
+    sv_type[phi] = SVT_I1
+    phi_add_operand(phi, tbb, c1)
+    phi_add_operand(phi, fbb, c0)
+    ssa_cur_bb = join
+    return phi
+
+
 # Lower a direct call `node`.  `result_used` = 0 when the call is in
 # expression-statement position (its return value is discarded): in that case the
 # %rax/xmm0 width of the callee return is irrelevant, so a narrow / float / void
@@ -3954,6 +4074,9 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
         if op == BINOP_AND or op == BINOP_OR:
             # short-circuit `and`/`or` -> control flow + join phi (§ short-circuit).
             return ssa_lower_shortcircuit(node, op)
+        if chain_is(node) != 0:
+            # `a < b <= c` is `(a < b) and (b <= c)`, b evaluated once.
+            return ssa_lower_chain_cmp(node)
         # div/mod (idiv vs div) and arithmetic-shift-right (sar vs shr) and the
         # ordered compares (< <= > >=, signed vs unsigned setcc) select their x86
         # instruction from operand SIGNEDNESS — now tracked per value via the
