@@ -517,6 +517,7 @@ ssa_local_struct_is_ptr: Array[256, uint32]
 # the byte output is unchanged.
 ssa_local_fw: Array[256, uint32]
 ssa_local_fntype: Array[256, uint32]   # a Fn[...] local's type node (indirect calls)
+ssa_local_tnode: Array[256, uint32]    # a local's / param's declared type node (ssa_expr_tnode)
 
 # ----- loop context (break/continue targets) --------------------------
 SSA_LOOP_MAX: uint32 = 64
@@ -2374,10 +2375,70 @@ def ssa_global_arraynd_addr(node: uint32, out_esz: Ptr[uint32],
 # whose element is a machine-scalar integer, else 0.  Only a direct call to an
 # in-unit function returning `Ptr[<machine int>]` is resolvable (a general expr's
 # static type is not tracked here).  On a hit writes the signedness tristate.
+# Declared type node of expression e, for the shapes a second index can sit
+# on: a local's / param's / global's declared type, a cast's target type, a
+# call's return type, and the element type of an index into an Array or a
+# Ptr.  0 when unknown.  LLVM path only (the one caller is gated).
+def ssa_expr_tnode(e: uint32) -> uint32:
+    if e == 0:
+        return 0
+    k: uint32 = nd_kind[e]
+    if k == ND_IDENT:
+        nid: uint32 = nm_intern(nd_name_off[e], nd_name_len[e])
+        if nid < NM_MAX and ssa_local_tnode[nid] != 0:
+            return ssa_local_tnode[nid]
+        gi: uint32 = glob_lookup(nd_name_off[e], nd_name_len[e])
+        if gi != 0:
+            return glob_decl_type[gi - 1]
+        return 0
+    if k == ND_CAST:
+        return nd_a[e]
+    if k == ND_CALL:
+        callee: uint32 = nd_a[e]
+        if callee == 0 or nd_kind[callee] != ND_IDENT:
+            return 0
+        return ssa_callee_ret_node(nd_name_off[callee], nd_name_len[callee])
+    if k == ND_INDEX:
+        t: uint32 = ssa_expr_tnode(nd_a[e])
+        if t != 0 and (nd_kind[t] == ND_ARRAY_TYPE or nd_kind[t] == ND_PTR_TYPE):
+            return nd_a[t]
+    return 0
+
+
+# Element width (and signedness, float width) of a pointer to `pointee` for
+# `p[i]`, or 0 when it is not a machine scalar (a class: the region path).
+def ssa_pointee_esz(pointee: uint32, out_esgn: Ptr[uint32], out_fw: Ptr[uint32]) -> uint32:
+    if pointee == 0:
+        return 0
+    if nd_tvol[pointee] != 0:
+        ssa_ptr_expr_vol = 1
+    if nd_kind[pointee] == ND_PTR_TYPE:
+        out_esgn[0] = 1
+        return 8
+    if struct_lookup_by_node(pointee) != 0:
+        return 0
+    pfw: uint32 = type_float_width(pointee)
+    if pfw != 0:
+        out_fw[0] = pfw
+        return pfw
+    ps: uint32 = prim_type_size(pointee)
+    if ps != 1 and ps != 2 and ps != 4 and ps != 8:
+        return 0
+    out_esgn[0] = type_signedness(pointee)
+    return ps
+
+
 def ssa_ptr_expr_esz(node: uint32, out_esgn: Ptr[uint32], out_fw: Ptr[uint32]) -> uint32:
     out_esgn[0] = 0
     out_fw[0] = 0
     ssa_ptr_expr_vol = 0
+    # a[i][j] where a[i] is a pointer (an Array of Ptr[T], a Ptr[Ptr[T]]):
+    # a[i] is loaded as an rvalue and indexed, as in C (LLVM path only).
+    if ssa_mem_model != 0 and nd_kind[node] == ND_INDEX:
+        it: uint32 = ssa_expr_tnode(node)
+        if it == 0 or nd_kind[it] != ND_PTR_TYPE:
+            return 0
+        return ssa_pointee_esz(nd_a[it], out_esgn, out_fw)
     # cast[Ptr[T]](x)[i]: a pointer-CAST rvalue base (LLVM path only).  The cast
     # lowers to a no-op that forwards the operand's pointer value (ssa_lower_expr
     # ND_CAST identity path), so `base + i*elem` indexes it directly; the element
@@ -3510,7 +3571,17 @@ def ssa_lower_addr_of(operand: uint32) -> uint32:
                 ga: uint32 = ssa_index_addr_general(operand)
                 if ga != 0:
                     return ga
-            ssa_set_bail_at(SBR_MEMORY, 23)
+                if ssa_bail != 0:
+                    return 0
+                # `&p[i][j]` / `&f()[i]`: the base is a pointer rvalue
+                aes: uint32 = 0
+                aesg: uint32 = 0
+                afw: uint32 = 0
+                pa: uint32 = ssa_ptr_rvalue_index_addr(operand, &aes, &aesg, &afw)
+                if pa != 0:
+                    return pa
+            if ssa_bail == 0:
+                ssa_set_bail_at(SBR_MEMORY, 23)
             return 0
         bnid: uint32 = nm_intern(nd_name_off[base], nd_name_len[base])
         if bnid < NM_MAX and ssa_islocal[bnid] != 0 and ssa_ismem[bnid] != 0 \
@@ -5129,6 +5200,7 @@ def ssa_intern_local(off: uint32, len_: uint32, tnode: uint32) -> uint32:
     # code there, and ssa_ptr_esz/ssa_local_struct are only read under
     # ssa_mem_model != 0.
     ssa_record_ptr_info(nid, tnode)
+    ssa_local_tnode[nid] = tnode
     ssa_local_fntype[nid] = 0
     if tnode != 0 and nd_kind[tnode] == ND_FN_TYPE:
         ssa_local_fntype[nid] = tnode
@@ -5934,6 +6006,7 @@ def ssa_build_function(fn: uint32) -> uint32:
         ssa_ptr_esgn[i] = 0
         ssa_local_fw[i] = 0
         ssa_local_fntype[i] = 0
+        ssa_local_tnode[i] = 0
         ssa_local_struct[i] = 0
         ssa_local_struct_is_ptr[i] = 0
         i = i + 1

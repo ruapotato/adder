@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# `a[i][j]` where `a[i]` is a pointer (an array of Ptr[T], global or local,
+# or a Ptr[Ptr[T]]): the element `a[i]` is loaded and indexed, as in C.  The
+# LLVM lane took only N-D arrays, casts and calls as the base of a second
+# index, so the whole function left the lane (on Cortex-M, where there is no
+# fallback backend, the program did not compile).  (The native backend
+# still refuses, cleanly, a store into a global array of pointers.)
+# lanes: seed llvm thumb
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+rows: Array[3, Ptr[uint8]]
+cells: Array[4, int16]
+wide: Array[2, Ptr[int16]]
+pick: uint32 = 1
+buf: Array[6, uint8]
+
+def main() -> int32:
+    rows[0] = "abc"
+    rows[1] = "qwerty"
+    rows[2] = &buf[0]
+    pr(cast[uint64](rows[1][2]))                   # 'e'
+    pr(cast[uint64](rows[pick][cast[uint32](pick) + 3]))   # 't'
+    rows[2][4] = cast[uint8](77)                   # a store through it
+    pr(cast[uint64](buf[4]))
+    rows[2][4] += cast[uint8](3)
+    pr(cast[uint64](buf[4]))
+    cells[2] = cast[int16](-5)
+    wide[1] = &cells[0]
+    v: int16 = wide[1][2]                          # signed narrow element
+    pr(cast[uint64](cast[int64](v) + 10))
+    loc: Array[2, Ptr[uint8]]
+    loc[0] = rows[0]
+    loc[1] = rows[1]
+    pr(cast[uint64](loc[1][5]))                    # 'y'
+    pp: Ptr[Ptr[uint8]] = &loc[0]
+    pr(cast[uint64](pp[0][1]))                     # 'b'
+    q: Ptr[uint8] = &rows[1][3]                    # the address of one
+    pr(cast[uint64](q[0]))                         # 'r'
+    return 0
