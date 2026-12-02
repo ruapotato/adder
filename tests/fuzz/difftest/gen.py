@@ -67,6 +67,8 @@ ALL_FEATURES = [
     "localfarr",    # local Array[N, float32/float64]
     "ptrfloat",     # Ptr[float64] / Ptr[float32] locals and parameters
     "u64float",     # uint64 <-> float conversions of values >= 2^63
+    "arr2d",        # two-dimensional integer arrays, global and local
+    "ptrint",       # Ptr[T] <-> uint64 casts and indexing through the result
 ]
 
 # Feature sets that keep programs inside one lane's accepted subset.
@@ -265,6 +267,10 @@ class Program:
                 out.append(lambda v=v: self.elem_read(v))
             elif v.kind == "ptr" and v.t == t:
                 out.append(lambda v=v: self.ptr_read(v))
+                if self.has("ptrint"):
+                    out.append(lambda v=v: self.ptrint_read(v))
+            elif v.kind == "arr2" and v.t == t:
+                out.append(lambda v=v: self.elem2_read(v))
             elif v.kind in ("struct", "sarr", "sptr"):
                 for path_a, path_c, ft in self.struct_paths(v):
                     if ft == t:
@@ -298,6 +304,19 @@ class Program:
         e = self.expr(r.choice(INT_TYPES), depth)
         return (f"cast[int64](cast[uint64]({e.a}) % cast[uint64]({n}))",
                 f"(int64_t)((uint64_t)({e.c}) % {n}ULL)")
+
+    def elem2_read(self, v):
+        ia, ic = self.idx_e(v.n, 0)
+        ja, jc = self.idx_e(v.m, 0)
+        return self.wrap_load(f"{v.name}[{ia}][{ja}]", f"{v.cname}[{ic}][{jc}]", v.t)
+
+    def ptrint_read(self, v):
+        """p through an integer: cast[Ptr[T]](cast[uint64](p) + k*sizeof(T))[0]"""
+        k = self.r.randrange(v.n)
+        sz = BITS[v.t] // 8
+        return self.wrap_load(
+            f"cast[Ptr[{v.t}]](cast[uint64]({v.name}) + cast[uint64]({k * sz}))[0]",
+            f"{v.cname}[{k}]", v.t)
 
     def elem_read(self, v):
         ia, ic = self.idx_e(v.n, 0)
@@ -665,6 +684,10 @@ class Program:
             elif v.kind in ("arr", "ptr"):
                 ia, ic = self.idx_e(v.n, 1)
                 out.append((f"{v.name}[{ia}]", f"{v.cname}[{ic}]", v.t))
+            elif v.kind == "arr2":
+                ia, ic = self.idx_e(v.n, 1)
+                ja, jc = self.idx_e(v.m, 1)
+                out.append((f"{v.name}[{ia}][{ja}]", f"{v.cname}[{ic}][{jc}]", v.t))
             elif v.kind in ("struct", "sarr", "sptr"):
                 for pa, pc, ft in self.struct_paths(v):
                     out.append((pa, pc, ft))
@@ -982,6 +1005,16 @@ class Program:
             self.ad.append(f"{name}: Array[{n}, {t}]")
             self.cc.append(f"static {CTYPE[t]} {name}[{n}];")
             self.globals.append(Var(name, "arr", t, n))
+        if self.has("arr2d"):
+            for _ in range(r.randint(0, 2)):
+                t = self.pick_type(allow_float=False)
+                n, m = r.randint(1, 4), r.randint(1, 5)
+                name = self.uid("g2d")
+                self.ad.append(f"{name}: Array[{n}, Array[{m}, {t}]]")
+                self.cc.append(f"static {CTYPE[t]} {name}[{n}][{m}];")
+                v = Var(name, "arr2", t, n)
+                v.m = m
+                self.globals.append(v)
         if self.structs:
             for _ in range(r.randint(0, 2)):
                 st = r.choice(self.structs)
@@ -1089,6 +1122,17 @@ class Program:
                 self.emit(ind, f"{name}: Array[{n}, {t}]", f"{CTYPE[t]} {name}[{n}] = {{0}};")
                 self.declare(Var(name, "arr", t, n))
                 self.zero_local(ind, self.scopes[-1][-1])
+        if self.has("arr2d") and r.random() < 0.3:
+            t = self.pick_type(allow_float=False)
+            n, m = r.randint(1, 3), r.randint(1, 4)
+            name = self.uid("l2d")
+            self.emit(ind, f"{name}: Array[{n}, Array[{m}, {t}]]", f"{CTYPE[t]} {name}[{n}][{m}] = {{{{0}}}};")
+            v = Var(name, "arr2", t, n)
+            v.m = m
+            self.declare(v)
+            for i in range(n):
+                for j in range(m):
+                    self.emit(ind, f"{name}[{i}][{j}] = {self.zero_text(t)}", None)
         if self.structs and r.random() < 0.5:
             st = r.choice(self.structs)
             name = self.uid("ls")
@@ -1190,7 +1234,7 @@ class Program:
         for v in self.globals:
             self.dump_var(1, v)
         for v in self.scopes[0]:
-            if v.kind in ("arr", "struct", "sarr"):
+            if v.kind in ("arr", "struct", "sarr", "arr2"):
                 self.dump_var(1, v)
         self.emit(1, "return 0", "return 0;")
         self.cc.append("}")
@@ -1203,6 +1247,10 @@ class Program:
         elif v.kind == "arr":
             for i in range(v.n):
                 self.print_e(ind, self.wrap_load(f"{v.name}[{i}]", f"{v.cname}[{i}]", v.t))
+        elif v.kind == "arr2":
+            for i in range(v.n):
+                for j in range(v.m):
+                    self.print_e(ind, self.wrap_load(f"{v.name}[{i}][{j}]", f"{v.cname}[{i}][{j}]", v.t))
         elif v.kind in ("struct", "sarr"):
             bases = [(v.name, v.cname)] if v.kind == "struct" else \
                 [(f"{v.name}[{i}]", f"{v.cname}[{i}]") for i in range(v.n)]
