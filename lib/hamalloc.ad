@@ -45,9 +45,8 @@
 # When a small block is FREE its first 8 payload bytes hold the `next`
 # free-list link (payload is >= 16 bytes, so this never overruns).
 #
-# ── COMPILER QUIRKS HONOURED ──────────────────────────────────────
+# ── CONVENTIONS ───────────────────────────────────────────────────
 #   * big state (free-list heads, class table) at MODULE scope
-#   * string literals only at call sites; no adjacent-literal concat
 #   * pure Adder over the existing mmap extern — NO compiler change
 
 extern def sys_mmap(addr: uint64, len: uint64, prot: int32, flags: int32,

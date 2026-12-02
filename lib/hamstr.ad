@@ -24,9 +24,8 @@
 # nothing and hands back non-owning VIEWS into the caller's source buffer —
 # there is nothing to free per field.
 #
-# ── COMPILER QUIRKS HONOURED ───────────────────────────────────────
+# ── CONVENTIONS ────────────────────────────────────────────────────
 #   * all functions carry raw (ptr,len) ABI — no aggregate return/argument
-#   * string literals only at call sites; no adjacent-literal concatenation
 #   * out-params are Ptr[...] written through `p[0] = …`
 
 from lib.hamalloc import ham_alloc, ham_str_dup

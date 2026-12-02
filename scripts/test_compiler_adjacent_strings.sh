@@ -207,8 +207,17 @@ import sys, os, pathlib
 sys.path.insert(0, "adder")
 from compiler.lexer import tokenize, TokenType
 from compiler.parser import parse
+# The roots of a kernel tree (Hamnix's layout).  ADJ_SWEEP_TREE names one
+# (e.g. a Hamnix Micro checkout); this repo alone has no kernel tree, and
+# then the sweep is skipped rather than reported blind.
+tree = os.environ.get("ADJ_SWEEP_TREE", ".")
 roots = ["kernel", "init", "user", "lib", "sys", "arch", "mm", "net",
          "drivers", "fs", "linux_abi", "mod", "kernel-modules"]
+roots = [os.path.join(tree, r) for r in roots]
+if not os.path.isdir(os.path.join(tree, "kernel")):
+    print("[compiler_adjacent_strings] tree sweep skipped: no kernel tree here "
+          "(set ADJ_SWEEP_TREE to one)")
+    sys.exit(0)
 sites = 0
 files = set()
 for r in roots:
