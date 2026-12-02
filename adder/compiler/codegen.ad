@@ -11698,42 +11698,13 @@ def method_owner(cls: uint32, m_off: uint32, m_len: uint32) -> uint32:
     return 0
 
 
-# Offset just past `cls`'s last flattened field, mirroring
-# codegen_x86._collect_class_methods.end_of_fields: walk bases depth-first
-# (left-to-right) then own fields, aligning each field to its natural
-# alignment, advancing by each field's size — but WITHOUT the trailing
-# 8-byte .bss round-up that layout_struct applies to st_total. This is the
-# right "where does the next adjacent base start?" answer when placing the
-# second-and-later bases during multi-base flattening (st_total would
-# over-count by up to 7 padding bytes and push later bases off their real
-# layout slot). Returns 0 for an unknown class.
-def class_end_of_fields(cls: uint32) -> uint32:
-    off: uint32 = 0
-    # Bases first (nd_c = head of base-ident chain), depth-first.
-    b: uint32 = nd_c[cls]
-    while b != 0:
-        bc: uint32 = class_lookup_decl(nd_name_off[b], nd_name_len[b])
-        if bc != 0:
-            off = off + class_end_of_fields(bc)
-        b = nd_next[b]
-    # Own fields (nd_a = head of ND_CLASS_FIELD chain), aligned then advanced.
-    f: uint32 = nd_a[cls]
-    while f != 0:
-        tnode: uint32 = nd_a[f]
-        align: uint32 = natural_align(tnode)
-        off = (off + align - 1) & cast[uint32](0 - align)
-        off = off + type_size_of(tnode)
-        f = nd_next[f]
-    return off
-
-
 # Byte offset within `cls`'s flattened layout at which the layout of the
 # OWNER class (the one that literally declares method [m_off,m_len)) begins,
 # mirroring codegen_x86._collect_class_methods.resolve's running_offset.
 # A class's OWN methods sit at offset 0 (self.field addresses the full
 # layout, which starts at 0). For a method inherited from a base, the
-# offset is the sum of class_end_of_fields() over the bases that precede
-# the owning base, plus the owner's offset WITHIN that base (transitive
+# offset is where the owning base starts (each base aligned to class_align,
+# after the fields of the bases that precede it), plus the owner's offset WITHIN that base (transitive
 # multi-base). First-match-wins identical to method_owner: own methods
 # override inherited ones, bases scanned left-to-right depth-first.
 # Returns 0 when the method is the class's own (or single-inheritance,
@@ -11753,7 +11724,7 @@ def receiver_offset_for(cls: uint32, m_off: uint32, m_len: uint32) -> uint32:
                 # C(A, B)`, A = {int32}, B = {int64, ...} put B's self 4
                 # bytes early
                 inner: uint32 = receiver_offset_for(bc, m_off, m_len)
-                fa: uint32 = class_first_field_align(bc)
+                fa: uint32 = class_align(bc)
                 if fa != 0:
                     running = (running + fa - 1) & cast[uint32](0 - fa)
                 return running + inner
@@ -11762,20 +11733,28 @@ def receiver_offset_for(cls: uint32, m_off: uint32, m_len: uint32) -> uint32:
     return 0xFFFFFFFF
 
 
-# Natural alignment of `cls`'s first flattened field (bases first), 0 if none.
-def class_first_field_align(cls: uint32) -> uint32:
+# Alignment of `cls` as a whole: the largest natural alignment of its
+# flattened fields (bases included), 0 if it has none.  Each base is placed
+# at an offset aligned to this, so that a base has the same layout inside a
+# derived class as on its own (C++): `class C(A, B)` with A = {uint8} and
+# B = {uint8, uint64} puts B at 8, not 1 (which moved B's uint64 to 8 - 1).
+def class_align(cls: uint32) -> uint32:
+    best: uint32 = 0
     b: uint32 = nd_c[cls]
     while b != 0:
         bc: uint32 = class_lookup_decl(nd_name_off[b], nd_name_len[b])
         if bc != 0:
-            a: uint32 = class_first_field_align(bc)
-            if a != 0:
-                return a
+            a: uint32 = class_align(bc)
+            if a > best:
+                best = a
         b = nd_next[b]
     f: uint32 = nd_a[cls]
-    if f != 0:
-        return natural_align(nd_a[f])
-    return 0
+    while f != 0:
+        fa: uint32 = natural_align(nd_a[f])
+        if fa > best:
+            best = fa
+        f = nd_next[f]
+    return best
 
 
 # Offset past `cls`'s flattened fields laid out from absolute offset `off`.
@@ -11785,6 +11764,9 @@ def class_fields_end_from(cls: uint32, off0: uint32) -> uint32:
     while b != 0:
         bc: uint32 = class_lookup_decl(nd_name_off[b], nd_name_len[b])
         if bc != 0:
+            ba: uint32 = class_align(bc)
+            if ba != 0:
+                off = (off + ba - 1) & cast[uint32](0 - ba)
             off = class_fields_end_from(bc, off)
         b = nd_next[b]
     f: uint32 = nd_a[cls]
@@ -14201,6 +14183,11 @@ def layout_emit_class_fields(cls: uint32):
         if bc == 0:
             cg_fail(8, cls)           # inherits from unknown class
             return
+        # The base starts aligned to its own alignment (class_align), so its
+        # fields keep the offsets they have in the base on its own.
+        ba: uint32 = class_align(bc)
+        if ba != 0:
+            cg_layout_offset = (cg_layout_offset + ba - 1) & cast[uint32](0 - ba)
         layout_emit_class_fields(bc)
         b = nd_next[b]
     # Own fields (nd_a = head of ND_CLASS_FIELD chain).

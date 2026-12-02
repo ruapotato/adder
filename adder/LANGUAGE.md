@@ -819,6 +819,14 @@ vtable, no virtual dispatch, no upcast pointer** — the inheritance is
 purely a layout convenience so common headers stay in one place.
 Redeclaring an inherited field name in the child is a compile error.
 
+Each base starts at an offset aligned to the base's own alignment (the
+largest alignment of its fields), so a base has the same layout inside
+the derived class as on its own, as in C++: in `class C(A, B):` with
+`A = {x: uint8}` and `B = {y: uint8, z: uint64}`, B starts at 8
+(`y` at 8, `z` at 16), and a `Ptr[B]` to that part of a C reads a B.
+The derived class's own fields follow the last base's last field (they
+may use its tail padding).
+
 ### Static methods, auto-self, name mangling
 
 A class body may contain `def` methods. They MUST take `self` as

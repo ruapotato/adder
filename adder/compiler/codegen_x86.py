@@ -1141,51 +1141,15 @@ class X86CodeGen:
             if isinstance(decl, ClassDef):
                 classes[decl.name] = decl
 
-        def end_of_fields(cls_name: str) -> int:
-            """Return the offset just past `cls_name`'s last field,
-            mirroring layout_struct's per-field alignment walk WITHOUT
-            the trailing 8-byte round-up. This is the right "where
-            does the next adjacent struct start?" answer for placing
-            base classes during multi-base flattening — total_size
-            would over-count by up to 7 bytes because of the .bss
-            padding round-up.
-            """
-            cls = classes.get(cls_name)
-            if cls is None:
-                return 0
-            offset = 0
-            # Mirror layout_struct: walk bases first (depth-first), then
-            # own fields, aligning each field to its natural alignment.
-            def _walk_fields(c: ClassDef) -> None:
-                nonlocal offset
-                for b in c.bases:
-                    bc = classes.get(b)
-                    if bc is not None:
-                        _walk_fields(bc)
-                for f in c.fields:
-                    align = self.natural_align(f.field_type)
-                    offset = (offset + align - 1) & ~(align - 1)
-                    offset += self.get_type_size(f.field_type)
-            _walk_fields(cls)
-            return offset
+        def class_align(cls_name: str) -> int:
+            """Alignment of `cls_name` as a whole: the largest natural
+            alignment of its flattened fields, 0 if none (layout_struct
+            places every base at an offset aligned to it)."""
+            return self._class_align(cls_name, classes)
 
-        def first_field_align(cls_name: str) -> Optional[int]:
-            """Natural alignment of `cls_name`'s first flattened field
-            (bases first, depth-first), None if it has no field."""
-            c = classes.get(cls_name)
-            if c is None:
-                return None
-            for b in c.bases:
-                a = first_field_align(b)
-                if a is not None:
-                    return a
-            if c.fields:
-                return self.natural_align(c.fields[0].field_type)
-            return None
-
-        def align_to_first_field(cls_name: str, off: int) -> int:
-            a = first_field_align(cls_name)
-            if a is None:
+        def align_to_base(cls_name: str, off: int) -> int:
+            a = class_align(cls_name)
+            if a == 0:
                 return off
             return (off + a - 1) & ~(a - 1)
 
@@ -1196,7 +1160,7 @@ class X86CodeGen:
             if c is None:
                 return off
             for b in c.bases:
-                off = fields_end_from(b, off)
+                off = fields_end_from(b, align_to_base(b, off))
             for f in c.fields:
                 align = self.natural_align(f.field_type)
                 off = (off + align - 1) & ~(align - 1)
@@ -1222,18 +1186,17 @@ class X86CodeGen:
                 # method_owner) -- this loop used to let later bases
                 # shadow earlier ones.  Each base's inherited methods get
                 # their receiver_offset bumped by where the base's fields
-                # BEGIN within `cls`: layout_struct aligns the base's first
-                # field, so that is the running end ALIGNED, not the
-                # running end itself (`class C(A, B)` with A = {int32} and
-                # B = {int64, ...} put B's methods' self 4 bytes early).
+                # BEGIN within `cls`: layout_struct aligns each base to
+                # the base's own alignment, so that is the running end
+                # ALIGNED, not the running end itself.
                 base_table = resolve(base)
-                start = align_to_first_field(base, running_offset)
+                start = align_to_base(base, running_offset)
                 for mname, (mowner, mdef, moff) in base_table.items():
                     if mname not in table:
                         table[mname] = (mowner, mdef, start + moff)
                 # Advance past the base's flattened fields as laid out
                 # from here (not the .bss-padded total_size).
-                running_offset = fields_end_from(base, running_offset)
+                running_offset = fields_end_from(base, start)
             # Class's own methods override inherited ones (first-match
             # wins from the perspective of the resolved table the
             # CHILD exposes). The class's own methods always sit at
@@ -1331,6 +1294,29 @@ class X86CodeGen:
         if cls.name not in self.structs:
             self.layout_struct(cls, program)
 
+    def _class_align(self, name: str,
+                     classes: Optional[dict] = None,
+                     program: Optional[Program] = None) -> int:
+        """Alignment of class `name` as a whole: the largest natural
+        alignment of its flattened fields (bases included), 0 if it has
+        none or is unknown."""
+        cls = None
+        if classes is not None:
+            cls = classes.get(name)
+        elif program is not None:
+            for d in program.declarations:
+                if isinstance(d, ClassDef) and d.name == name:
+                    cls = d
+                    break
+        if cls is None:
+            return 0
+        best = 0
+        for b in cls.bases:
+            best = max(best, self._class_align(b, classes, program))
+        for f in cls.fields:
+            best = max(best, self.natural_align(f.field_type))
+        return best
+
     def layout_struct(self, cls: ClassDef,
                       program: Optional[Program] = None) -> None:
         """Compute a C-ABI-compatible field layout. Each field is aligned to
@@ -1352,35 +1338,34 @@ class X86CodeGen:
         seen_names: set[str] = set()
 
         # Walk the bases first (left-to-right), prepending their fields.
-        # We accept either: (a) the parent already laid out in
-        # self.structs (declared earlier in the program), or (b) found
-        # by name in `program.declarations` (declared later — we recurse
-        # so out-of-order definitions still work). A missing parent is
-        # a hard error.
-        def _collect_inherited(parent_name: str) -> list[ClassField]:
-            # Walk the parent's chain depth-first to flatten grandparent
-            # fields into the result.
-            parent_cls = None
+        # Each base starts at an offset aligned to the base's own alignment
+        # (_class_align), so a base has the same layout inside the derived
+        # class as on its own, as in C++: `class C(A, B)` with A = {uint8}
+        # and B = {uint8, uint64} puts B at 8; flattening field by field put
+        # B's first field at 1 and its uint64 at 8, 7 bytes from it, not 8.
+        # A base is found by name in `program.declarations` (declared
+        # earlier or later); a missing parent is a hard error.
+        def _find_class(parent_name: str) -> ClassDef:
             if program is not None:
                 for d in program.declarations:
                     if isinstance(d, ClassDef) and d.name == parent_name:
-                        parent_cls = d
-                        break
-            if parent_cls is None:
-                raise CodeGenError(
-                    f"x86: class '{cls.name}' inherits from unknown class "
-                    f"'{parent_name}' at {_span_location(cls.span)}"
-                )
+                        return d
+            raise CodeGenError(
+                f"x86: class '{cls.name}' inherits from unknown class "
+                f"'{parent_name}' at {_span_location(cls.span)}"
+            )
+
+        def _place_base(base: str) -> None:
+            nonlocal offset
+            parent_cls = _find_class(base)
+            ba = self._class_align(base, None, program)
+            if ba:
+                offset = (offset + ba - 1) & ~(ba - 1)
+            for gp in parent_cls.bases:
+                _place_base(gp)
             # Methods/decorators on the parent are still rejected by
             # _validate_program_supported — we only care about fields here.
-            out: list[ClassField] = []
-            for gp in parent_cls.bases:
-                out.extend(_collect_inherited(gp))
-            out.extend(parent_cls.fields)
-            return out
-
-        for base in cls.bases:
-            for pf in _collect_inherited(base):
+            for pf in parent_cls.fields:
                 if pf.name in seen_names:
                     raise CodeGenError(
                         f"x86: class '{cls.name}' inherits duplicate "
@@ -1392,6 +1377,9 @@ class X86CodeGen:
                 offset = (offset + align - 1) & ~(align - 1)
                 fields.append((pf.name, pf.field_type, offset))
                 offset += self.get_type_size(pf.field_type)
+
+        for base in cls.bases:
+            _place_base(base)
 
         for f in cls.fields:
             if f.name in seen_names:

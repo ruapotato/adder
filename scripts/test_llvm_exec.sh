@@ -3,7 +3,8 @@
 # Copyright (C) 2026 David Hamner
 # scripts/test_llvm_exec.sh -- execution regressions: every tests/llvm_exec/*.ad
 # is compiled and RUN, and its output compared with the .expected file next
-# to it, on each lane named in the program's `# lanes:` line:
+# to it, on each lane named in the program's `# lanes:` line (arguments, if
+# given, name the fixtures to run instead of all of them):
 #
 #   seed   the Python seed, x86_64-linux
 #   llvm   host_ac --backend=llvm, clang -O2, x86_64 (host)
@@ -28,7 +29,7 @@ if [ ! -x "$HOST_AC" ]; then
     # shellcheck disable=SC1091
     source scripts/_adder_cc.sh && adder_cc_bootstrap >/dev/null || { echo "$TAG FAIL: bootstrap"; exit 1; }
 fi
-W="build/llvm_exec"
+W="${LLVM_EXEC_DIR:-build/llvm_exec}"
 rm -rf "$W"; mkdir -p "$W"
 TF="--target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -ffreestanding -fno-builtin -w"
 have_thumb=1
@@ -82,9 +83,11 @@ PY
     return 0
 }
 
-for src in tests/llvm_exec/*.ad; do
+# Arguments, if any, name the fixtures to run (default: all of them).
+if [ $# -gt 0 ]; then srcs=("$@"); else srcs=(tests/llvm_exec/*.ad); fi
+for src in "${srcs[@]}"; do
     name="$(basename "$src" .ad)"
-    exp="tests/llvm_exec/$name.expected"
+    exp="${src%.ad}.expected"
     lanes="$(sed -n 's/^# lanes: *//p' "$src" | head -1)"
     [ -n "$lanes" ] || lanes="seed llvm thumb"
     # `# expect-error: RE`: every lane must refuse the program with a message

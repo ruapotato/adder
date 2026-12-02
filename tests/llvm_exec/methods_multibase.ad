@@ -2,7 +2,7 @@
 # Copyright (C) 2026 David Hamner
 # Methods inherited from the second base of a class: the receiver is moved
 # to where that base's fields begin in the derived layout, which is the end
-# of the earlier bases ALIGNED to the base's first field (both compilers
+# of the earlier bases ALIGNED to the base's alignment (both compilers
 # used the unaligned end, 4 bytes short here), and the seed added that
 # offset to a Ptr[C] `self` as a pointer, scaled by sizeof(C).  When two
 # bases have a method of the same name the leftmost base's wins

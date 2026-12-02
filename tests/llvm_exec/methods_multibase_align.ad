@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A method of a second base whose first field is less aligned than a later
+# one: the base starts aligned to its own alignment (8 here), so the
+# receiver points at a B laid out as a B (see multibase_layout.ad).
+# lanes: seed ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+class A:
+    a: uint8
+
+class B:
+    b1: uint8
+    b2: uint64
+    def getb(self) -> uint64:
+        return self.b2 * 10 + cast[uint64](self.b1)
+
+class D(A, B):
+    d: uint8
+
+def main() -> int32:
+    x: D
+    x.a = 1
+    x.b1 = 2
+    x.b2 = 300
+    x.d = 5
+    pr(x.getb())
+    return 0
