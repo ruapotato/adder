@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Float literals are converted correctly rounded (as the seed's float() does)
+# by the self-hosted lexer: it used to drop the digits after the 15th and
+# scale by repeated *10 or /10 beyond 1e22, a few ULP off.  Each line prints
+# the IEEE bit pattern of one literal.
+# lanes: seed llvm thumb
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+_fb: Array[1, float64]
+
+def bits(x: float64) -> uint64:
+    _fb[0] = x
+    p: Ptr[uint64] = cast[Ptr[uint64]](&_fb[0])
+    return p[0]
+
+def main() -> int32:
+    pr(bits(9007199254740993.0))
+    pr(bits(18446744073709549568.0))
+    pr(bits(9223372036854774784.0))
+    pr(bits(1.7976931348623157e308))
+    pr(bits(1.7976931348623159e308))
+    pr(bits(4.9406564584124654e-324))
+    pr(bits(2.4703282292062327e-324))
+    pr(bits(2.4703282292062328e-324))
+    pr(bits(2.2250738585072011e-308))
+    pr(bits(0.1))
+    pr(bits(123.456))
+    pr(bits(3.4e38))
+    pr(bits(1.0e23))
+    pr(bits(8.0e22))
+    pr(bits(9.999999999999999e22))
+    pr(bits(123456789012345678901234.5))
+    pr(bits(0.00000))
+    pr(bits(1.0e-400))
+    pr(bits(1.0e400))
+    pr(bits(1_000.5))
+    pr(bits(0.30000000000000004))
+    pr(bits(3.141592653589793238462643383279502884197169399375105820974944592307816406286))
+    pr(bits(1.00000000000000011102230246251565404236316680908203125))
+    pr(bits(1.00000000000000011102230246251565404236316680908203124))
+    pr(bits(1.00000000000000011102230246251565404236316680908203126))
+    pr(bits(2.2250738585072014e-308))
+    pr(bits(6.43823381407654e-307))
+    pr(bits(570.1372693422832490737e18))
+    pr(bits(2.12805717413496801620901960855990282357209387380386345818843348010052096697108936496078968048095703125e-21))
+    pr(bits(95654.3944894929872e-4))
+    return 0
