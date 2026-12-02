@@ -4,7 +4,7 @@
 """tests/fuzz/difftest/run.py -- differential testing of every Adder lane.
 
 Each program from gen.py is compiled and run several ways; the outputs must
-agree with the C oracle (the same program in C, built by gcc):
+agree with the C oracle (the same program in C, built by clang -O0):
 
   seed    the Python seed, x86_64-linux, run on the host
   ad      the self-hosted compiler's native x86_64 backend (codegen.ad),
@@ -102,7 +102,9 @@ def compiler_crashed(rc, err):
 
 # ----------------------------------------------------------------- lanes
 def lane_c(d):
-    rc, out, err = sh(["gcc", "-O1", "-w", "-fwrapv", "-fno-strict-aliasing",
+    # clang -O0: gcc folds `(double)(int16_t)(-x)` into `-(double)x`, which is
+    # -0.0 for x == 0 even at -O0, and so produced wrong expected values.
+    rc, out, err = sh([CLANG, "-O0", "-w", "-fwrapv", "-fno-strict-aliasing",
                        "-ffp-contract=off", "-o", str(d / "c.bin"), str(d / "p.c")], COMPILE_TIMEOUT)
     if rc != 0:
         return R("crash", detail="oracle does not compile: " + first_err(err))

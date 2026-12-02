@@ -4,7 +4,7 @@
 
 `gen.py` writes random, well-defined Adder programs together with the same
 program in C. `run.py` builds each one every way Adder can be built, runs it,
-and compares each output with gcc's build of the C version:
+and compares each output with the C version built by clang at -O0:
 
 | lane | what |
 |--|--|
@@ -21,7 +21,7 @@ statement that made it, so the first differing line names the source line.
 
 ## Running it
 
-Needs python3, gcc, clang (with the ARM backend), ld.lld, qemu-arm and a
+Needs python3, gcc (the seed's assembler driver), clang (with the ARM backend), ld.lld, qemu-arm and a
 bootstrapped `build/cutover/host_ac.elf` (`source scripts/_adder_cc.sh &&
 adder_cc_bootstrap`).
 
