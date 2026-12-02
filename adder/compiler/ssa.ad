@@ -863,6 +863,17 @@ def ssa_callee_rettype_sgn(off: uint32, len_: uint32) -> uint32:
 # Return-type NODE of an in-unit function named by `off/len`, or 0 if unknown.
 # Used to type a call USED AS AN INDEX BASE (`foo()[i]`): the element width comes
 # from the callee's declared Ptr[T] pointee.
+# The ND_FUNCTION or ND_EXTERN declaring `off/len_` (0 if none).
+def ssa_callee_decl(off: uint32, len_: uint32) -> uint32:
+    cur: uint32 = ssa_prog_decls
+    while cur != 0:
+        if nd_kind[cur] == ND_FUNCTION or nd_kind[cur] == ND_EXTERN:
+            if ssa_name_bytes_eq(nd_name_off[cur], nd_name_len[cur], off, len_) != 0:
+                return cur
+        cur = nd_next[cur]
+    return 0
+
+
 def ssa_callee_ret_node(off: uint32, len_: uint32) -> uint32:
     cur: uint32 = ssa_prog_decls
     while cur != 0:
@@ -1562,6 +1573,13 @@ def ssa_global_load(gi: uint32, bb: uint32) -> uint32:
 
 # Emit a scalar-global STORE (GLOBALADDR + SVO_STORE) of value `val` into `bb`.
 def ssa_global_store(gi: uint32, val: uint32, bb: uint32):
+    if ssa_mem_model != 0 and glob_is_float[gi - 1] != 0:
+        gsb: uint32 = ssa_cur_bb
+        ssa_cur_bb = bb
+        val = ssa_conv_float(val, glob_is_float[gi - 1])
+        ssa_cur_bb = gsb
+        if val == 0:
+            return
     addr: uint32 = ssa_globaladdr(gi, bb)
     if addr == 0:
         return
@@ -1832,6 +1850,14 @@ def ssa_load_at(addr: uint32, es: uint32, sgn: uint32) -> uint32:
 # Emit a sized SVO_STORE of width `es` of value `val` to address value `addr`
 # into block `bb`.
 def ssa_store_at_in(addr: uint32, val: uint32, es: uint32, bb: uint32):
+    if ssa_val_fw(val) != 0 and ssa_val_fw(val) != es and (es == 4 or es == 8):
+        # a float stored to a float location of the other width
+        sbb: uint32 = ssa_cur_bb
+        ssa_cur_bb = bb
+        val = ssa_conv_float(val, es)
+        ssa_cur_bb = sbb
+        if val == 0:
+            return
     st: uint32 = sv_new(SVO_STORE)
     if st == 0:
         return
@@ -3459,6 +3485,49 @@ def ssa_lower_addr_of(operand: uint32) -> uint32:
 # Build the SVO_BINOP for an augmented assignment `x op= e` == `x op e`, setting
 # the div/mod/shr signedness hint (sv_c) from the operand AST nodes exactly as the
 # ND_BINARY path does (lnode = the target value operand, rnode = the RHS expr).
+# Float width the current function returns (0 = not a float), for ND_RETURN.
+ssa_cur_ret_fw: uint32 = 0
+
+# Convert value `v` to a float of `w` bytes (4/8) in the current block, the way
+# the seed's _emit_operand_to_float does: an integer is converted (signed), a
+# float of the other width is extended / narrowed, the same width is `v`.  The
+# LLVM lane's float operations, stores, arguments and returns go through this,
+# so that a float32 and a float64 (or an integer literal) can meet: the IR used
+# to mix `float` and `double` operands and clang refused the module.  LLVM path
+# only (the native path never carries a float value).  w == 0 returns `v`.
+def ssa_conv_float(v: uint32, w: uint32) -> uint32:
+    if v == 0 or w == 0 or ssa_mem_model == 0:
+        return v
+    vw: uint32 = ssa_val_fw(v)
+    if vw == w:
+        return v
+    c: uint32 = 0
+    if vw == 0:
+        c = sv_new(SVO_I2F)
+        if c == 0:
+            return 0
+        sv_c[c] = 1                           # signed, as cvtsi2sd
+    elif w > vw:
+        c = sv_new(SVO_FPEXT)
+    else:
+        c = sv_new(SVO_FPTRUNC)
+    if c == 0:
+        return 0
+    sv_a[c] = v
+    sv_type[c] = ssa_fw_svt(w)
+    bb_append(ssa_cur_bb, c)
+    return c
+
+
+# The common float width of a float binop's operands: the wider one.
+def ssa_float_join(a: uint32, b: uint32) -> uint32:
+    wa: uint32 = ssa_val_fw(a)
+    wb: uint32 = ssa_val_fw(b)
+    if wa >= wb:
+        return wa
+    return wb
+
+
 # The parser records an augmented assignment's operator as an AUGOP_* code
 # (parser.ad aug_op_code), a numbering of its own: AUGOP_MOD is 5 where BINOP_MOD
 # is 6, AUGOP_SHL is 9 where BINOP_SHL is 23.  Only + - * / coincide.  Every
@@ -3498,6 +3567,10 @@ def ssa_build_aug_binop(augop: uint32, cur: uint32, rhs: uint32, lnode: uint32,
     if ssa_val_fw(cur) != 0 and aug != BINOP_ADD and aug != BINOP_SUB and aug != BINOP_MUL and aug != BINOP_DIV:
         ssa_set_bail_at(SBR_FLOAT, 94)       # float %= / bitwise / shift: not modeled
         return 0
+    if ssa_val_fw(cur) != 0:
+        rhs = ssa_conv_float(rhs, ssa_val_fw(cur))   # `f32 += f64expr`
+        if rhs == 0:
+            return 0
     v5: uint32 = sv_new(SVO_BINOP)
     if v5 == 0:
         return 0
@@ -3610,6 +3683,11 @@ def ssa_lower_shortcircuit(node: uint32, op: uint32) -> uint32:
 def ssa_build_cmp(op: uint32, la: uint32, rb: uint32, lnode: uint32, rnode: uint32,
                   node: uint32) -> uint32:
     if ssa_val_fw(la) != 0 or ssa_val_fw(rb) != 0:
+        cjw: uint32 = ssa_float_join(la, rb)
+        la = ssa_conv_float(la, cjw)
+        rb = ssa_conv_float(rb, cjw)
+        if la == 0 or rb == 0:
+            return 0
         vf: uint32 = sv_new(SVO_FCMP)
         if vf == 0:
             return 0
@@ -3904,10 +3982,23 @@ def ssa_lower_call(node: uint32, result_used: uint32) -> uint32:
     # verification; the call node retains argument AST for future lowering).
     arg: uint32 = nd_b[node]
     argc: uint32 = 0
+    cparam: uint32 = 0
+    if ssa_mem_model != 0 and callee_val == 0:
+        cdecl: uint32 = ssa_callee_decl(nd_name_off[callee], nd_name_len[callee])
+        if cdecl != 0:
+            cparam = nd_a[cdecl]
     while arg != 0:
         av: uint32 = ssa_lower_expr(arg, ssa_cur_bb)
         if av == 0:
             return 0
+        if cparam != 0:
+            # a float parameter receives a value of its own width
+            pfw: uint32 = type_float_width(nd_a[cparam])
+            if pfw != 0:
+                av = ssa_conv_float(av, pfw)
+                if av == 0:
+                    return 0
+            cparam = nd_next[cparam]
         phi_add_operand(cv, 0, av)
         argc = argc + 1
         arg = nd_next[arg]
@@ -4104,6 +4195,11 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
         # is reached only when ssa_mem_model != 0 (the native path never lowers a
         # float value — its leaves all bail — so this branch is inert there).
         if ssa_val_fw(la) != 0 or ssa_val_fw(rb) != 0:
+            fjw: uint32 = ssa_float_join(la, rb)
+            la = ssa_conv_float(la, fjw)
+            rb = ssa_conv_float(rb, fjw)
+            if la == 0 or rb == 0:
+                return 0
             fty: uint32 = sv_type[la]
             if ssa_is_float_svt(fty) == 0:
                 fty = sv_type[rb]
@@ -5071,6 +5167,14 @@ def ssa_intern_local(off: uint32, len_: uint32, tnode: uint32) -> uint32:
 def ssa_trunc_to_local(nid: uint32, val: uint32, bb: uint32) -> uint32:
     if val == 0:
         return 0
+    if ssa_mem_model != 0 and ssa_local_fw[nid] != 0:
+        # float local: a value of the other float width (or an integer) is
+        # converted to the local's width
+        fsb: uint32 = ssa_cur_bb
+        ssa_cur_bb = bb
+        fval: uint32 = ssa_conv_float(val, ssa_local_fw[nid])
+        ssa_cur_bb = fsb
+        return fval
     sz: uint32 = ssa_local_size[nid]
     if sz >= 8:
         # LLVM path: a comparison (or `and`/`or`) result is an i1 value.  A
@@ -5266,6 +5370,10 @@ def ssa_lower_stmt(bb: uint32, stmt: uint32) -> uint32:
             rv = ssa_lower_expr(nd_a[stmt], bb)
             if rv == 0 and ssa_bail != 0:
                 return 0
+            if rv != 0 and ssa_cur_ret_fw != 0:
+                rv = ssa_conv_float(rv, ssa_cur_ret_fw)   # `return f64` from `-> float32`
+                if rv == 0:
+                    return 0
         bb = ssa_cur_bb                  # return value may have split control
         ret: uint32 = sv_new(SVO_RET)
         if ret == 0:
@@ -5585,6 +5693,7 @@ def ssa_prealloc_scan(head: uint32):
 # whole-function build.  Returns the entry bid, or 0 on bail/overflow.
 # =======================================================================
 def ssa_build_function(fn: uint32) -> uint32:
+    ssa_cur_ret_fw = type_float_width(nd_b[fn])
     # Reuse cfg.ad's name interning + escape scan for the promotability test.
     ok: uint32 = cfg_build_function(fn)
     if ok == 0:
