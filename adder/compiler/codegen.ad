@@ -1444,6 +1444,15 @@ MAX_BRK: uint32 = 64
 loop_brk_at: Array[2048, uint32]       # 32 * 64 rel32-field offsets
 loop_brk_n: Array[32, uint32]          # number of pending break fixups
 loop_depth: uint32 = 0
+# `continue` in a `for` or `do`/`while` body jumps FORWARD (to the step / the
+# condition test, emitted after the body): it was a jmp back to whatever
+# offset an earlier loop at the same depth had left in loop_cont_target, so
+# such a loop ran off into unrelated code.  Pending continue fixups, patched
+# by loop_cont_resolve once the target is emitted; `while` sets its target
+# before the body (loop_cont_known = 1) and keeps the backward jump.
+loop_cont_known: Array[32, uint32]
+loop_cont_at: Array[2048, uint32]
+loop_cont_n: Array[32, uint32]
 
 # -----------------------------------------------------------------------
 # Inline-asm (asm_volatile) local-label table. A single asm_volatile block
@@ -14563,11 +14572,21 @@ def gen_stmt(node: uint32):
         return
 
     if k == ND_CONTINUE:
-        # Jump back to the innermost loop's condition test (a known offset).
+        # Jump to the innermost loop's condition test / step: backward when
+        # it is already emitted (`while`), else forward, patched later.
         if loop_depth == 0:
             cg_fail(2, node)
             return
-        emit_jmp_back(loop_cont_target[loop_depth - 1])
+        cd: uint32 = loop_depth - 1
+        if loop_cont_known[cd] != 0:
+            emit_jmp_back(loop_cont_target[cd])
+            return
+        if loop_cont_n[cd] >= MAX_BRK:
+            cg_fail(6, node)
+            return
+        cat: uint32 = emit_jmp_fwd()
+        loop_cont_at[cd * MAX_BRK + loop_cont_n[cd]] = cat
+        loop_cont_n[cd] = loop_cont_n[cd] + 1
         return
 
     if k == ND_PASS:
@@ -16719,6 +16738,8 @@ def gen_while(node: uint32):
         return
     depth: uint32 = loop_depth
     loop_cont_target[depth] = start
+    loop_cont_known[depth] = 1
+    loop_cont_n[depth] = 0
     loop_brk_n[depth] = 0
     loop_depth = loop_depth + 1
 
@@ -16744,6 +16765,17 @@ def gen_while(node: uint32):
 # `continue` jumps to `cont` (the test) so the condition still gates the
 # next iteration; `break` jumps to `end`. Same loop-frame machinery as
 # gen_while, but the continue target is the COND TEST, not the top.
+# The continue target of loop frame `depth` has just been emitted at
+# loop_cont_target[depth]: patch the pending forward continues to it.
+def loop_cont_resolve(depth: uint32):
+    i: uint32 = 0
+    while i < loop_cont_n[depth]:
+        patch_rel32(loop_cont_at[depth * MAX_BRK + i], loop_cont_target[depth])
+        i = i + 1
+    loop_cont_n[depth] = 0
+    loop_cont_known[depth] = 1
+
+
 def gen_do_while(node: uint32):
     if loop_depth >= MAX_LOOPS:
         cg_fail(6, node)
@@ -16752,12 +16784,15 @@ def gen_do_while(node: uint32):
     start: uint32 = code_len
     depth: uint32 = loop_depth
     loop_brk_n[depth] = 0
+    loop_cont_known[depth] = 0
+    loop_cont_n[depth] = 0
     loop_depth = loop_depth + 1
     # Body.
     gen_block(nd_b[node])
     # cont: the condition test is `continue`'s target.
     cont_at: uint32 = code_len
     loop_cont_target[depth] = cont_at
+    loop_cont_resolve(depth)
     gen_branch_if_true_back(nd_a[node], start)
     # end: backpatch every `break` to here.
     i: uint32 = 0
@@ -16890,6 +16925,8 @@ def gen_for_range(node: uint32):
     start_lbl: uint32 = code_len
     depth: uint32 = loop_depth
     loop_brk_n[depth] = 0
+    loop_cont_known[depth] = 0
+    loop_cont_n[depth] = 0
     loop_depth = loop_depth + 1
 
     # while (i </> stop): evaluate the compare as `i OP stop`, mirroring the
@@ -16925,6 +16962,7 @@ def gen_for_range(node: uint32):
     # step (continue lands here): i = i + step.
     step_at: uint32 = code_len
     loop_cont_target[depth] = step_at
+    loop_cont_resolve(depth)
     if step_expr != 0:
         gen_expr(step_expr)
     else:
@@ -16971,6 +17009,8 @@ def gen_for_array(node: uint32, n: uint32, idx_off: int32, elem_sz: uint32):
     start_lbl: uint32 = code_len
     depth: uint32 = loop_depth
     loop_brk_n[depth] = 0
+    loop_cont_known[depth] = 0
+    loop_cont_n[depth] = 0
     loop_depth = loop_depth + 1
 
     # while (idx < n) — idx is a non-negative counter, n a small positive
@@ -17006,6 +17046,7 @@ def gen_for_array(node: uint32, n: uint32, idx_off: int32, elem_sz: uint32):
     # step (continue): idx = idx + 1.
     step_at: uint32 = code_len
     loop_cont_target[depth] = step_at
+    loop_cont_resolve(depth)
     emit_load_local_rax(idx_off)
     emit_mov_rax_rcx()
     emit_mov_imm_rax(cast[uint64](1))
