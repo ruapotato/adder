@@ -20055,10 +20055,13 @@ def ps_stmt(s: uint32):
             # `f32 op= f64expr` on a variable: the seed desugars it to
             # `f32 = f32 op f64expr` (a float64 operation) and converts the
             # result for the store; do the same.
+            # Every float variable's `x op= v` is rewritten so: the native
+            # backend's augmented path is an integer one (`g *= g` on a
+            # float64 multiplied the bit patterns).
             at: uint32 = ps_expr_type(nd_a[s])
             atw: uint32 = type_float_width(at)
             avw: uint32 = ps_float_width(nd_b[s])
-            if atw != 0 and avw != 0 and avw != atw:
+            if atw != 0:
                 bop: uint32 = BINOP_ADD
                 if nd_aux[s] == AUGOP_SUB:
                     bop = BINOP_SUB
@@ -20077,6 +20080,8 @@ def ps_stmt(s: uint32):
                     nd_b[bn] = nd_b[s]
                     nd_line[bn] = nd_line[s]
                     nd_aux[s] = AUGOP_NONE
+                    if avw == 0:
+                        ps_expr(bn)          # an integer v: its conversion
                     nd_b[s] = ps_float_coerced(bn, at)
         aug: uint32 = nd_aux[s]
         # `a[i] op= v` / `s.f op= v` on a float place: an integer v is
