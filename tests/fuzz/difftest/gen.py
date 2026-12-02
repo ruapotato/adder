@@ -1241,6 +1241,13 @@ class Program:
                         pid = self.uid("")
                         self.emit(ind, f"pr({pid}, cast[uint64]({qn} - {pn}))",
                                   f"pr({pid}, (uint64_t)((char *){qn} - (char *){pn}));")
+                    if not (self.cur and self.cur.pure) and r.random() < 0.5 and not is_float(v.t):
+                        # `p += j` / `p -= j` move by j elements
+                        pid = self.uid("")
+                        self.emit(ind, f"{pn} += {j}", f"{pn} += {j};")
+                        self.emit(ind, f"pr({pid}, cast[uint64]({pn}[0]))",
+                                  f"pr({pid}, (uint64_t)({pn}[0]));")
+                        self.emit(ind, f"{pn} -= {j}", f"{pn} -= {j};")
 
     def gen_recursive(self, idx):
         """def fnK(n: int32, acc: T) -> T: bounded self recursion."""

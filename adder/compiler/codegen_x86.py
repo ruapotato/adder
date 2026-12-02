@@ -3395,6 +3395,15 @@ class X86CodeGen:
                 self.gen_assignment(target, expanded_value, None)
                 return
 
+            # `p += n` / `p -= n` on a Ptr[T] field or element moves by
+            # n * sizeof(T), as on a variable (`p = p + n` scales there).
+            if bin_op in (BinOp.ADD, BinOp.SUB):
+                tt = self.get_expr_type(target)
+                if isinstance(tt, PointerType):
+                    esz = self.get_type_size(tt.base_type)
+                    if esz > 1:
+                        value = BinaryExpr(BinOp.MUL, value, IntLiteral(esz))
+
             if isinstance(target, MemberExpr):
                 # Special-case: Percpu struct field.  Fall through to the
                 # read-modify-write path via address.

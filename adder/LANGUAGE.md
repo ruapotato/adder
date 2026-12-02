@@ -1062,6 +1062,15 @@ q: Ptr[uint64] = ...
 q_back_2:      Ptr[uint64] = q - 2            # -16 bytes (2 * sizeof(uint64))
 ```
 
+`p += n` and `p -= n` are `p = p + n` and `p = p - n`, so they scale
+the same way on any `Ptr[T]` place: a variable, a parameter, a global,
+a class field or an array element.
+
+```python
+s.cur += 2          # s.cur: Ptr[int32] -> +8 bytes
+ptrs[i] -= 1        # ptrs: Array[4, Ptr[uint64]] -> -8 bytes
+```
+
 **Exception — 1-byte pointees stay byte-wise.** `Ptr[uint8]`,
 `Ptr[int8]`, and `Ptr[char]` use plain byte arithmetic (no scale).
 This is what makes the kernel's `cast[Ptr[uint8]]` byte-offset idiom

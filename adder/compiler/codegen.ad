@@ -19147,8 +19147,8 @@ def check_program_accepted(prog: uint32):
 #     the seed);
 #   * `int + ptr` scales, `int - ptr` and `ptr - ptr` (a byte difference) do
 #     not; sizeof(T) <= 1 needs nothing;
-#   * `p += n` / `p -= n` on a pointer local, parameter or global scales;
-#     on a field or element target it does not (the seed's compound path).
+#   * `p += n` / `p -= n` on a pointer local, parameter, global, field or
+#     element scales.
 # ---------------------------------------------------------------------------
 PS_L_CAP: uint32 = 4096
 ps_l_off: Array[4096, uint32]
@@ -19685,7 +19685,9 @@ def ps_stmt(s: uint32):
             ps_note_ctx(nd_b[s], asg)
         elif aug == AUGOP_SHR:
             ps_note_ctx(nd_a[s], ps_ity_sgn(ps_ity(nd_a[s])))
-        if (aug == AUGOP_ADD or aug == AUGOP_SUB) and nd_kind[nd_a[s]] == ND_IDENT:
+        if aug == AUGOP_ADD or aug == AUGOP_SUB:
+            # `p += n` / `p -= n` on any Ptr[T] place (a variable, a field, an
+            # element) moves by n * sizeof(T), as `p = p + n` does
             sc: uint32 = ps_ptr_scale(nd_a[s])
             if sc > 1:
                 nd_b[s] = ps_scaled(nd_b[s], sc, nd_line[s])
