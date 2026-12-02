@@ -4945,6 +4945,17 @@ def ssa_trunc_to_local(nid: uint32, val: uint32, bb: uint32) -> uint32:
         return 0
     sz: uint32 = ssa_local_size[nid]
     if sz >= 8:
+        # LLVM path: a comparison (or `and`/`or`) result is an i1 value.  A
+        # full-width local holds an i64, and once two definitions of it meet in
+        # a phi the i1 one made the module invalid (`'%v36' defined with type
+        # 'i1' but expected 'i64'`).  Widen it where it is stored.
+        if ssa_mem_model != 0 and sv_op[val] != SVO_CONST and (sv_op[val] == SVO_ICMP or sv_type[val] == SVT_I1):
+            zv: uint32 = sv_new(SVO_ZEXT)
+            if zv == 0:
+                return 0
+            sv_a[zv] = val
+            bb_append(bb, zv)
+            return zv
         return val
     tv: uint32 = sv_new(SVO_TRUNC)
     if tv == 0:

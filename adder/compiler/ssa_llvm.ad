@@ -114,6 +114,7 @@ from compiler.ssa import (
     SVO_ICMP,
     SVO_FCMP,
     SVO_TRUNC,
+    SVO_ZEXT,
     SVO_I2F,
     SVO_F2I,
     SVO_FPEXT,
@@ -1715,6 +1716,15 @@ def llvm_emit_value(v: uint32):
         ll_put_result(v)
         ll_puts("zext i1 ")
         ll_put_tmp(t)
+        ll_puts(" to i64\n")
+        return
+
+    if op == SVO_ZEXT:
+        # i1 -> i64 (ssa_trunc_to_local widens a comparison result stored in a
+        # full-width local).
+        ll_put_result(v)
+        ll_puts("zext i1 ")
+        ll_put_operand(sv_a[v])
         ll_puts(" to i64\n")
         return
 

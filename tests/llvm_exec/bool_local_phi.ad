@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A comparison (or `and`/`or`) result stored in a 64-bit local that is
+# assigned again on another path.  The LLVM lane kept the comparison's i1
+# value as the local's value, and the phi that joins the two definitions
+# made clang reject the module ("defined with type 'i1' but expected 'i64'").
+# lanes: seed llvm thumb
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def join_or(a: int64, b: int64, c: int32) -> int64:
+    v: int64 = cast[int64]((a > b) or (c != 0))
+    if a == 3:
+        v = v + 10
+    return v
+
+def join_cmp(a: uint32, b: uint32) -> uint64:
+    w: uint64 = cast[uint64](a < b)
+    i: int32 = 0
+    while i < 3:
+        if a == b:
+            w = w | cast[uint64](4)
+        i = i + 1
+    return w
+
+def main() -> int32:
+    pr(cast[uint64](join_or(3, 4, 0)))
+    pr(cast[uint64](join_or(5, 4, 0)))
+    pr(cast[uint64](join_or(1, 4, 0)))
+    pr(cast[uint64](join_or(1, 4, 7)))
+    pr(join_cmp(1, 2))
+    pr(join_cmp(2, 2))
+    pr(join_cmp(3, 2))
+    return 0
