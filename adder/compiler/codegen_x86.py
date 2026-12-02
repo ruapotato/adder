@@ -2341,6 +2341,13 @@ class X86CodeGen:
                 self.gen_expr(expr)
 
             case VarDecl(name=name, var_type=var_type, value=value):
+                if isinstance(var_type, ArrayType) and value is not None:
+                    # `buf: Array[8, uint8] = "hi"` stored the literal's
+                    # ADDRESS into the array's first 8 bytes; a list literal
+                    # was refused deeper down.  Refuse both, clearly.
+                    raise CodeGenError(
+                        f"x86: local array '{name}' cannot have an initializer "
+                        f"(assign its elements)")
                 var = self.ctx.alloc_local(
                     name, self.get_type_size(var_type), var_type
                 )

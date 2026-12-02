@@ -907,6 +907,8 @@ def cg_err_text() -> Ptr[char]:
         return "a global Ptr initialised with a string literal needs the LLVM lane (--backend=llvm)"
     if cg_err_reason == 23:
         return "a global array's string initializer is longer than the array"
+    if cg_err_reason == 24:
+        return "a local array cannot have an initializer (assign its elements)"
     return "unknown"
 
 
@@ -14398,7 +14400,12 @@ def gen_stmt(node: uint32):
         # decl with an initialiser stores it into the slot.
         tnode: uint32 = nd_a[node]
         if tnode != 0 and nd_kind[tnode] == ND_ARRAY_TYPE:
-            # Array slot already reserved; no initialiser store.
+            # Array slot already reserved; no initialiser store.  An
+            # initialiser (`xs: Array[4, int32] = [1, 2, 3, 4]`, `= "hi"`) is
+            # refused: it used to be dropped silently.
+            if nd_b[node] != 0:
+                cg_fail(24, node)
+                return
             declare_local(nd_name_off[node], nd_name_len[node], tnode)
             return
         # Struct-typed local: the slot (total_size bytes) was reserved in the

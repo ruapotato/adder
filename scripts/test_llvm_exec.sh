@@ -44,7 +44,7 @@ run_lane() {   # <lane> <src> <base>
     case "$lane" in
         seed)
             timeout 120 python3 -m compiler.adder compile --target=x86_64-linux "$src" -o "$b.seed" >"$b.seed.log" 2>&1 \
-                || { echo "compile failed: $(grep -m1 -i error "$b.seed.log")"; return 1; }
+                || { echo "compile failed: $(grep -m1 -i 'error' "$b.seed.log")"; return 1; }
             timeout 20 "$b.seed" >"$out" 2>&1 ;;
         llvm)
             timeout 120 "$HOST_AC" --backend=llvm "$src" "$b.ll" >"$b.llvm.log" 2>&1 \
@@ -87,9 +87,22 @@ for src in tests/llvm_exec/*.ad; do
     exp="tests/llvm_exec/$name.expected"
     lanes="$(sed -n 's/^# lanes: *//p' "$src" | head -1)"
     [ -n "$lanes" ] || lanes="seed llvm thumb"
+    # `# expect-error: RE`: every lane must refuse the program with a message
+    # matching RE (a construct that used to be miscompiled silently).
+    experr="$(sed -n 's/^# expect-error: *//p' "$src" | head -1)"
     for lane in $lanes; do
         if [ "$lane" = thumb ] && [ "$have_thumb" = 0 ]; then continue; fi
         b="$W/$name"
+        if [ -n "$experr" ]; then
+            if why="$(run_lane "$lane" "$src" "$b")"; then
+                echo "$TAG   FAIL: $name [$lane]: compiled, but must be refused"; fails=$((fails+1))
+            elif echo "$why" | grep -Eq -- "$experr"; then
+                echo "$TAG   ok: $name [$lane] refused"
+            else
+                echo "$TAG   FAIL: $name [$lane]: refused, but not with /$experr/: $why"; fails=$((fails+1))
+            fi
+            continue
+        fi
         if ! why="$(run_lane "$lane" "$src" "$b")"; then
             echo "$TAG   FAIL: $name [$lane]: $why"; fails=$((fails+1)); continue
         fi
