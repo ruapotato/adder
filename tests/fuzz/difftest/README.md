@@ -81,8 +81,6 @@ right operand first). The C side computes the same thing on `uint64_t` words.
 It also steers around behaviour every lane shares but LANGUAGE.md does not
 state (these are questions for the language owner, not fuzzer findings):
 
-* local arrays and classes are not zero-initialised by any lane, though
-  LANGUAGE.md says they are: the program clears them itself;
 * the result of unary `-`/`~` and of a conditional expression has no
   signedness: `-a >> 1` shifts logically and `(-a) / (-b)` divides unsigned
   even for signed `a`, `b`; such results are wrapped in `cast[T]`;
@@ -91,6 +89,9 @@ state (these are questions for the language owner, not fuzzer findings):
 * a function does not narrow its result to the declared type
   (`-> uint16` returning 90000 gives 90000), and the seed re-extends a
   signed narrow call result where it is cast wider; returns are cast;
+
+Locals are not initialised (LANGUAGE.md, as in C), so the program clears a
+local array or class itself before it reads one.
 
 ## Files
 

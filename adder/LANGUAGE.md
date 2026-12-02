@@ -347,11 +347,19 @@ Every variable has a declared type:
 ```python
 x: int32 = 42
 flags: uint64 = 0xCAFEBABE
-buf: Array[8, uint8]                 # zero-init for arrays / structs
+buf: Array[8, uint8]                 # NOT initialised: assign before reading
 
 # Re-assignment
 x = x + 1
 ```
+
+**Locals are not initialised**, as in C. A local declared without an
+initialiser (`n: int32`, `buf: Array[8, uint8]`, `p: Point`) holds
+whatever was in its stack slot until it is assigned; reading it first
+reads an indeterminate value. Give it an initialiser
+(`n: int32 = 0`, `xs: Array[4, int32] = [0]`, see "Local array
+initialisers" below) or assign it before use. Globals are different:
+a global without an initialiser is in `.bss` and starts at zero.
 
 ### One assignment per statement
 
@@ -902,7 +910,7 @@ init OR a plain assignment is intercepted at codegen time and
 lowered to `Foo__init__(&target, args...)` against a
 stack-allocated local. Without `__init__`, `Foo(args)` is a compile
 error (the existing `f: Foo` declaration form continues to
-stack-allocate with zero-init).
+stack-allocate, uninitialised as every local is).
 
 ```python
 class Point:
