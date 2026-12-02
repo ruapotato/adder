@@ -4240,13 +4240,18 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
         # ---- float DESTINATION (LLVM path) ------------------------------
         if dfw != 0:
             if sfw == 0:
-                # int -> float: sitofp (Adder's cast[float](int) is a signed
-                # cvtsi2sd; the seed has no unsigned float conversion).
+                # int -> float: sitofp, or uitofp for an unsigned source.  A
+                # uint64 of 2^63 or more converted by sitofp became a negative
+                # float (`cast[float64](cast[uint64](-1))` was -1.0); every
+                # narrower unsigned value is zero-extended, so for it the two
+                # agree.
                 cvf: uint32 = sv_new(SVO_I2F)
                 if cvf == 0:
                     return 0
                 sv_a[cvf] = opv
                 sv_c[cvf] = 1                      # 1 => signed (sitofp)
+                if ssa_expr_sgn(nd_b[node]) == 1:
+                    sv_c[cvf] = 0                  # unsigned source (uitofp)
                 sv_type[cvf] = ssa_fw_svt(dfw)
                 sv_ast[cvf] = node
                 bb_append(ssa_cur_bb, cvf)

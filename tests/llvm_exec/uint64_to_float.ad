@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# An unsigned 64-bit value converts to float as the unsigned number.  The
+# LLVM lane used sitofp for every source, so a uint64 of 2^63 or more became
+# a negative float.  (The seed and the native backend still convert every
+# integer as signed with cvtsi2sd -- see tests/fuzz/difftest/README.md.)
+# lanes: llvm thumb
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+_fb: Array[1, float64]
+gu: uint64 = 18446744073709549568
+
+def bits(x: float64) -> uint64:
+    _fb[0] = x
+    p: Ptr[uint64] = cast[Ptr[uint64]](&_fb[0])
+    return p[0]
+
+def tof(u: uint64) -> float64:
+    return cast[float64](u)
+
+def main() -> int32:
+    pr(bits(tof(cast[uint64](0) - cast[uint64](1))))
+    pr(bits(tof(9223372036854775809)))
+    pr(bits(tof(12345)))
+    pr(bits(cast[float64](gu)))
+    pr(cast[uint64](cast[float64](gu)))
+    w: uint32 = 4294967295
+    pr(bits(cast[float64](w)))
+    s: int64 = -5
+    pr(bits(cast[float64](s)))
+    return 0

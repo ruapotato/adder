@@ -107,7 +107,7 @@ expect_eq "extern keeps i64 slots" "$(grep -c '^declare i64 @ext3(i64, i64, i64)
 expect_eq "inline asm clobber list" "$(grep -c 'asm sideeffect "cpsid i", "~{r0},~{r1},~{r2},~{r3},~{r12},~{lr},~{memory},~{cc}"()' "$T/abi.ll")" 1
 expect_eq "u32 -> f64 converts from i32" "$(count "$T/abi.ll" u32_to_f64 'uitofp i32')" 1
 expect_eq "i32 -> f64 converts from i32" "$(count "$T/abi.ll" i32_to_f64 'sitofp i32')" 1
-expect_eq "u64 -> f64 stays i64" "$(count "$T/abi.ll" u64_to_f64 'sitofp i64')" 1
+expect_eq "u64 -> f64 stays i64 (unsigned)" "$(count "$T/abi.ll" u64_to_f64 'uitofp i64')" 1
 expect_eq "float struct field loads as double" "$(count "$T/abi.ll" pair_weight 'load double')" 2
 if "$CLANG" $CF -O2 -c "$T/abi.ll" -o "$T/abi.o" 2>"$T/err"; then ok "clang -O2 accepts the module"; else bad "clang rejects abi.ll: $(head -3 "$T/err")"; fi
 "$OBJDUMP" -d --mcpu=cortex-m7 --no-show-raw-insn "$T/abi.o" > "$T/abi.dis"
