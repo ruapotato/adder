@@ -2074,6 +2074,20 @@ def expr_float_width(node: uint32) -> uint32:
         # arr[i] / ptr[i] : float width of the ELEMENT type — a float array
         # element used in arithmetic / cast[int] must take the SSE path.
         return index_elem_float(node)
+    if k == ND_UNARY:
+        # `-x` of a float is a float of the same width (the seed's
+        # get_expr_type(UnaryExpr NEG)); `a / -b` was an integer divide.
+        if nd_aux[node] == UNOP_NEG:
+            return expr_float_width(nd_a[node])
+        return 0
+    if k == ND_MEMBER:
+        # `s.f` / `p[i].f` : float width of the field (the seed's
+        # get_expr_type(MemberExpr)); `s.f * 2.0` was an integer multiply.
+        mptr: uint32 = 0
+        msi: uint32 = member_resolve(nd_a[node], &mptr)
+        if msi == 0:
+            return 0
+        return struct_field_float(msi, nd_name_off[node], nd_name_len[node])
     return 0
 
 

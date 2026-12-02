@@ -592,6 +592,16 @@ class X86CodeGen:
                     if fname == expr.member:
                         return ftype
             return None
+        if isinstance(expr, UnaryExpr) and expr.op is UnaryOp.NEG:
+            # `-x` of a float is a float of the same width (gen_unary flips
+            # the sign bit).  Without this `a / -b`, `cast[int64](-x)` and
+            # `-x < y` took the float operand for an integer: the divide
+            # converted its bit pattern with cvtsi2sd, the cast kept the bits.
+            # An integer `-x` stays None (unknown), as before.
+            ot = self.get_expr_type(expr.operand)
+            if self._is_float_type(ot):
+                return ot
+            return None
         if isinstance(expr, UnaryExpr) and expr.op is UnaryOp.DEREF:
             base_type = self.get_expr_type(expr.operand)
             if isinstance(base_type, PointerType):

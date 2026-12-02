@@ -10,6 +10,8 @@
 #   thumb  host_ac --backend=llvm --target=thumbv7em-none-eabihf, clang -O2,
 #          tests/fuzz/difftest/rt_thumb.c, run under qemu-arm -cpu cortex-m7
 #          (skipped with a note when qemu-arm or ld.lld is missing)
+#   ad     the self-hosted native backend (codegen.ad), through the host dump
+#          harness tests/fuzz/ad_codegen_host.py; `adopt` the same with --opt
 #
 # The fixtures are the reduced cases of bugs found by the differential
 # fuzzer (tests/fuzz/difftest).  Exit 0 = all pass, 1 = a failure.
@@ -51,6 +53,21 @@ run_lane() {   # <lane> <src> <base>
             $CLANG -O2 -w "$b.ll" scripts/adder_llvm_runtime.c -o "$b.llvm" >>"$b.llvm.log" 2>&1 \
                 || { echo "clang failed: $(grep -m1 error "$b.llvm.log")"; return 1; }
             timeout 20 "$b.llvm" >"$out" 2>&1 ;;
+        ad|adopt)
+            timeout 300 python3 - "$src" "$lane" "$b" >"$out" 2>"$b.$lane.log" <<'PY' || { echo "native lane: $(tail -c 300 "$b.$lane.log")"; return 1; }
+import sys
+from pathlib import Path
+sys.path.insert(0, "tests/fuzz")
+import ad_codegen_host as h
+src, lane, base = sys.argv[1], sys.argv[2], sys.argv[3]
+h.build_driver()
+r = h.run_through_codegen_ad(0, Path(src).read_text(), Path(base + "." + lane + ".d"), opt=(lane == "adopt"))
+if r.kind != "ok":
+    sys.stderr.write(f"{r.kind}: {r.detail}\n")
+    sys.exit(1)
+sys.stdout.write((r.stdout + "\n" if r.stdout else "") + f"exit {r.exit}\n")
+PY
+            return 0 ;;
         thumb)
             timeout 120 "$HOST_AC" --backend=llvm --target=thumbv7em-none-eabihf "$src" "$b.tl" >"$b.thumb.log" 2>&1 \
                 || { echo "emit failed: $(head -c 300 "$b.thumb.log")"; return 1; }
