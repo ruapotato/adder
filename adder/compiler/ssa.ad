@@ -149,6 +149,7 @@ from compiler.codegen import (
     type_signedness,
     type_is_unsigned,
     binop_use_signed,
+    ps_report,
     rel_setcc,
     syscall_builtin_args,
     io_intrinsic_id,
@@ -488,6 +489,12 @@ ssa_mem_estruct: Array[256, uint32]     # 1-D local array of a class: its struct
 # these so `*p` can pick the load width.
 ssa_ptr_esz: Array[256, uint32]
 ssa_ptr_esgn: Array[256, uint32]
+# Float width (4/8) of a local/param Ptr[float32] / Ptr[float64]'s pointee
+# (LLVM path; 0 = an integer pointee): its element loads are float-typed.
+ssa_ptr_efw: Array[256, uint32]
+# Float width of the pointee of the region ssa_region_base last returned (a
+# local or global Ptr[float]), 0 otherwise.
+ssa_region_fw: uint32 = 0
 
 # Struct/record typing for a local/param, for member access `obj.field`.
 # ssa_local_struct[nid] = struct-table index (+1), 0 = not a struct/struct-ptr.
@@ -942,6 +949,57 @@ def ssa_member_struct_of(obj: uint32) -> uint32:
     return 0
 
 
+# ADDER_SGNDIFF=1 (environment): report on stderr every signedness decision
+# the rule of LANGUAGE.md "Signedness of operations" (the nd_sgn annotations)
+# takes differently from the old resolution, as
+#   SGNDIFF <function> fnline=<L> line=<L> <what> old=<x> new=<y>
+# (lines of the merged source), to review what a program's code does
+# differently.  ssa_sgn_noann makes the queries below ignore the annotations.
+ssa_sgn_report: uint32 = 0
+ssa_sgn_noann: uint32 = 0
+ssa_sgn_fn: uint32 = 0
+
+
+def ssa_sgn_put(m: Ptr[uint8]):
+    n: uint64 = 0
+    while m[n] != 0:
+        n = n + 1
+    __syscall3(1, 2, cast[uint64](m), n)
+
+
+def ssa_sgn_putn(v: uint32):
+    d: Array[12, uint8]
+    i: uint32 = 11
+    d[11] = 0
+    if v == 0:
+        ssa_sgn_put("0")
+        return
+    while v != 0 and i > 0:
+        i = i - 1
+        d[i] = cast[uint8](48 + v % 10)
+        v = v / 10
+    ssa_sgn_put(&d[i])
+
+
+def ssa_sgn_diff(what: Ptr[uint8], node: uint32, oldv: uint32, newv: uint32):
+    if oldv == newv:
+        return
+    ssa_sgn_put("SGNDIFF ")
+    if ssa_sgn_fn != 0:
+        __syscall3(1, 2, cast[uint64](&strbuf[nd_name_off[ssa_sgn_fn]]), cast[uint64](nd_name_len[ssa_sgn_fn]))
+        ssa_sgn_put(" fnline=")
+        ssa_sgn_putn(nd_line[ssa_sgn_fn])
+    ssa_sgn_put(" line=")
+    ssa_sgn_putn(nd_line[node])
+    ssa_sgn_put(" ")
+    ssa_sgn_put(what)
+    ssa_sgn_put(" old=")
+    ssa_sgn_putn(oldv)
+    ssa_sgn_put(" new=")
+    ssa_sgn_putn(newv)
+    ssa_sgn_put("\n")
+
+
 # SHALLOW expression signedness (0/1/2), mirroring codegen.ad's expr_signedness
 # restricted to the Phase-1 subset: ND_IDENT -> the local's declared signedness
 # (non-locals bail before this is reached); ND_CALL -> the callee's return-type
@@ -953,7 +1011,7 @@ def ssa_expr_sgn(node: uint32) -> uint32:
     # the signedness codegen.ad's prepass decided for this operand
     # (ps_note_sgn: LANGUAGE.md "Signedness of operations")
     an: uint32 = nd_sgn[node] & 3
-    if an != 0:
+    if an != 0 and ssa_sgn_noann == 0:
         return an
     k: uint32 = nd_kind[node]
     if k == ND_CAST:
@@ -1077,7 +1135,7 @@ def ssa_shr_value_sgn(node: uint32) -> uint32:
     if node == 0:
         return 0
     an: uint32 = nd_sgn[node] & 3
-    if an != 0:
+    if an != 0 and ssa_sgn_noann == 0:
         return an
     if nd_kind[node] == ND_BINARY:
         bop: uint32 = nd_aux[node]
@@ -1983,7 +2041,14 @@ def ssa_record_ptr_info(nid: uint32, tnode: uint32):
         ssa_ptr_esgn[nid] = 1
         return
     if nd_kind[pointee] == ND_TYPE:
-        if type_float_width(pointee) != 0:
+        pfw: uint32 = type_float_width(pointee)
+        if pfw != 0:
+            # Ptr[float32] / Ptr[float64]: float-typed element loads and
+            # stores (LLVM path; the native SSA path has no float memory ops)
+            if ssa_mem_model != 0:
+                ssa_ptr_esz[nid] = pfw
+                ssa_ptr_esgn[nid] = 0
+                ssa_ptr_efw[nid] = pfw
             return
         # Ptr[Class]: no scalar element (prim_type_size says 8 for a class
         # name).  p[i] / &p[i] go through ssa_region_base, whose stride is the
@@ -2174,7 +2239,7 @@ def ssa_lower_global_ptr_index_store(bb: uint32, stmt: uint32, target: uint32,
         addr: uint32 = ssa_global_ptr_index_addr(gi, nd_b[target], es)
         if addr == 0:
             return ssa_cur_bb
-        cur: uint32 = ssa_load_at(addr, es, esgn)
+        cur: uint32 = ssa_load_elem(addr, es, esgn, type_float_width(nd_a[glob_type_node[gi - 1]]))
         if cur == 0:
             return ssa_cur_bb
         rhs: uint32 = ssa_lower_expr(nd_b[stmt], ssa_cur_bb)
@@ -3046,6 +3111,7 @@ def ssa_region_base(base: uint32, out_stride: Ptr[uint32], out_struct: Ptr[uint3
     out_stride[0] = 0
     out_struct[0] = 0
     out_esz[0] = 0
+    ssa_region_fw = 0
     out_esgn[0] = 0
     k: uint32 = nd_kind[base]
     if k == ND_IDENT:
@@ -3064,6 +3130,7 @@ def ssa_region_base(base: uint32, out_stride: Ptr[uint32], out_struct: Ptr[uint3
                 out_esz[0] = ssa_ptr_esz[nid]
                 out_esgn[0] = ssa_ptr_esgn[nid]
                 out_stride[0] = ssa_ptr_esz[nid]
+                ssa_region_fw = ssa_ptr_efw[nid]
                 if ssa_ismem[nid] != 0:
                     return ssa_load_at(ssa_mem_addr[nid], 8, 0)
                 return ssa_read_var(nid, ssa_cur_bb)
@@ -3121,6 +3188,7 @@ def ssa_region_base(base: uint32, out_stride: Ptr[uint32], out_struct: Ptr[uint3
             out_esz[0] = gps
             out_esgn[0] = ssa_global_ptr_esgn(gi)
             out_stride[0] = gps
+            ssa_region_fw = type_float_width(pointee)
             return pv
         return 0
     if k == ND_MEMBER:
@@ -3383,11 +3451,13 @@ def ssa_general_index_addr_sized(node: uint32, out_esz: Ptr[uint32],
         return 0                                  # struct element -> defer (no field here)
     if esz != 1 and esz != 2 and esz != 4 and esz != 8:
         return 0
+    rfw: uint32 = ssa_region_fw
     addr: uint32 = ssa_addr_index(region, nd_b[node], stride)
     if addr == 0:
         return 0
     out_esz[0] = esz
     out_esgn[0] = esgn
+    out_fw[0] = rfw
     return addr
 
 
@@ -3582,8 +3652,12 @@ def ssa_build_aug_binop(augop: uint32, cur: uint32, rhs: uint32, lnode: uint32,
         ssa_set_bail_at(SBR_FLOAT, 94)       # float %= / bitwise / shift: not modeled
         return 0
     if ssa_val_fw(cur) != 0:
-        rhs = ssa_conv_float(rhs, ssa_val_fw(cur))   # `f32 += f64expr`
-        if rhs == 0:
+        # `f32 op= f64expr` is done in float64 (as `x = x op e` is, and C
+        # does); the store converts the result back to the place's type
+        aw: uint32 = ssa_float_join(cur, rhs)
+        cur = ssa_conv_float(cur, aw)
+        rhs = ssa_conv_float(rhs, aw)
+        if rhs == 0 or cur == 0:
             return 0
     v5: uint32 = sv_new(SVO_BINOP)
     if v5 == 0:
@@ -3599,11 +3673,22 @@ def ssa_build_aug_binop(augop: uint32, cur: uint32, rhs: uint32, lnode: uint32,
         return v5
     if aug == BINOP_DIV or aug == BINOP_IDIV or aug == BINOP_MOD:
         sv_c[v5] = binop_use_signed(ssa_shr_value_sgn(lnode), ssa_shr_value_sgn(rnode))
+        if ssa_sgn_report != 0:
+            ssa_sgn_noann = 1
+            ssa_sgn_diff("augdiv", stmt, binop_use_signed(ssa_shr_value_sgn(lnode), ssa_shr_value_sgn(rnode)), sv_c[v5])
+            ssa_sgn_noann = 0
     elif aug == BINOP_SHR:
         if ssa_shr_value_sgn(lnode) == 2:
             sv_c[v5] = 1
         else:
             sv_c[v5] = 0
+        if ssa_sgn_report != 0:
+            ssa_sgn_noann = 1
+            oas: uint32 = 0
+            if ssa_shr_value_sgn(lnode) == 2:
+                oas = 1
+            ssa_sgn_diff("augshr", stmt, oas, sv_c[v5])
+            ssa_sgn_noann = 0
     bb_append(bb, v5)
     return v5
 
@@ -3722,10 +3807,14 @@ def ssa_build_cmp(op: uint32, la: uint32, rb: uint32, lnode: uint32, rnode: uint
     ls: uint32 = ssa_expr_sgn(lnode)
     rs: uint32 = ssa_expr_sgn(rnode)
     lks: uint32 = (nd_sgn[node] >> 2) & 3      # a chain link's own signedness
-    if lks != 0:
+    if lks != 0 and ssa_sgn_noann == 0:
         ls = lks
         rs = lks
     sv_c[v3] = ssa_cmp_setcc(op, ls, rs)
+    if ssa_sgn_report != 0:
+        ssa_sgn_noann = 1
+        ssa_sgn_diff("chain", node, ssa_cmp_setcc(op, ssa_expr_sgn(lnode), ssa_expr_sgn(rnode)), sv_c[v3])
+        ssa_sgn_noann = 0
     sv_type[v3] = SVT_I1
     bb_append(ssa_cur_bb, v3)
     return v3
@@ -4285,10 +4374,18 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
             # sv_c carries the resolved setcc opcode (shallow operand signedness).
             sv_c[v3] = ssa_cmp_setcc(op, ssa_expr_sgn(lnode), ssa_expr_sgn(rnode))
             sv_type[v3] = SVT_I1
+            if ssa_sgn_report != 0:
+                ssa_sgn_noann = 1
+                ssa_sgn_diff("cmp", node, ssa_cmp_setcc(op, ssa_expr_sgn(lnode), ssa_expr_sgn(rnode)), sv_c[v3])
+                ssa_sgn_noann = 0
         elif op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD:
             # sv_c = 1 => signed (cqo;idiv), 0 => unsigned (xor rdx;div).  Uses the
             # STRUCTURAL operand signedness (matches legacy div_use_signed).
             sv_c[v3] = binop_use_signed(ssa_shr_value_sgn(lnode), ssa_shr_value_sgn(rnode))
+            if ssa_sgn_report != 0:
+                ssa_sgn_noann = 1
+                ssa_sgn_diff("div", node, binop_use_signed(ssa_shr_value_sgn(lnode), ssa_shr_value_sgn(rnode)), sv_c[v3])
+                ssa_sgn_noann = 0
         elif op == BINOP_SHR:
             # sv_c = 1 => arithmetic (sar), 0 => logical (shr); keyed on the LEFT
             # (value) operand's structural signedness alone (matches shr_use_signed).
@@ -4296,6 +4393,13 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
                 sv_c[v3] = 1
             else:
                 sv_c[v3] = 0
+            if ssa_sgn_report != 0:
+                ssa_sgn_noann = 1
+                osh: uint32 = 0
+                if ssa_shr_value_sgn(lnode) == 2:
+                    osh = 1
+                ssa_sgn_diff("shr", node, osh, sv_c[v3])
+                ssa_sgn_noann = 0
         bb_append(ssa_cur_bb, v3)
         return v3
 
@@ -4321,7 +4425,8 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
                 pv = ssa_vol_addr(pv)
                 if pv == 0:
                     return 0
-            return ssa_load_at(pv, desz, dsgn)
+            dnid: uint32 = nm_intern(nd_name_off[nd_a[node]], nd_name_len[nd_a[node]])
+            return ssa_load_elem(pv, desz, dsgn, ssa_ptr_efw[dnid])
         vop2: uint32 = 0
         if uop == UNOP_NEG:
             vop2 = SVO_NEG
@@ -4392,6 +4497,13 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
                 sv_c[cvf] = 1                      # 1 => signed (sitofp)
                 if ssa_expr_sgn(nd_b[node]) == 1:
                     sv_c[cvf] = 0                  # unsigned source (uitofp)
+                if ssa_sgn_report != 0:
+                    ssa_sgn_noann = 1
+                    oi2f: uint32 = 1
+                    if ssa_expr_sgn(nd_b[node]) == 1:
+                        oi2f = 0
+                    ssa_sgn_diff("i2f", node, oi2f, sv_c[cvf])
+                    ssa_sgn_noann = 0
                 sv_type[cvf] = ssa_fw_svt(dfw)
                 sv_ast[cvf] = node
                 bb_append(ssa_cur_bb, cvf)
@@ -4500,7 +4612,7 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
                 paddr: uint32 = ssa_ptr_index_addr(bnid, nd_b[node])
                 if paddr == 0:
                     return 0
-                return ssa_load_at(paddr, ssa_ptr_esz[bnid], ssa_ptr_esgn[bnid])
+                return ssa_load_elem(paddr, ssa_ptr_esz[bnid], ssa_ptr_esgn[bnid], ssa_ptr_efw[bnid])
             ssa_set_bail_at(SBR_MEMORY, 42)
             return 0
         gia: uint32 = ssa_global_array_1d(nd_name_off[base], nd_name_len[base])
@@ -4513,7 +4625,9 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
                 gpaddr: uint32 = ssa_global_ptr_index_addr(gpg, nd_b[node], gpe)
                 if gpaddr == 0:
                     return 0
-                return ssa_load_at(gpaddr, gpe, ssa_global_ptr_esgn(gpg))
+                # a Ptr[float64] global's element is a float64 (it was loaded
+                # as an integer: `gptr[i] * 2.0` multiplied its bit pattern)
+                return ssa_load_elem(gpaddr, gpe, ssa_global_ptr_esgn(gpg), type_float_width(nd_a[glob_type_node[gpg - 1]]))
             ssa_set_bail_at(SBR_MEMORY, 43)
             return 0
         addr: uint32 = ssa_index_addr(gia, nd_b[node])
@@ -4678,7 +4792,7 @@ def ssa_lower_ptr_index_store(bb: uint32, stmt: uint32, target: uint32,
         addr: uint32 = ssa_ptr_index_addr(bnid, nd_b[target])
         if addr == 0:
             return ssa_cur_bb
-        cur: uint32 = ssa_load_at(addr, es, ssa_ptr_esgn[bnid])
+        cur: uint32 = ssa_load_elem(addr, es, ssa_ptr_esgn[bnid], ssa_ptr_efw[bnid])
         if cur == 0:
             return ssa_cur_bb
         rhs: uint32 = ssa_lower_expr(nd_b[stmt], ssa_cur_bb)
@@ -5753,6 +5867,7 @@ def ssa_prealloc_scan(head: uint32):
 # whole-function build.  Returns the entry bid, or 0 on bail/overflow.
 # =======================================================================
 def ssa_build_function(fn: uint32) -> uint32:
+    ssa_sgn_fn = fn
     ssa_cur_ret_fw = type_float_width(nd_b[fn])
     ssa_cur_ret_isz = 0
     ssa_cur_ret_isgn = 0
@@ -5783,6 +5898,7 @@ def ssa_build_function(fn: uint32) -> uint32:
         ssa_mem_rowstride[i] = 0
         ssa_mem_estruct[i] = 0
         ssa_ptr_esz[i] = 0
+        ssa_ptr_efw[i] = 0
         ssa_ptr_vol[i] = 0
         ssa_ptr_esgn[i] = 0
         ssa_local_fw[i] = 0
@@ -6186,6 +6302,7 @@ def ssa_count_phis() -> uint32:
 # fell back (escape hatch) or failed verification.
 def ssa_process_function(fn: uint32) -> uint32:
     ssa_stat_funcs = ssa_stat_funcs + 1
+    ssa_sgn_fn = fn
     entry: uint32 = ssa_build_function(fn)
     if entry == 0 or ssa_bail != 0:
         ssa_stat_fallback = ssa_stat_fallback + 1
@@ -6242,6 +6359,10 @@ def ssa_parse_env(argc: int32, argv: Ptr[uint64]):
     ei: uint32 = cast[uint32](argc) + 1
     while argv[ei] != 0:
         e: Ptr[uint8] = cast[Ptr[uint8]](argv[ei])
+        sl: uint32 = ssa_str_prefix_len(e, "ADDER_SGNDIFF=")
+        if sl != 0 and e[sl] != 0:
+            ssa_sgn_report = 1
+            ps_report = 1
         klen: uint32 = ssa_str_prefix_len(e, "ADDER_OPT2=")
         if klen != 0:
             # any non-empty value past the '=' arms the gate.

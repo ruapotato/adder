@@ -3458,13 +3458,32 @@ class X86CodeGen:
                 self.emit_load_sized_signed(size, fsigned, "%rcx", "%rax")  # old -> rax
                 self.emit("    pushq %rax")   # old value on stack
                 self.gen_expr(value)          # rhs -> rax
+                # A float place (`a[i] += 0.5`): the value is converted to the
+                # place's float type and the operation is a float one (it was
+                # done on the bit patterns as integers).
+                # In the wider of the two float types (`f32 op= f64` in
+                # float64, as `x = x op v` and C do), back to the place's.
+                tfw = self._float_width(self.get_expr_type(target))
+                aw = None
+                if tfw is not None:
+                    aw = max(tfw, self._float_width(self.get_expr_type(value)) or 0)
+                    self._emit_operand_to_float(
+                        self._conv_src_type(value, self.get_expr_type(value)), aw)
                 self.emit("    movq %rax, %rcx")   # rhs -> rcx
                 self.emit("    popq %rax")    # old value -> rax (left operand)
-                # Signedness follows the FIELD type (see Percpu branch).
-                self._emit_arith_rax_rcx(
-                    bin_op,
-                    signed=self._aug_signed(bin_op, target, value),
-                )
+                if tfw is not None:
+                    ft = {4: Type("float32"), 8: Type("float64")}
+                    if aw != tfw:
+                        self._emit_fp_convert(ft[tfw], ft[aw])
+                    self._emit_fp_binop(bin_op, aw)
+                    if aw != tfw:
+                        self._emit_fp_convert(ft[aw], ft[tfw])
+                else:
+                    # Signedness follows the FIELD type (see Percpu branch).
+                    self._emit_arith_rax_rcx(
+                        bin_op,
+                        signed=self._aug_signed(bin_op, target, value),
+                    )
                 self.emit("    popq %rcx")    # addr -> rcx
                 self.emit_store_sized(size, "%rcx", "%rax")
                 return
@@ -3508,13 +3527,32 @@ class X86CodeGen:
                     "%rcx", "%rax")
                 self.emit("    pushq %rax")   # old value on stack
                 self.gen_expr(value)          # rhs -> rax
+                # A float place (`a[i] += 0.5`): the value is converted to the
+                # place's float type and the operation is a float one (it was
+                # done on the bit patterns as integers).
+                # In the wider of the two float types (`f32 op= f64` in
+                # float64, as `x = x op v` and C do), back to the place's.
+                tfw = self._float_width(self.get_expr_type(target))
+                aw = None
+                if tfw is not None:
+                    aw = max(tfw, self._float_width(self.get_expr_type(value)) or 0)
+                    self._emit_operand_to_float(
+                        self._conv_src_type(value, self.get_expr_type(value)), aw)
                 self.emit("    movq %rax, %rcx")   # rhs -> rcx
                 self.emit("    popq %rax")    # old value -> rax (left operand)
-                # Signedness follows the array ELEMENT type.
-                self._emit_arith_rax_rcx(
-                    bin_op,
-                    signed=self._aug_signed(bin_op, target, value),
-                )
+                if tfw is not None:
+                    ft = {4: Type("float32"), 8: Type("float64")}
+                    if aw != tfw:
+                        self._emit_fp_convert(ft[tfw], ft[aw])
+                    self._emit_fp_binop(bin_op, aw)
+                    if aw != tfw:
+                        self._emit_fp_convert(ft[aw], ft[tfw])
+                else:
+                    # Signedness follows the array ELEMENT type.
+                    self._emit_arith_rax_rcx(
+                        bin_op,
+                        signed=self._aug_signed(bin_op, target, value),
+                    )
                 self.emit("    popq %rcx")    # addr -> rcx
                 self.emit_store_sized(size, "%rcx", "%rax")
                 return

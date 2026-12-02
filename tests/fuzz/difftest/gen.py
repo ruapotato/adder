@@ -79,9 +79,9 @@ ALL_FEATURES = [
 PROFILES = {
     "all": ["cabi"],
     # the LLVM lane (and so thumbv7em, which has no fallback backend)
-    "llvm": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr", "cabi"],
+    "llvm": ["ternary", "forrange", "f32global", "localfarr", "forarr", "cabi"],
     # extern "C" functions; the seed lane refuses the whole program
-    "cabi": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr"],
+    "cabi": ["ternary", "forrange", "f32global", "localfarr", "forarr"],
     # (kept for old command lines: the seed's uint64 <-> float limit is fixed)
     "seed": [],
     "native": ["ternary", "f32global", "localfarr", "ptrfloat", "forarr",
@@ -773,6 +773,14 @@ class Program:
                 ta, tc, t = r.choice(places)
                 if self.has("augassign") and is_int(t) and r.random() < 0.3:
                     self.aug_assign(ind, ta, tc, t, ed)
+                    return
+                if self.has("augassign") and is_float(t) and r.random() < 0.2:
+                    # a float place: done in the wider float type of the two
+                    op = r.choice(["+", "-", "*", "/"])
+                    et = r.choice([x for x in FLOAT_TYPES if self.has(x)])
+                    e = self.float_expr(et, ed - 1)
+                    self.emit(ind, f"{ta} {op}= {e.a}",
+                              f"{tc} = ({CTYPE[t]})(({tc}) {op} ({e.c}));")
                     return
                 e = self.expr(t if r.random() < 0.8 else self.pick_type(allow_float=is_float(t)), ed)
                 if is_float(t) != is_float(e.t):

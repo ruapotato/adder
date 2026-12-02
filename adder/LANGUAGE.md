@@ -504,6 +504,11 @@ arr[2] = 3
 arr[2] *= 7         # arr[2] = 21
 ```
 
+On a float place, `x op= v` (`+= -= *= /=`) is `x = x op v`: an
+integer `v` is converted to the place's type, a float `v` of the other
+width is combined in the wider type (`f32 += f64` in float64, as in C),
+and the result is stored at the place's width.
+
 Note: `/=` and `%=` are signed or unsigned by the common type of the
 target and the value, `>>=` by the target's type ("Signedness of
 operations" above): `idivq` / `sarq` when signed, `divq` / `shrq` when

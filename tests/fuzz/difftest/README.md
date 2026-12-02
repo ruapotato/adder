@@ -46,7 +46,7 @@ programs stay inside what a lane accepts or away from a known limit; profiles
 combine with commas:
 
 * `llvm` — inside the LLVM lane's subset (no conditional expression, no
-  `for`, no float32 globals or local float arrays, no `Ptr[float]`). With it
+  `for`, no float32 globals or local float arrays). With it
   the LLVM and thumbv7em lanes compile every program.
 * `seed` — empty now (it used to avoid a uint64 <-> float limit of the seed
   and the native backend, since fixed); kept for old command lines.

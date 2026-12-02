@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Float elements reached through a pointer, and `op=` on a float place.
+# * A global Ptr[float64]'s element was loaded as an integer by the LLVM lane
+#   and the native backend (`gptr[i] * 2.0` multiplied its bit pattern):
+#   Hamnix Micro's hamsh read its float column through a one-element array to
+#   get round it.  A local or parameter Ptr[float64] / Ptr[float32] was
+#   outside the LLVM lane's subset.
+# * `a[i] op= v` / `p[i] op= v` / `s.f op= v` on a float place added the
+#   bit patterns as integers in the seed and the native backend.  It is done
+#   in the wider float type of the place and the value (`f32 op= f64` in
+#   float64, as `x = x op v` is and as C does) and stored back.
+# lanes: seed llvm thumb ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+gvf: Ptr[float64]
+gvs: Ptr[float32]
+store: Array[4, float64]
+st32: Array[4, float32]
+
+def rd(p: Ptr[float64], i: int32) -> float64:
+    return p[i]
+
+def rd32(p: Ptr[float32]) -> float32:
+    return p[1] + p[0]
+
+def scale(p: Ptr[float64], n: int32, k: float64):
+    i: int32 = 0
+    while i < n:
+        p[i] = p[i] * k
+        p[i] += 0.25
+        i = i + 1
+
+class S:
+    f: float32
+    d: float64
+
+a32: Array[3, float32]
+a64: Array[3, float64]
+
+def main() -> int32:
+    store[1] = 2.5
+    store[2] = 4.25
+    gvf = &store[0]
+    lp: Ptr[float64] = &store[0]
+    a: float64 = lp[1] * 2.0
+    pr(cast[uint64](a))
+    b: float64 = gvf[1] * 2.0
+    pr(cast[uint64](b))
+    pr(cast[uint64](gvf[2] * 4.0))
+    pr(cast[uint64](rd(gvf, 2) * 4.0))
+    gvf[3] = 1.5
+    gvf[3] += 1.0
+    pr(cast[uint64](store[3] * 2.0))
+    if gvf[1] > 2.0:
+        pr(1)
+    scale(lp, 3, 2.0)
+    pr(cast[uint64](store[2] * 4.0))
+    st32[0] = cast[float32](1.25)
+    st32[1] = cast[float32](2.5)
+    gvs = &st32[0]
+    pr(cast[uint64](rd32(gvs) * cast[float32](4.0)))
+    pr(cast[uint64](gvs[1] * cast[float32](2.0)))
+    q: Ptr[float64] = &store[2]
+    pr(cast[uint64](q[0] * 2.0))
+    s: S
+    s.f = cast[float32](1.0)
+    s.d = 2.0
+    s.f += 16777217.0
+    pr(cast[uint64](s.f))
+    s.d += cast[float32](0.5)
+    pr(cast[uint64](s.d * 4.0))
+    s.d *= 3
+    pr(cast[uint64](s.d))
+    a32[1] = cast[float32](1.0)
+    a32[1] += 16777217.0
+    pr(cast[uint64](a32[1]))
+    a64[2] = 1.5
+    a64[2] /= 2
+    pr(cast[uint64](a64[2] * 100.0))
+    p: Ptr[float32] = &a32[0]
+    p[0] = cast[float32](3.0)
+    p[0] -= 0.5
+    pr(cast[uint64](p[0] * cast[float32](10.0)))
+    return 0

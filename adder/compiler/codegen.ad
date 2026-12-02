@@ -9940,6 +9940,14 @@ def index_elem_float(node: uint32) -> uint32:
     ltn: uint32 = lookup_local_type_node(nd_name_off[base], nd_name_len[base])
     if ltn != 0 and nd_kind[ltn] == ND_PTR_TYPE:
         return type_float_width(nd_a[ltn])
+    if ltn == 0:
+        # a global Ptr[float32] / Ptr[float64] (its element was taken for an
+        # integer: `gptr[i] * 2.0` multiplied the bit pattern)
+        gpi: uint32 = glob_lookup(nd_name_off[base], nd_name_len[base])
+        if gpi != 0:
+            gtn: uint32 = glob_type_node[gpi - 1]
+            if gtn != 0 and nd_kind[gtn] == ND_PTR_TYPE:
+                return type_float_width(nd_a[gtn])
     return 0
 
 
@@ -11669,7 +11677,14 @@ def gen_assign_member(node: uint32):
     else:
         emit_load_mem_rax(fsz)
     emit_pop_rcx()
-    if aug == AUGOP_ADD:
+    mfw: uint32 = struct_field_float(sidx1, nd_name_off[tgt], nd_name_len[tgt])
+    if mfw != 0:
+        mfop: uint32 = aug_float_binop(aug)
+        if mfop == 0:
+            cg_fail(2, node)
+            return
+        emit_aug_fp(mfop, mfw, expr_float_width(nd_b[node]))
+    elif aug == AUGOP_ADD:
         emit_add_rcx_rax()
     elif aug == AUGOP_SUB:
         emit_sub_rcx_rax()
@@ -14960,6 +14975,38 @@ def try_store_imm_index(node: uint32, es: uint32) -> uint32:
     return 1
 
 
+# The float BINOP of augmented operator `aug` (+= -= *= /=), 0 for another.
+def aug_float_binop(aug: uint32) -> uint32:
+    if aug == AUGOP_ADD:
+        return BINOP_ADD
+    if aug == AUGOP_SUB:
+        return BINOP_SUB
+    if aug == AUGOP_MUL:
+        return BINOP_MUL
+    if aug == AUGOP_DIV:
+        return BINOP_DIV
+    return 0
+
+
+# %rax = a float place's old value (width pw), %rcx = the value (float width
+# vw; an integer was converted to pw): %rax = old op value, done in the wider
+# of the two widths (`f32 op= f64` in float64, as C does) and returned at pw.
+def emit_aug_fp(op: uint32, pw: uint32, vw: uint32):
+    if vw > pw:
+        emit_fp_convert(pw, vw)
+        emit_fp_binop(op, vw)
+        emit_fp_convert(vw, pw)
+        return
+    if vw != 0 and vw < pw:
+        # the value is the narrower: widen it (it is in %rcx)
+        emit_push_rax()
+        emit_mov_rcx_rax()
+        emit_fp_convert(vw, pw)
+        emit_mov_rax_rcx()
+        emit_pop_rax()
+    emit_fp_binop(op, pw)
+
+
 def gen_assign_index(node: uint32):
     tgt: uint32 = nd_a[node]            # ND_INDEX
     es: uint32 = index_elem_size(tgt)
@@ -15015,7 +15062,16 @@ def gen_assign_index(node: uint32):
     gen_index_addr(tgt)               # &arr[i]
     emit_load_mem_rax(es)            # old value -> %rax
     emit_pop_rcx()                    # v -> %rcx
-    if aug == AUGOP_ADD:
+    efw: uint32 = index_elem_float(tgt)
+    if efw != 0:
+        # a float element: a float operation (it added the bit patterns as
+        # integers); an integer v was converted to the element type (ps_stmt)
+        fop: uint32 = aug_float_binop(aug)
+        if fop == 0:
+            cg_fail(2, node)
+            return
+        emit_aug_fp(fop, efw, expr_float_width(nd_b[node]))
+    elif aug == AUGOP_ADD:
         emit_add_rcx_rax()
     elif aug == AUGOP_SUB:
         emit_sub_rcx_rax()
@@ -19398,6 +19454,76 @@ def ps_scaled(intnode: uint32, size: uint32, line: uint32) -> uint32:
 # backend decides as before.
 # ---------------------------------------------------------------------------
 PS_LIT: uint32 = 3
+# ADDER_SGNDIFF=1 (ssa_parse_env): report the returns whose value may change
+# when it is cut to a narrow declared type, and the `+=`/`-=` on a Ptr[T]
+# field or element that are now scaled (see ssa_sgn_diff).
+ps_report: uint32 = 0
+
+
+def ps_rep(what: Ptr[uint8], node: uint32):
+    n: uint64 = 0
+    __syscall3(1, 2, cast[uint64]("SGNDIFF "), 8)
+    if ps_cur_fn != 0:
+        __syscall3(1, 2, cast[uint64](&strbuf[nd_name_off[ps_cur_fn]]), cast[uint64](nd_name_len[ps_cur_fn]))
+    __syscall3(1, 2, cast[uint64](" fnline="), 8)
+    ps_rep_n(nd_line[ps_cur_fn])
+    __syscall3(1, 2, cast[uint64](" line="), 6)
+    ps_rep_n(nd_line[node])
+    __syscall3(1, 2, cast[uint64](" "), 1)
+    while what[n] != 0:
+        n = n + 1
+    __syscall3(1, 2, cast[uint64](what), n)
+    __syscall3(1, 2, cast[uint64]("\n"), 1)
+
+
+def ps_rep_n(v0: uint32):
+    d: Array[12, uint8]
+    v: uint32 = v0
+    i: uint32 = 11
+    if v == 0:
+        __syscall3(1, 2, cast[uint64]("0"), 1)
+        return
+    while v != 0 and i > 0:
+        i = i - 1
+        d[i] = cast[uint8](48 + v % 10)
+        v = v / 10
+    __syscall3(1, 2, cast[uint64](&d[i]), cast[uint64](11 - i))
+
+
+# 1 when `e` is an arithmetic result whose 64-bit word can lie outside its
+# class's range (+ - * << and unary - ~): its value can change when it is cut.
+def ps_may_overflow(e: uint32) -> uint32:
+    k: uint32 = nd_kind[e]
+    if k == ND_BINARY:
+        op: uint32 = nd_aux[e]
+        if op == BINOP_ADD or op == BINOP_SUB or op == BINOP_MUL or op == BINOP_SHL:
+            return 1
+        if op == BINOP_BIT_AND or op == BINOP_BIT_OR or op == BINOP_BIT_XOR:
+            if ps_may_overflow(nd_a[e]) != 0 and ps_may_overflow(nd_b[e]) != 0:
+                return 1
+            if op != BINOP_BIT_AND and (ps_may_overflow(nd_a[e]) != 0 or ps_may_overflow(nd_b[e]) != 0):
+                return 1
+        return 0
+    if k == ND_UNARY and (nd_aux[e] == UNOP_NEG or nd_aux[e] == UNOP_BIT_NOT):
+        return 1
+    if k == ND_CONDITIONAL:
+        if ps_may_overflow(nd_b[e]) != 0 or ps_may_overflow(nd_c[e]) != 0:
+            return 1
+    return 0
+
+
+# 1 when a value of integer class `c` always fits integer type class `t`
+# (so cutting it to t at a return changes nothing).
+def ps_ity_fits(c: uint32, t: uint32) -> uint32:
+    if c == 0 or t == 0:
+        return 0
+    if (c & 3) == (t & 3):
+        if (c >> 4) <= (t >> 4):
+            return 1
+        return 0
+    if (c & 3) == 1 and (t & 3) == 2 and (c >> 4) < (t >> 4):
+        return 1
+    return 0
 
 
 def ps_ity_of_type(t: uint32) -> uint32:
@@ -19677,6 +19803,13 @@ def ps_stmt(s: uint32):
                     nd_aux[s] = AUGOP_NONE
                     nd_b[s] = ps_float_coerced(bn, at)
         aug: uint32 = nd_aux[s]
+        # `a[i] op= v` / `s.f op= v` on a float place: an integer v is
+        # converted to the place's float type (a float v of either width is
+        # combined in the wider type, as `x = x op v` is; the backends do it)
+        if nd_kind[nd_a[s]] != ND_IDENT and (aug == AUGOP_ADD or aug == AUGOP_SUB or aug == AUGOP_MUL or aug == AUGOP_DIV):
+            aft: uint32 = ps_expr_type(nd_a[s])
+            if type_float_width(aft) != 0 and ps_float_width(nd_b[s]) == 0:
+                nd_b[s] = ps_float_coerced(nd_b[s], aft)
         # `t /= v`, `t %= v` are done in the common type of t and v, `t >>= n`
         # in t's type (LANGUAGE.md "Signedness of operations").
         if (aug == AUGOP_DIV or aug == AUGOP_MOD) and ps_float_width(nd_a[s]) == 0 and ps_float_width(nd_b[s]) == 0:
@@ -19689,11 +19822,29 @@ def ps_stmt(s: uint32):
             # `p += n` / `p -= n` on any Ptr[T] place (a variable, a field, an
             # element) moves by n * sizeof(T), as `p = p + n` does
             sc: uint32 = ps_ptr_scale(nd_a[s])
+            if ps_report != 0 and sc > 1 and nd_kind[nd_a[s]] != ND_IDENT:
+                ps_rep("ptraug", s)
             if sc > 1:
                 nd_b[s] = ps_scaled(nd_b[s], sc, nd_line[s])
         return
     if k == ND_EXPR_STMT or k == ND_RETURN or k == ND_YIELD or k == ND_RAISE:
         ps_expr(nd_a[s])
+        if ps_report != 0 and k == ND_RETURN and nd_a[s] != 0 and ps_cur_fn != 0:
+            rtc: uint32 = ps_ity_of_type(nd_b[ps_cur_fn])
+            rv: uint32 = nd_a[s]
+            if rtc != 0 and (rtc >> 4) < 8 and nd_kind[nd_b[ps_cur_fn]] == ND_TYPE:
+                rvc: uint32 = ps_ity(rv)
+                lit: uint32 = rv
+                if nd_kind[lit] == ND_UNARY and nd_aux[lit] == UNOP_NEG:
+                    lit = nd_a[lit]
+                islit: uint32 = 0
+                if nd_kind[lit] == ND_INT_LIT or nd_kind[lit] == ND_BOOL_LIT or nd_kind[lit] == ND_CHAR_LIT:
+                    rvc = rtc                    # a literal: lit-range checks it
+                    islit = 1
+                if ps_ity_fits(rvc, rtc) == 0:
+                    ps_rep("ret", s)
+                elif islit == 0 and ps_may_overflow(rv) != 0:
+                    ps_rep("retarith", s)
         if k == ND_RETURN and nd_a[s] != 0 and ps_cur_fn != 0:
             nd_a[s] = ps_float_coerced(nd_a[s], nd_b[ps_cur_fn])
         return
