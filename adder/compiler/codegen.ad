@@ -909,6 +909,8 @@ def cg_err_text() -> Ptr[char]:
         return "a global array's string initializer is longer than the array"
     if cg_err_reason == 24:
         return "a local array cannot have an initializer (assign its elements)"
+    if cg_err_reason == 25:
+        return "duplicate top-level definition (a function, global or class name is defined twice)"
     return "unknown"
 
 
@@ -18891,11 +18893,60 @@ def check_unimplemented_types():
         i = i + 1
 
 
+# Duplicate top-level names, found through a small hash table of the
+# program's definitions (a function, global, class or union; not an
+# `extern def`, which may be repeated).
+DUP_BUCKETS: uint32 = 16384
+DUP_CAP: uint32 = 262144
+dup_head: Array[16384, uint32]           # bucket -> entry index + 1
+dup_node: Array[262144, uint32]
+dup_next: Array[262144, uint32]
+dup_count: uint32 = 0
+
+
+def dup_hash(off: uint32, len_: uint32) -> uint32:
+    h: uint32 = 2166136261
+    i: uint32 = 0
+    while i < len_:
+        h = (h ^ cast[uint32](strbuf[off + i])) * 16777619
+        i = i + 1
+    return h & (DUP_BUCKETS - 1)
+
+
+# 1 if a definition of `d`'s name was registered before; registers `d`.
+def dup_seen(d: uint32) -> uint32:
+    hb: uint32 = dup_hash(nd_name_off[d], nd_name_len[d])
+    e: uint32 = dup_head[hb]
+    while e != 0:
+        o: uint32 = dup_node[e - 1]
+        if name_match(nd_name_off[o], nd_name_len[o], nd_name_off[d], nd_name_len[d]) != 0:
+            return 1
+        e = dup_next[e - 1]
+    if dup_count < DUP_CAP:
+        dup_node[dup_count] = d
+        dup_next[dup_count] = dup_head[hb]
+        dup_count = dup_count + 1
+        dup_head[hb] = dup_count
+    return 0
+
+
 def check_program_accepted(prog: uint32):
     check_unimplemented_types()
+    dz: uint32 = 0
+    while dz < DUP_BUCKETS:
+        dup_head[dz] = 0
+        dz = dz + 1
+    dup_count = 0
     cur: uint32 = nd_b[prog]
     while cur != 0:
         k: uint32 = nd_kind[cur]
+        # Two top-level definitions of one name: the seed refuses them
+        # ("duplicate top-level definition"); the native backend silently used
+        # one, the LLVM lane emitted both (clang: "invalid redefinition").
+        if (k == ND_FUNCTION or k == ND_VAR_DECL or k == ND_CLASS or k == ND_UNION) and nd_name_len[cur] != 0:
+            if dup_seen(cur) != 0:
+                cg_fail(25, cur)
+                return
         if k == ND_FUNCTION or k == ND_CLASS or k == ND_UNION:
             check_decorators(cur)
         if k == ND_CLASS:

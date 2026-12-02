@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Two top-level definitions of one name are refused, as the seed refuses
+# them.  The native backend silently used one of them; the LLVM lane
+# emitted both (clang then failed with "invalid redefinition").
+# lanes: seed ad adopt llvm thumb
+# expect-error: duplicate top-level definition|reason=25
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def tick() -> int32:
+    return 1
+
+def tick() -> int32:
+    return 2
+
+def main() -> int32:
+    pr(cast[uint64](tick()))
+    return 0
