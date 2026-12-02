@@ -18918,8 +18918,8 @@ def check_program_accepted(prog: uint32):
 #     seed's get_expr_type: a local, parameter or global declared Ptr[T], a
 #     cast to Ptr[T], a call of a function returning Ptr[T], an element of an
 #     array / pointer of Ptr[T], a field of type Ptr[T], `*pp` of a
-#     Ptr[Ptr[T]] -- not `&x` and not another `p + n` (their type is unknown
-#     to the seed, so `p + 1 + 1` moves sizeof(T) + 1 bytes there too);
+#     Ptr[Ptr[T]], or another `p + n` -- not `&x` (its type is unknown to
+#     the seed);
 #   * `int + ptr` scales, `int - ptr` and `ptr - ptr` (a byte difference) do
 #     not; sizeof(T) <= 1 needs nothing;
 #   * `p += n` / `p -= n` on a pointer local, parameter or global scales;
@@ -18978,6 +18978,22 @@ def ps_expr_type(e: uint32) -> uint32:
             t2: uint32 = ps_expr_type(nd_a[e])
             if t2 != 0 and nd_kind[t2] == ND_PTR_TYPE:
                 return nd_a[t2]
+        return 0
+    if k == ND_BINARY and (nd_aux[e] == BINOP_ADD or nd_aux[e] == BINOP_SUB):
+        # `p + n` / `n + p` / `p - n` is a Ptr[T] too (the seed's
+        # get_expr_type), so `p + 1 + 1` scales both steps
+        bl: uint32 = ps_expr_type(nd_a[e])
+        br: uint32 = ps_expr_type(nd_b[e])
+        blp: uint32 = 0
+        brp: uint32 = 0
+        if bl != 0 and nd_kind[bl] == ND_PTR_TYPE:
+            blp = 1
+        if br != 0 and nd_kind[br] == ND_PTR_TYPE:
+            brp = 1
+        if blp != 0 and brp == 0:
+            return bl
+        if brp != 0 and blp == 0 and nd_aux[e] == BINOP_ADD:
+            return br
         return 0
     if k == ND_MEMBER:
         t3: uint32 = ps_expr_type(nd_a[e])

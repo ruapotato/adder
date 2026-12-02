@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Indexing a pointer expression: `(p + 1)[0]` on a Ptr[int32] loads an
+# int32.  The seed took the type of `p + 1` for unknown and loaded 8 bytes
+# (two elements at once).  (The other lanes refuse an indexed expression
+# that is not a name, a cast or a call.)
+# lanes: seed
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+ga: Array[6, int32]
+
+def main() -> int32:
+    i: int64 = 0
+    while i < 6:
+        ga[i] = cast[int32](i * 10 - 25)
+        i = i + 1
+    p: Ptr[int32] = &ga[1]
+    pr(cast[uint64]((p + 1)[0]))
+    pr(cast[uint64]((p - 1)[0]))
+    pr(cast[uint64]((2 + p)[1]))
+    return 0

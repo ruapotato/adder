@@ -813,9 +813,18 @@ class Program:
             self.block(ind + 1, depth - 1)
         self.emit(ind, None, "}")
 
+    def body_stmts(self, ind, depth):
+        n0 = len(self.ad)
+        self.stmts(ind, self.r.randint(1, max(1, int(3 * self.size))), depth)
+        if len(self.ad) == n0:
+            self.emit(ind, "pass", None)
+
     def block(self, ind, depth):
         self.scopes.append([])
+        n0 = len(self.ad)
         self.stmts(ind, self.r.randint(1, max(1, int(3 * self.size))), depth)
+        if len(self.ad) == n0:
+            self.emit(ind, "pass", None)      # a statement may emit nothing
         self.scopes.pop()
 
     def loop_stmt(self, ind, depth):
@@ -836,7 +845,7 @@ class Program:
             self.emit(ind, f"while {iv} < {self.lit_txt(it, n)}:", f"while ((uint64_t){iv} < {n}ULL) {{")
             self.emit(ind + 1, f"{iv} = {iv} + {self.lit_txt(it, 1)}", f"{iv} = ({CTYPE[it]})({iv} + 1);")
             self.scopes.append([Var(iv, "scalar", it, writable=False)])
-            self.stmts(ind + 1, r.randint(1, max(1, int(3 * self.size))), depth - 1)
+            self.body_stmts(ind + 1, depth - 1)
             self.scopes.pop()
             self.emit(ind, None, "}")
         elif kind == "dowhile":
@@ -846,7 +855,7 @@ class Program:
             self.emit(ind, "do:", "do {")
             self.emit(ind + 1, f"{iv} = {iv} + 1", f"{iv} = {iv} + 1;")
             self.scopes.append([Var(iv, "scalar", "int32", writable=False)])
-            self.stmts(ind + 1, r.randint(1, max(1, int(3 * self.size))), depth - 1)
+            self.body_stmts(ind + 1, depth - 1)
             self.scopes.pop()
             self.emit(ind, f"while {iv} < {n}", f"}} while ({iv} < {n});")
         elif kind == "for":
@@ -867,7 +876,7 @@ class Program:
             self.emit(ind, f"{iv}: {it} = 0", f"{CTYPE[it]} {iv} = 0;")
             self.emit(ind, f"for {iv} in {rng}:", cfor)
             self.scopes.append([Var(iv, "scalar", it, writable=False)])
-            self.stmts(ind + 1, r.randint(1, max(1, int(3 * self.size))), depth - 1)
+            self.body_stmts(ind + 1, depth - 1)
             self.scopes.pop()
             self.emit(ind, None, "}")
         else:
@@ -881,7 +890,7 @@ class Program:
             self.emit(ind, f"for {xv} in {v.name}:",
                       f"for (int {ix} = 0; {ix} < {v.n}; {ix}++) {{ {CTYPE[v.t]} {xv} = {v.cname}[{ix}];")
             self.scopes.append([Var(xv, "scalar", v.t, writable=False)])
-            self.stmts(ind + 1, r.randint(1, 2), depth - 1)
+            self.body_stmts(ind + 1, depth - 1)
             self.scopes.pop()
             self.emit(ind, None, "}")
         self.loop_depth -= 1

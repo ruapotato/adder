@@ -5,8 +5,8 @@
 # The native backend and the SSA/LLVM lane moved by n bytes.  Every pointer
 # form the seed scales: locals, parameters, globals, casts, calls, fields,
 # elements, `int + ptr`, `p += n`; and what it leaves alone: `ptr - ptr` (a
-# byte difference), one-byte pointees, `&x + n` and a second `+ n` on a
-# `p + n` (their type is unknown to the seed).
+# byte difference), one-byte pointees and `&x + n` (its type is unknown to
+# the seed).
 # lanes: seed llvm thumb ad adopt
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
@@ -90,10 +90,11 @@ def main() -> int32:
     b: Ptr[uint8] = &gb[0]
     t7: Ptr[uint8] = b + 3
     pr(cast[uint64](t7[0]))
-    # not scaled (the seed's rule): the address of an element, and a second
-    # `+ n` on a `p + n`; read back through a byte pointer
+    # not scaled (the seed's rule): the address of an element; read back
+    # through a byte pointer
     pb: Ptr[uint8] = cast[Ptr[uint8]](&ga[0] + 4)
     pr(cast[uint64](pb[0]))
-    pc: Ptr[uint8] = cast[Ptr[uint8]](p + 1 + 4)
-    pr(cast[uint64](pc[0]))
+    # `p - 2 + 1`: both steps scale (the second used to move one byte)
+    t9: Ptr[int32] = p - 2 + 1
+    pr(cast[uint64](t9[0]))
     return 0

@@ -562,7 +562,7 @@ class X86CodeGen:
                 return obj_t
             return None
         if isinstance(expr, IndexExpr):
-            obj_type = self.get_expr_type(expr.obj)
+            obj_type = self._ptr_operand_type(expr.obj)
             if isinstance(obj_type, SliceType):
                 return obj_type.element_type
             if isinstance(obj_type, ArrayType):
@@ -653,7 +653,7 @@ class X86CodeGen:
 
     def element_size_of(self, container: Expr) -> int:
         """Element size for indexing / deref. Defaults to 8 if unknown."""
-        t = self.get_expr_type(container)
+        t = self._ptr_operand_type(container)
         if isinstance(t, SliceType):
             return self.get_type_size(t.element_type)
         if isinstance(t, ArrayType):
@@ -4450,7 +4450,7 @@ class X86CodeGen:
             scale = self._pointer_arith_scale(op, left, right)
             if scale > 1:
                 # Determine which register holds the integer offset.
-                left_scale = self._is_pointer_type(self.get_expr_type(left))
+                left_scale = self._is_pointer_type(self._ptr_operand_type(left))
                 int_reg = "%rcx" if left_scale else "%rax"
                 self._emit_scale_reg(int_reg, scale)
 
@@ -4873,6 +4873,23 @@ class X86CodeGen:
         Adder construct."""
         return isinstance(t, (PointerType, FunctionPointerType))
 
+    def _ptr_operand_type(self, expr: Expr) -> Optional[Type]:
+        """get_expr_type, but a `p + n` / `n + p` / `p - n` on a Ptr[T] is that
+        Ptr[T] (gen_binary scales it), so that `p + 1 + 1` scales both steps
+        (the second moved one byte) and `(p + 1)[0]` loads a T (it loaded 8
+        bytes).  Kept to pointer arithmetic and indexing: elsewhere (e.g. the
+        signedness of `p + 1 < q`) the result stays unknown, as before."""
+        if isinstance(expr, BinaryExpr) and expr.op in (BinOp.ADD, BinOp.SUB):
+            lt = self._ptr_operand_type(expr.left)
+            rt = self._ptr_operand_type(expr.right)
+            lp = isinstance(lt, PointerType)
+            rp = isinstance(rt, PointerType)
+            if lp and not rp:
+                return lt
+            if rp and not lp and expr.op is BinOp.ADD:
+                return rt
+        return self.get_expr_type(expr)
+
     def _pointer_arith_scale(self, op: BinOp, left: Expr, right: Expr) -> int:
         """Return sizeof(pointee) for a `Ptr[T] +/- N` expression, or 1
         when no scaling applies (no pointer operand, both operands are
@@ -4883,8 +4900,8 @@ class X86CodeGen:
         idiom (see linux_abi/api_*.ad), and scaled vs unscaled produce
         the same machine code when the unit is one byte.
         """
-        lt = self.get_expr_type(left)
-        rt = self.get_expr_type(right)
+        lt = self._ptr_operand_type(left)
+        rt = self._ptr_operand_type(right)
         l_ptr = self._is_pointer_type(lt)
         r_ptr = self._is_pointer_type(rt)
         if l_ptr and r_ptr:
