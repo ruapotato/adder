@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# An assignment does not declare a name (`y: int32 = ...` does).  The native
+# backend gave an undeclared `y` a fresh local slot and ran the program; the
+# seed refused it.  Every lane refuses it now.
+# lanes: seed llvm thumb ad adopt
+# expect-error: undeclared|unknown identifier|reason=28
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+def main() -> int32:
+    x: int32 = 1
+    y = x + 2
+    return y

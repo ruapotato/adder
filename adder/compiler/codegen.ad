@@ -911,6 +911,8 @@ def cg_err_text() -> Ptr[char]:
         return "a local array cannot have an initializer (assign its elements)"
     if cg_err_reason == 27:
         return "--ropi: a global Ptr cannot be initialised with a string literal (its address is not known at link time); assign it in code"
+    if cg_err_reason == 28:
+        return "assignment to an undeclared name (declare it first: `name: T = value`)"
     if cg_err_reason == 25:
         return "duplicate top-level definition (a function, global or class name is defined twice)"
     return "unknown"
@@ -14616,6 +14618,14 @@ def gen_stmt(node: uint32):
             # Only identifier / index targets are in scope.
             cg_fail(2, node)
             return
+        # The name must be declared: a local, a parameter or a global.  An
+        # assignment does not declare (that is `name: T = value`), as in the
+        # seed; this used to give an undeclared name a fresh local slot.
+        off_dn: int32 = 0
+        if lookup_local(nd_name_off[tgt], nd_name_len[tgt], &off_dn) == 0 \
+                and glob_lookup(nd_name_off[tgt], nd_name_len[tgt]) == 0:
+            cg_fail(28, node)
+            return
         # Slice re-assignment `s = Slice[T](...)`: rewrite the local's 16-byte
         # {ptr,len} cell in place (a slice has no register value).
         if nd_aux[node] == AUGOP_NONE and nd_kind[nd_b[node]] == ND_SLICE_NEW:
@@ -18135,10 +18145,11 @@ def prescan_block(head: uint32):
         elif k == ND_MATCH:
             prescan_match(s)
         elif k == ND_ASSIGN:
-            tgt: uint32 = nd_a[s]
-            if nd_kind[tgt] == ND_IDENT:
-                prescan_name(nd_name_off[tgt], nd_name_len[tgt])
+            # An assignment does not declare: its target is a local declared
+            # by a `name: T` (or a parameter, or a global), so it reserves no
+            # slot (an undeclared name is refused in gen_stmt, reason 28).
             # ND_INDEX targets address an already-declared array; no slot.
+            tgt: uint32 = nd_a[s]
             if en_count != 0:
                 prescan_reserve_tries(nd_b[s])
             # Aggregate-constructor temps in the RHS. A plain `local = Slice/String

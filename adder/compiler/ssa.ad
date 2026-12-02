@@ -5335,6 +5335,8 @@ def ssa_lower_stmt(bb: uint32, stmt: uint32) -> uint32:
                     return bb
             gi: uint32 = ssa_scalar_global(nd_name_off[target], nd_name_len[target])
             if gi == 0:
+                if glob_lookup(nd_name_off[target], nd_name_len[target]) == 0:
+                    cg_fail(28, stmt)        # not declared anywhere: an error
                 ssa_set_bail_at(SBR_NONLOCAL, 71)
                 return bb
             rhsg: uint32 = ssa_lower_expr(nd_b[stmt], bb)
