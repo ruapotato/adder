@@ -76,11 +76,10 @@ PROFILES = {
     "all": [],
     # the LLVM lane (and so thumbv7em, which has no fallback backend)
     "llvm": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr"],
-    # the seed and the native backend convert every integer to float as
-    # signed, and a float of 2^63 or more to 2^63 (see README)
-    "seed": ["u64float"],
+    # (kept for old command lines: the seed's uint64 <-> float limit is fixed)
+    "seed": [],
     "native": ["ternary", "f32global", "localfarr", "ptrfloat", "forarr",
-               "u64float", "float32", "structarr", "nested", "arrfield", "manyargs"],
+               "float32", "structarr", "nested", "arrfield", "manyargs"],
 }
 
 INT_MIN = {t: (-(1 << (BITS[t] - 1)) if t[0] == "i" else 0) for t in INT_TYPES}

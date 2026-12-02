@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# An unsigned 64-bit value converts to float as the unsigned number.  The
-# LLVM lane used sitofp for every source, so a uint64 of 2^63 or more became
-# a negative float.  (The seed and the native backend still convert every
-# integer as signed with cvtsi2sd -- see tests/fuzz/difftest/README.md.)
-# lanes: llvm thumb
+# An unsigned 64-bit value converts to float as the unsigned number, and a
+# float of 2^63 or more converts to uint64 as that number.  The LLVM lane
+# used sitofp for every source, the seed and the native backend cvtsi2sd
+# (a uint64 of 2^63 or more became negative) and cvttsd2si (2^63 or more
+# became 2^63).
+# lanes: seed llvm thumb ad adopt
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 _digs: Array[32, uint8]
@@ -44,4 +45,9 @@ def main() -> int32:
     pr(bits(cast[float64](w)))
     s: int64 = -5
     pr(bits(cast[float64](s)))
+    big: float64 = 12345678901234567890.0
+    pr(cast[uint64](big))
+    f32: float32 = cast[float32](9.3e18)
+    pr(cast[uint64](f32))
+    pr(bits(1.0 + gu))
     return 0

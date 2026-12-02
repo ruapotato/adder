@@ -4747,18 +4747,62 @@ class X86CodeGen:
         if dst_f is not None:
             # int -> float: cvtsi2ss/sd from a 64-bit GPR. %rax already holds
             # the source integer SIGN/ZERO-extended to 64 bits by its loader,
-            # so a signed 64-bit conversion reproduces the true integer value
-            # for every int type the fuzzer feeds (it derives floats from
-            # values representable as a signed 64-bit int).
+            # so a signed 64-bit conversion reproduces the true value of every
+            # integer type but uint64.  A uint64 of 2^63 or more (negative to
+            # cvtsi2sd) is halved with its low bit kept as a sticky bit,
+            # converted and doubled: one rounding, as an unsigned conversion.
             sfx = self._fp_suffix(dst_f)
-            self.emit(f"    cvtsi2{sfx}q %rax, %xmm0")
+            if self._is_uint64_type(src_t):
+                big = self.ctx.new_label("u2f")
+                done = self.ctx.new_label("u2f_done")
+                self.emit("    testq %rax, %rax")
+                self.emit(f"    js {big}")
+                self.emit(f"    cvtsi2{sfx}q %rax, %xmm0")
+                self.emit(f"    jmp {done}")
+                self.emit(f"{big}:")
+                self.emit("    movq %rax, %rcx")
+                self.emit("    shrq $1, %rcx")
+                self.emit("    andl $1, %eax")
+                self.emit("    orq %rax, %rcx")
+                self.emit(f"    cvtsi2{sfx}q %rcx, %xmm0")
+                self.emit(f"    add{sfx} %xmm0, %xmm0")
+                self.emit(f"{done}:")
+            else:
+                self.emit(f"    cvtsi2{sfx}q %rax, %xmm0")
             self._emit_xmm_to_gpr("%xmm0", "%rax", dst_f)
             return
         # float -> int: cvttss2si/cvttsd2si (truncate toward zero), 64-bit
         # result so the integer cast path can then narrow to the dst width.
         sfx = self._fp_suffix(src_f)
         self._emit_gpr_to_xmm("%rax", "%xmm0", src_f)
+        if self._is_uint64_type(dst_t):
+            # to uint64: a value of 2^63 or more is out of cvtt*2si's range
+            # (it gave 2^63); subtract 2^63, convert, set bit 63 again.
+            big = self.ctx.new_label("f2u")
+            done = self.ctx.new_label("f2u_done")
+            if src_f == 8:
+                self.emit("    movabsq $0x43E0000000000000, %rcx")
+                self.emit("    movq %rcx, %xmm1")
+                self.emit("    ucomisd %xmm1, %xmm0")
+            else:
+                self.emit("    movl $0x5F000000, %ecx")
+                self.emit("    movd %ecx, %xmm1")
+                self.emit("    ucomiss %xmm1, %xmm0")
+            self.emit(f"    jae {big}")
+            self.emit(f"    cvtt{sfx}2si %xmm0, %rax")
+            self.emit(f"    jmp {done}")
+            self.emit(f"{big}:")
+            self.emit(f"    sub{sfx} %xmm1, %xmm0")
+            self.emit(f"    cvtt{sfx}2si %xmm0, %rax")
+            self.emit("    btcq $63, %rax")
+            self.emit(f"{done}:")
+            return
         self.emit(f"    cvtt{sfx}2si %xmm0, %rax")
+
+    def _is_uint64_type(self, t: Optional[Type]) -> bool:
+        return (t is not None and not isinstance(
+                    t, (PointerType, FunctionPointerType, ArrayType, PercpuType))
+                and getattr(t, "name", None) == "uint64")
 
     def _emit_operand_to_float(self, t: Optional[Type], width: int) -> None:
         """%rax holds an operand's value (FP bits or integer). Convert it to a

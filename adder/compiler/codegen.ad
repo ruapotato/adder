@@ -5066,12 +5066,59 @@ def emit_movq_xmm_to_rax_ext(xn: uint32, width: uint32):
 # pattern in %rax. `src_w` is the source float width (0 = an integer source,
 # 4/8 = a float source). Mirrors codegen_x86._emit_fp_convert / _emit_operand
 # _to_float (the int<->float and float<->float cases).
+# Set by a caller just before emit_fp_convert when the integer side of the
+# conversion is a uint64 (ptr_scale_program marks such ND_CAST nodes, nd_num = 1;
+# not nd_d, which generic AST walks follow as a child):
+# the seed's _emit_fp_convert then emits the unsigned sequences below.
+fp_conv_u64: uint32 = 0
+
+
 def emit_fp_convert(src_w: uint32, dst_w: uint32):
+    u64: uint32 = fp_conv_u64
+    fp_conv_u64 = 0
     if dst_w != 0:
         # ... target is a float.
         if src_w == 0:
-            # int -> float: cvtsi2ss/sd from the 64-bit signed %rax.
-            emit_cvtsi2f(dst_w)
+            # int -> float: cvtsi2ss/sd from the 64-bit signed %rax; a uint64
+            # of 2^63 or more is halved (low bit sticky), converted, doubled.
+            if u64 != 0:
+                emit_b(0x48)                  # testq %rax,%rax
+                emit_b(0x85)
+                emit_b(0xC0)
+                emit_b(0x78)                  # js +7
+                emit_b(0x07)
+                emit_cvtsi2f(dst_w)           # cvtsi2s?q %rax,%xmm0 (5)
+                emit_b(0xEB)                  # jmp +21
+                emit_b(0x15)
+                emit_b(0x48)                  # movq %rax,%rcx
+                emit_b(0x89)
+                emit_b(0xC1)
+                emit_b(0x48)                  # shrq $1,%rcx
+                emit_b(0xD1)
+                emit_b(0xE9)
+                emit_b(0x83)                  # andl $1,%eax
+                emit_b(0xE0)
+                emit_b(0x01)
+                emit_b(0x48)                  # orq %rax,%rcx
+                emit_b(0x09)
+                emit_b(0xC1)
+                if dst_w == 4:                # cvtsi2s?q %rcx,%xmm0
+                    emit_b(0xF3)
+                else:
+                    emit_b(0xF2)
+                emit_b(0x48)
+                emit_b(0x0F)
+                emit_b(0x2A)
+                emit_b(0xC1)
+                if dst_w == 4:                # adds? %xmm0,%xmm0
+                    emit_b(0xF3)
+                else:
+                    emit_b(0xF2)
+                emit_b(0x0F)
+                emit_b(0x58)
+                emit_b(0xC0)
+            else:
+                emit_cvtsi2f(dst_w)
             emit_xmm0_to_gpr_rax(dst_w)
             return
         if src_w == dst_w:
@@ -5086,6 +5133,50 @@ def emit_fp_convert(src_w: uint32, dst_w: uint32):
     # target is an integer (src_w must be a float here): float -> int (trunc),
     # leaving a 64-bit signed int in %rax (caller narrows for sub-8-byte ints).
     emit_gpr_rax_to_xmm0(src_w)
+    if u64 != 0:
+        # to uint64: 2^63 or more is subtracted, converted, bit 63 set again
+        if src_w == 8:
+            emit_b(0x48)                      # movabsq $2^63 (double),%rcx
+            emit_b(0xB9)
+            emit_imm64(cast[uint64](0x43E0000000000000))
+            emit_b(0x66)                      # movq %rcx,%xmm1
+            emit_b(0x48)
+            emit_b(0x0F)
+            emit_b(0x6E)
+            emit_b(0xC9)
+            emit_b(0x66)                      # ucomisd %xmm1,%xmm0
+            emit_b(0x0F)
+            emit_b(0x2E)
+            emit_b(0xC1)
+        else:
+            emit_b(0xB9)                      # movl $2^63 (float),%ecx
+            emit_imm32(cast[uint64](0x5F000000))
+            emit_b(0x66)                      # movd %ecx,%xmm1
+            emit_b(0x0F)
+            emit_b(0x6E)
+            emit_b(0xC9)
+            emit_b(0x0F)                      # ucomiss %xmm1,%xmm0
+            emit_b(0x2E)
+            emit_b(0xC1)
+        emit_b(0x73)                          # jae +7
+        emit_b(0x07)
+        emit_cvttf2si(src_w)                  # (5)
+        emit_b(0xEB)                          # jmp +14
+        emit_b(0x0E)
+        if src_w == 4:                        # subs? %xmm1,%xmm0
+            emit_b(0xF3)
+        else:
+            emit_b(0xF2)
+        emit_b(0x0F)
+        emit_b(0x5C)
+        emit_b(0xC1)
+        emit_cvttf2si(src_w)
+        emit_b(0x48)                          # btcq $63,%rax
+        emit_b(0x0F)
+        emit_b(0xBA)
+        emit_b(0xF8)
+        emit_b(0x3F)
+        return
     emit_cvttf2si(src_w)
 
 
@@ -9402,6 +9493,7 @@ def gen_expr(node: uint32):
         dfw: uint32 = type_float_width(tnode)
         sfw: uint32 = expr_float_width(nd_b[node])
         if dfw != 0 or sfw != 0:
+            fp_conv_u64 = cast[uint32](nd_num[node])   # a uint64 side (ptr_scale_program)
             emit_fp_convert(sfw, dfw)
             if dfw == 0 and tnode != 0 and nd_kind[tnode] == ND_TYPE:
                 dsz0: uint32 = prim_type_size(tnode)
@@ -19121,6 +19213,28 @@ def ps_float_coerced(v: uint32, tnode: uint32) -> uint32:
     return c
 
 
+def ps_is_u64(t: uint32) -> uint32:
+    if t != 0 and nd_kind[t] == ND_TYPE and nd_aux[t] == 9:
+        return 1
+    return 0
+
+
+# A marked cast of uint64 operand `v` to a float of width `w`.
+def ps_u64_to_float(v: uint32, w: uint32) -> uint32:
+    ft: uint32 = node_new(ND_TYPE)
+    c: uint32 = node_new(ND_CAST)
+    if ft == 0 or c == 0:
+        return v
+    nd_aux[ft] = 11
+    if w == 4:
+        nd_aux[ft] = 10
+    nd_a[c] = ft
+    nd_b[c] = v
+    nd_num[c] = 1
+    nd_line[c] = nd_line[v]
+    return c
+
+
 # The `def` or `extern def` named like call `node`'s callee, 0 if none.
 def ps_callee_decl(node: uint32) -> uint32:
     callee: uint32 = nd_a[node]
@@ -19168,6 +19282,14 @@ def ps_expr(e: uint32):
     k: uint32 = nd_kind[e]
     if k == ND_CAST or k == ND_SIZEOF:
         ps_expr(nd_b[e])
+        if k == ND_CAST:
+            # a uint64 converted to or from a float (see fp_conv_u64)
+            dfw0: uint32 = type_float_width(nd_a[e])
+            sfw0: uint32 = ps_float_width(nd_b[e])
+            if dfw0 != 0 and sfw0 == 0 and ps_is_u64(ps_expr_type(nd_b[e])) != 0:
+                nd_num[e] = 1
+            if dfw0 == 0 and sfw0 != 0 and ps_is_u64(nd_a[e]) != 0:
+                nd_num[e] = 1
         return
     if k == ND_CALL or k == ND_METHOD_CALL or k == ND_SLICE_NEW:
         if k != ND_SLICE_NEW:
@@ -19210,6 +19332,18 @@ def ps_expr(e: uint32):
     if k == ND_INDEX or k == ND_BINARY:
         ps_expr(nd_a[e])
         ps_expr(nd_b[e])
+        if k == ND_BINARY:
+            # a uint64 operand of a float operation is converted unsigned:
+            # make that conversion an explicit marked cast
+            bfw: uint32 = ps_float_width(nd_a[e])
+            if ps_float_width(nd_b[e]) > bfw:
+                bfw = ps_float_width(nd_b[e])
+            bop2: uint32 = nd_aux[e]
+            if bfw != 0 and (bop2 == BINOP_ADD or bop2 == BINOP_SUB or bop2 == BINOP_MUL or bop2 == BINOP_DIV or bop2 == BINOP_IDIV or (bop2 >= BINOP_EQ and bop2 <= BINOP_GTE)):
+                if ps_float_width(nd_a[e]) == 0 and ps_is_u64(ps_expr_type(nd_a[e])) != 0:
+                    nd_a[e] = ps_u64_to_float(nd_a[e], bfw)
+                if ps_float_width(nd_b[e]) == 0 and ps_is_u64(ps_expr_type(nd_b[e])) != 0:
+                    nd_b[e] = ps_u64_to_float(nd_b[e], bfw)
         if k == ND_BINARY and (nd_aux[e] == BINOP_ADD or nd_aux[e] == BINOP_SUB):
             ls: uint32 = ps_ptr_scale(nd_a[e])
             rs: uint32 = ps_ptr_scale(nd_b[e])
