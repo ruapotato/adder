@@ -6,6 +6,7 @@ disagree, by deleting lines and indented blocks while they still disagree.
 
   python3 tests/fuzz/difftest/reduce.py build/difftest/s1084/p.ad seed llvm
   python3 tests/fuzz/difftest/reduce.py p.ad seed thumb -o small.ad
+  python3 tests/fuzz/difftest/reduce.py p.ad seed llvm --crash "expected 'double'"
 
 "Interesting" = both lanes compile and run the program and their output
 differs.  The first lane is taken as the reference; pick
@@ -15,6 +16,7 @@ lane is undone, so the result stays a valid program.
 """
 
 import argparse
+import re
 import shutil
 import sys
 import tempfile
@@ -25,17 +27,29 @@ sys.path.insert(0, str(HERE))
 import run  # noqa: E402
 
 
+CRASH_RE = None
+
+
 def outcome(src, lane, work):
     d = Path(tempfile.mkdtemp(dir=work))
     try:
         (d / "p.ad").write_text(src)
         r = run.LANE_FN[lane](d)
+        if r.kind in ("crash", "runfail"):
+            return r.kind, r.detail
         return r.kind, r.out
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
 def interesting(src, a, b, work):
+    if CRASH_RE is not None:
+        # `--crash RE`: lane b crashes with a message matching RE, lane a
+        # (the reference) still compiles and runs the program
+        kb, ob = outcome(src, b, work)
+        if kb not in ("crash", "runfail") or not re.search(CRASH_RE, ob):
+            return False
+        return outcome(src, a, work)[0] == "ok"
     ka, oa = outcome(src, a, work)
     if ka != "ok":
         return False
@@ -86,7 +100,11 @@ def main():
     ap.add_argument("ref_lane")
     ap.add_argument("lane")
     ap.add_argument("-o", "--out")
+    ap.add_argument("--crash", metavar="RE",
+                    help="reduce a crash (or a run failure: signal, timeout) of LANE whose message matches RE")
     args = ap.parse_args()
+    global CRASH_RE
+    CRASH_RE = args.crash
     work = run.REPO / "build" / "difftest_reduce"
     work.mkdir(parents=True, exist_ok=True)
     src = Path(args.src).read_text()

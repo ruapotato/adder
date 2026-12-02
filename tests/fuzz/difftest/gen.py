@@ -66,6 +66,7 @@ ALL_FEATURES = [
     "f32global",    # float32 globals
     "localfarr",    # local Array[N, float32/float64]
     "ptrfloat",     # Ptr[float64] / Ptr[float32] locals and parameters
+    "u64float",     # uint64 <-> float conversions of values >= 2^63
 ]
 
 # Feature sets that keep programs inside one lane's accepted subset.
@@ -73,6 +74,11 @@ PROFILES = {
     "all": [],
     # the LLVM lane (and so thumbv7em, which has no fallback backend)
     "llvm": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr"],
+    # the seed and the native backend convert every integer to float as
+    # signed, and a float of 2^63 or more to 2^63 (see README)
+    "seed": ["u64float"],
+    "native": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr",
+               "u64float", "float32", "structarr", "nested", "arrfield", "manyargs"],
 }
 
 INT_MIN = {t: (-(1 << (BITS[t] - 1)) if t[0] == "i" else 0) for t in INT_TYPES}
@@ -242,8 +248,9 @@ class Program:
         cbody = body if "." in body or "e" in body else body + ".0"
         c = f"(-{cbody})" if neg else cbody
         if t == "float32":
-            if self.has("f32lit") and self.chance(0.5):
-                return E(a, f"((float)({c}))", t)
+            # A bare float literal is a float64 (it promotes a float32 operand,
+            # as in the seed); bare ones only initialise float32 variables
+            # (see stmt), where the value is converted.
             return E(f"cast[float32]({a})", f"((float)({c}))", t)
         return E(a, f"((double)({c}))", t)
 
@@ -421,9 +428,12 @@ class Program:
         if k < 0.55:
             return self.int_binop(t, depth)
         if k < 0.62:
+            # Every lane gives `-x` / `~x` no signedness: `(-a) / (-b)` divides
+            # unsigned and `-a >> 1` shifts logically even for a signed `a`
+            # (see README).  The generator keeps the result typed.
             e = self.typed(self.int_expr(t, depth - 1))
             op = r.choice(["-", "~"])
-            return E(f"{op}({e.a})", f"({op}({e.c}))", t)
+            return E(f"cast[{t}]({op}({e.a}))", f"((uint64_t)({CTYPE[t]})({op}({e.c})))", t)
         if k < 0.74:
             # conversion from another integer type
             st = r.choice(INT_TYPES)
@@ -433,12 +443,16 @@ class Program:
             ft = r.choice([x for x in FLOAT_TYPES if self.has(x)])
             e = self.float_expr(ft, depth - 1)
             lo, hi = FCLAMP[t]
+            if t == "uint64" and not self.has("u64float"):
+                hi = "9223372036854774784.0"
             if ft == "float64":
                 ca = f"fcl64({e.a}, {lo}, {hi})"
                 cc = f"fcl64({e.c}, {lo}, {hi})"
             else:
                 # float32 clamp bounds must be exact floats inside the range
                 lo32, hi32 = self.f32_bounds(t)
+                if t == "uint64" and not self.has("u64float"):
+                    hi32 = "9223371487098961920.0"
                 ca = f"fcl32({e.a}, cast[float32]({lo32}), cast[float32]({hi32}))"
                 cc = f"fcl32({e.c}, (float){lo32}, (float){hi32})"
             return E(f"cast[{t}]({ca})", f"((uint64_t)({CTYPE[t]})({cc}))", t)
@@ -446,7 +460,8 @@ class Program:
             c = self.bool_expr(depth - 1)
             x = self.typed(self.int_expr(t, depth - 1))
             y = self.typed(self.int_expr(t, depth - 1))
-            return E(f"({x.a} if {c.a} else {y.a})", f"(({c.c}) ? ({x.c}) : ({y.c}))", t)
+            # a conditional has no signedness in the seed either
+            return E(f"cast[{t}]({x.a} if {c.a} else {y.a})", f"((uint64_t)({CTYPE[t]})(({c.c}) ? ({x.c}) : ({y.c})))", t)
         if k < 0.93:
             e = self.pure_call(t, depth - 1)
             if e is not None:
@@ -554,7 +569,9 @@ class Program:
             return E(f"-({x.a})", f"(-({x.c}))", t)
         if k < 0.75:
             st = r.choice(INT_TYPES)
-            e = self.int_expr(st, depth - 1)
+            if st == "uint64" and not self.has("u64float"):
+                st = "int64"
+            e = self.cmp_operand(self.int_expr(st, depth - 1), st)
             if is_signed(st):
                 cc = f"(({CTYPE[t]})(int64_t)({e.c}))"
             else:
@@ -576,6 +593,13 @@ class Program:
                 return e
         return self.leaf(t)
 
+    @staticmethod
+    def cmp_operand(e, t):
+        if e.a.startswith("(") or e.lit is not None:
+            return E(f"cast[{t}]{e.a}" if e.a.startswith("(") else f"cast[{t}]({e.a})",
+                     f"((uint64_t)({CTYPE[t]})({e.c}))", t)
+        return e
+
     def bool_expr(self, depth):
         r = self.r
         k = r.random()
@@ -583,6 +607,11 @@ class Program:
             t = self.pick_type()
             x = self.expr(t, max(depth - 1, 0))
             y = self.expr(t, max(depth - 1, 0))
+            if is_int(t):
+                # Every lane compares two operator results (`(a - b) < (c - d)`)
+                # signed even when they are unsigned (see README); typed operands
+                # are compared by their type.
+                x, y = self.cmp_operand(x, t), self.cmp_operand(y, t)
             op = r.choice(["<", "<=", ">", ">=", "==", "!="])
             if is_float(t):
                 c = f"((uint64_t)(({x.c}) {op} ({y.c})))"
@@ -591,7 +620,7 @@ class Program:
             else:
                 c = f"((uint64_t)((uint64_t)({x.c}) {op} (uint64_t)({y.c})))"
             if self.has("chaincmp") and not is_float(t) and r.random() < 0.15:
-                z = self.expr(t, max(depth - 1, 0))
+                z = self.cmp_operand(self.expr(t, max(depth - 1, 0)), t)
                 op2 = r.choice(["<", "<=", ">", ">=", "==", "!="])
                 cast = "(int64_t)" if is_signed(t) else "(uint64_t)"
                 c = (f"((uint64_t)({cast}({x.c}) {op} {cast}({y.c}) && "
@@ -653,6 +682,9 @@ class Program:
         if k < 0.17:
             t = self.pick_type()
             e = self.expr(t, ed)
+            if t == "float32" and self.has("f32lit") and self.chance(0.3):
+                lit = self.flit_e("float64")
+                e = E(lit.a, f"((float)({lit.c}))", "float32")
             name = self.uid("v")
             sa, sc = self.store_text(name, name, t, e)
             self.emit(ind, f"{name}: {t} = {sa.split(' = ', 1)[1]}",
@@ -759,7 +791,10 @@ class Program:
         if e.t != t:
             e = self.expr(t, 1)
         if is_int(t):
-            self.emit(ind, f"return {e.a}", f"return ({CTYPE[t]})({e.c});")
+            # No lane narrows a returned value to the declared type (and the
+            # seed re-extends a signed one where it is cast wider): the
+            # program narrows it itself.  See README.
+            self.emit(ind, f"return cast[{t}]({e.a})", f"return ({CTYPE[t]})({e.c});")
         else:
             self.emit(ind, f"return {e.a}", f"return ({CTYPE[t]})({e.c});")
 
@@ -786,12 +821,12 @@ class Program:
     def loop_stmt(self, ind, depth):
         r = self.r
         kind = r.choice(["while", "for", "for", "dowhile", "forarr"])
+        if kind == "forarr" and not self.has("forarr"):
+            kind = "for"
         if kind == "for" and not self.has("forrange"):
             kind = "while"
         if kind == "dowhile" and not self.has("dowhile"):
             kind = "while"
-        if kind == "forarr" and not self.has("forarr"):
-            kind = "for"
         self.loop_depth += 1
         if kind == "while":
             iv = self.uid("i")
@@ -1071,7 +1106,7 @@ class Program:
                     self.emit(ind, f"{qn}: Ptr[{st.name}] = {pn} + {j}",
                               f"struct {st.name} *{qn} = {pn} + {j};")
                     self.declare(Var(qn, "sptr", st, n - k - j))
-                    if not any(k2 == "n" for _, k2, _ in st.fields):
+                    if not any(k2 == "n" for _, k2, _ in st.fields) and not (self.cur and self.cur.pure):
                         pid = self.uid("")
                         self.emit(ind, f"pr({pid}, cast[uint64]({qn} - {pn}))",
                                   f"pr({pid}, (uint64_t)((char *){qn} - (char *){pn}));")
@@ -1093,9 +1128,10 @@ class Program:
                               f"{CTYPE[v.t]} *{qn} = {pn} + {j};")
                     self.declare(Var(qn, "ptr", v.t, v.n - k - j,
                                      writable=not (self.cur and self.cur.pure and v in self.globals)))
-                    pid = self.uid("")
-                    self.emit(ind, f"pr({pid}, cast[uint64]({qn} - {pn}))",
-                              f"pr({pid}, (uint64_t)((char *){qn} - (char *){pn}));")
+                    if not (self.cur and self.cur.pure):
+                        pid = self.uid("")
+                        self.emit(ind, f"pr({pid}, cast[uint64]({qn} - {pn}))",
+                                  f"pr({pid}, (uint64_t)((char *){qn} - (char *){pn}));")
 
     def gen_recursive(self, idx):
         """def fnK(n: int32, acc: T) -> T: bounded self recursion."""
@@ -1111,7 +1147,7 @@ class Program:
         self.emit(2, "return acc", "return acc;")
         self.emit(1, None, "}")
         e = self.int_expr(t, 2)
-        self.emit(1, f"return {name}(n - 1, {e.a})", f"return {name}(n - 1, ({CTYPE[t]})({e.c}));")
+        self.emit(1, f"return {name}(n - 1, cast[{t}]({e.a}))", f"return {name}(n - 1, ({CTYPE[t]})({e.c}));")
         self.cc.append("}")
         self.ad.append("")
         self.scopes = []

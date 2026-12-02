@@ -21,7 +21,7 @@ kept under the output directory with the source, the C oracle and each
 lane's output.
 
   python3 tests/fuzz/difftest/run.py --seed 1 --count 200 -j 4
-  python3 tests/fuzz/difftest/run.py --quick          # CI size: 30 programs
+  python3 tests/fuzz/difftest/run.py --quick          # CI size: 30 programs, profile llvm,seed
   python3 tests/fuzz/difftest/run.py --one 1234 --keep  # rerun one seed
   python3 tests/fuzz/difftest/run.py --no-float32 --lanes llvm,thumb ...
 
@@ -266,12 +266,20 @@ def main():
     ap.add_argument("--out", default=str(REPO / "build" / "difftest"))
     ap.add_argument("--emit", type=int, help="print the Adder source for this seed and exit")
     ap.add_argument("--emit-c", type=int, help="print the C oracle for this seed and exit")
-    ap.add_argument("--profile", default="all", choices=sorted(gen.PROFILES),
-                    help="feature set (llvm: stay inside the LLVM lane's subset)")
+    ap.add_argument("--profile", default="all",
+                    help="feature set(s), comma separated: " + ", ".join(sorted(gen.PROFILES))
+                    + " (llvm: inside the LLVM lane's subset; seed: avoid the seed's known"
+                    " limits; native: inside the native backend's subset)")
     for f in gen.ALL_FEATURES:
         ap.add_argument(f"--no-{f}", action="store_true", help=f"disable feature {f}")
     args = ap.parse_args()
-    off = set(gen.PROFILES[args.profile])
+    if args.quick and args.profile == "all":
+        args.profile = "llvm,seed"         # CI: no known-limit noise
+    off = set()
+    for prof in args.profile.split(","):
+        if prof not in gen.PROFILES:
+            ap.error(f"unknown profile {prof}")
+        off |= set(gen.PROFILES[prof])
     features = [f for f in gen.ALL_FEATURES
                 if f not in off and not getattr(args, "no_" + f.replace("-", "_"))]
     if args.emit is not None or args.emit_c is not None:
