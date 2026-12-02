@@ -21,7 +21,7 @@ kept under the output directory with the source, the C oracle and each
 lane's output.
 
   python3 tests/fuzz/difftest/run.py --seed 1 --count 200 -j 4
-  python3 tests/fuzz/difftest/run.py --quick          # CI size: 30 programs, profile llvm,seed
+  python3 tests/fuzz/difftest/run.py --quick          # CI size: 30 programs, profile llvm
   python3 tests/fuzz/difftest/run.py --one 1234 --keep  # rerun one seed
   python3 tests/fuzz/difftest/run.py --no-float32 --lanes llvm,thumb ...
 
@@ -276,7 +276,7 @@ def main():
         ap.add_argument(f"--no-{f}", action="store_true", help=f"disable feature {f}")
     args = ap.parse_args()
     if args.quick and args.profile == "all":
-        args.profile = "llvm,seed"         # CI: no known-limit noise
+        args.profile = "llvm"              # CI: every lane compiles every program
     off = set()
     for prof in args.profile.split(","):
         if prof not in gen.PROFILES:

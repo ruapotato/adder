@@ -48,12 +48,12 @@ combine with commas:
 * `llvm` — inside the LLVM lane's subset (no conditional expression, no
   `for`, no float32 globals or local float arrays, no `Ptr[float]`). With it
   the LLVM and thumbv7em lanes compile every program.
-* `seed` — away from the seed's (and the native backend's) uint64 <-> float
-  conversion limit (below).
+* `seed` — empty now (it used to avoid a uint64 <-> float limit of the seed
+  and the native backend, since fixed); kept for old command lines.
 * `native` — closer to the native backend's subset (it still refuses most
   programs; its subset is narrow).
 
-A good everyday run: `--profile llvm,seed --lanes seed,llvm,thumb,ad,adopt`.
+A good everyday run: `--profile llvm --lanes seed,llvm,thumb,ad,adopt`.
 
 ### Shrinking a failure
 
@@ -91,9 +91,6 @@ state (these are questions for the language owner, not fuzzer findings):
 * a function does not narrow its result to the declared type
   (`-> uint16` returning 90000 gives 90000), and the seed re-extends a
   signed narrow call result where it is cast wider; returns are cast;
-* the seed and the native backend convert every integer to float as signed
-  (a uint64 of 2^63 or more becomes negative) and a float of 2^63 or more
-  to uint64 as 2^63; feature `u64float`, off in profile `seed`.
 
 ## Files
 
