@@ -201,6 +201,12 @@ and friends to assert a source-tree invariant, and those trees do not exist in
 this repository. Parts A–D — the actual codegen assertions — pass. It has been
 left failing rather than trimmed, so the discrepancy stays visible.
 
+`scripts/test_llvm_exec.sh` runs the execution regressions in `tests/llvm_exec/`
+on the seed, the native backend, the LLVM lane for x86_64 and for thumbv7em
+(under `qemu-arm`), each against an `.expected` output.
+`tests/fuzz/difftest/` is a differential fuzzer over all of those lanes with a
+C oracle (`python3 tests/fuzz/difftest/run.py --quick`; see its README).
+
 Deeper suites are also present and can be run individually:
 `scripts/test_adder_*.sh` (language features), `scripts/test_opt_*.sh` (~50
 optimiser regressions), `scripts/test_ssa_*.sh` (SSA optimiser), and
