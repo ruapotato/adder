@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A conditional expression has the common type of its two arms (LANGUAGE.md
+# "Signedness of operations"), as in C: of two int32 arms it is signed (it
+# had no signedness, so it shifted logically, divided and compared
+# unsigned); of an int32 and a uint32 arm unsigned.  (The LLVM lane has no
+# conditional expression.)
+# lanes: seed
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def id32(x: int32) -> int32:
+    return x
+
+def idu32(x: uint32) -> uint32:
+    return x
+
+def main() -> int32:
+    a: int32 = id32(-7)
+    b: int32 = id32(9)
+    u: uint32 = idu32(4)
+    c: int32 = id32(1)
+    pr(cast[uint64]((a if c > 0 else b) >> 1))
+    pr(cast[uint64]((a if c > 0 else b) / 2))
+    if (a if c > 0 else b) < 0:
+        pr(1)
+    else:
+        pr(0)
+    if (a if c > 0 else u) < 0:
+        pr(1)
+    else:
+        pr(0)
+    pr(cast[uint64]((a if c > 0 else u) >> 60))
+    return 0

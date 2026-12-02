@@ -10,7 +10,9 @@ model (LANGUAGE.md, docs/cortex_m7.md):
     zero-extends by the declared type, a store truncates to it, and
     `cast[T](x)` truncates and re-extends;
   * arithmetic is done in 64 bits and wraps; `/ % >> < <= > >=` are signed
-    when both operands are signed (the generator never mixes signedness);
+    or unsigned by C's usual arithmetic conversions on Adder's widths
+    (LANGUAGE.md "Signedness of operations": `-x`, `~x`, `x >> n` have x's
+    type, `a op b` and `a if c else b` the common type, see common_type);
   * division and modulo truncate towards zero; divisors are never zero and
     never -1 under a minimum dividend; shift counts are 0..63;
   * float operations are IEEE; a float is converted to an integer only after
@@ -70,6 +72,7 @@ ALL_FEATURES = [
     "arr2d",        # two-dimensional integer arrays, global and local
     "ptrint",       # Ptr[T] <-> uint64 casts and indexing through the result
     "cabi",         # some functions are `extern "C" def` (LLVM lane; the seed refuses them)
+    "mixsign",      # `/ % >> < <= > >=` (and /= %= >>=) on operands of two integer types
 ]
 
 # Feature sets that keep programs inside one lane's accepted subset.
@@ -109,6 +112,16 @@ def is_signed(t):
 
 def is_float(t):
     return t in FLOAT_TYPES
+
+
+def common_type(a, b):
+    """The common type of integer types a and b (LANGUAGE.md "Signedness of
+    operations"): the wider one if both have one sign; if not, the signed one
+    when it is wider than the unsigned one, else the unsigned one."""
+    if is_signed(a) == is_signed(b):
+        return a if BITS[a] >= BITS[b] else b
+    sg, un = (a, b) if is_signed(a) else (b, a)
+    return sg if BITS[sg] > BITS[un] else un
 
 
 class E:
@@ -449,12 +462,12 @@ class Program:
         if k < 0.55:
             return self.int_binop(t, depth)
         if k < 0.62:
-            # Every lane gives `-x` / `~x` no signedness: `(-a) / (-b)` divides
-            # unsigned and `-a >> 1` shifts logically even for a signed `a`
-            # (see README).  The generator keeps the result typed.
+            # `-x` / `~x` keep x's type (and its 64-bit word is not narrowed)
             e = self.typed(self.int_expr(t, depth - 1))
             op = r.choice(["-", "~"])
-            return E(f"cast[{t}]({op}({e.a}))", f"((uint64_t)({CTYPE[t]})({op}({e.c})))", t)
+            if self.chance(0.3):
+                return E(f"cast[{t}]({op}({e.a}))", f"((uint64_t)({CTYPE[t]})({op}({e.c})))", t)
+            return E(f"({op}({e.a}))", f"((uint64_t)({op}({e.c})))", t)
         if k < 0.74:
             # conversion from another integer type
             st = r.choice(INT_TYPES)
@@ -481,8 +494,8 @@ class Program:
             c = self.bool_expr(depth - 1)
             x = self.typed(self.int_expr(t, depth - 1))
             y = self.typed(self.int_expr(t, depth - 1))
-            # a conditional has no signedness in the seed either
-            return E(f"cast[{t}]({x.a} if {c.a} else {y.a})", f"((uint64_t)({CTYPE[t]})(({c.c}) ? ({x.c}) : ({y.c})))", t)
+            # a conditional of two arms of type t has type t
+            return E(f"({x.a} if {c.a} else {y.a})", f"((uint64_t)(({c.c}) ? ({x.c}) : ({y.c})))", t)
         if k < 0.93:
             e = self.pure_call(t, depth - 1)
             if e is not None:
@@ -517,6 +530,8 @@ class Program:
         op = r.choice(ops)
         x = self.operand(t, depth)
         s = is_signed(t)
+        if op in ("/", "%", "//", ">>") and self.has("mixsign") and self.chance(0.3):
+            return self.mixed_binop(t, op, depth)
         if op in ("/", "%", "//"):
             x = self.typed(x)
             d = self.int_expr(t, depth - 1)
@@ -538,9 +553,6 @@ class Program:
             return E(f"({x.a} {op} ({da}))", c, t)
         if op in ("<<", ">>"):
             x = self.typed(x)
-            if op == ">>" and x.a.startswith(("-(", "~(")):
-                # every lane shifts a unary operand logically (see README)
-                x = E(f"cast[{t}]({x.a})", f"((uint64_t)({CTYPE[t]})({x.c}))", t)
             if r.random() < 0.5:
                 n = r.randrange(64)
                 ya, yc = self.lit_txt(t, n), f"{n}ULL"
@@ -560,10 +572,36 @@ class Program:
         c = f"((uint64_t)({x.c}) {op} (uint64_t)({y.c}))"
         return E(f"({x.a} {op} {y.a})", c, t)
 
+    def mixed_binop(self, t, op, depth):
+        """`x op y` with x of type t and y of another integer type: done in
+        their common type (`>>` in x's), the result cast back to t."""
+        r = self.r
+        t2 = r.choice(INT_TYPES)
+        x = self.typed(self.int_expr(t, depth - 1))
+        y = self.int_expr(t2, depth - 1)
+        if op == ">>":
+            ya, yc = f"(({y.a}) & {self.lit_txt(t2, 63)})", f"(({y.c}) & 63ULL)"
+            if is_signed(t):
+                c = f"((uint64_t)((int64_t)({x.c}) >> ({yc})))"
+            else:
+                c = f"((uint64_t)({x.c}) >> ({yc}))"
+            return E(f"cast[{t}]({x.a} >> {ya})", f"((uint64_t)({CTYPE[t]})({c}))", t)
+        m = r.choice([1, 3, 7, 127])
+        off = r.choice([1, 2, 3])
+        ya = f"cast[{t2}]((({y.a}) & {self.lit_txt(t2, m)}) + {self.lit_txt(t2, off)})"
+        yc = f"((({y.c}) & {m}ULL) + {off}ULL)"
+        cop = "%" if op == "%" else "/"
+        if is_signed(common_type(t, t2)):
+            c = f"((uint64_t)((int64_t)({x.c}) {cop} (int64_t)({yc})))"
+        else:
+            c = f"((uint64_t)({x.c}) {cop} (uint64_t)({yc}))"
+        return E(f"cast[{t}]({x.a} {op} {ya})", f"((uint64_t)({CTYPE[t]})({c}))", t)
+
     @staticmethod
     def typed(e):
-        """Give an untyped (all-literal) integer expression its type."""
-        if e.lit is None:
+        """Give an untyped (all-literal) integer expression its type (an
+        expression of literals only is an int64 already)."""
+        if e.lit is None or e.t == "int64":
             return e
         return E(f"cast[{e.t}]({e.a})", e.c, e.t)
 
@@ -592,7 +630,10 @@ class Program:
             st = r.choice(INT_TYPES)
             if st == "uint64" and not self.has("u64float"):
                 st = "int64"
-            e = self.cmp_operand(self.int_expr(st, depth - 1), st)
+            # converted by the class of the operand (an operator result
+            # of type st has type st)
+            e = self.int_expr(st, depth - 1)
+            e = self.cmp_operand(e, st) if self.chance(0.3) else self.typed(e)
             if is_signed(st):
                 cc = f"(({CTYPE[t]})(int64_t)({e.c}))"
             else:
@@ -628,20 +669,30 @@ class Program:
             t = self.pick_type()
             x = self.expr(t, max(depth - 1, 0))
             y = self.expr(t, max(depth - 1, 0))
+            t2 = t
             if is_int(t):
-                # Every lane compares two operator results (`(a - b) < (c - d)`)
-                # signed even when they are unsigned (see README); typed operands
-                # are compared by their type.
-                x, y = self.cmp_operand(x, t), self.cmp_operand(y, t)
+                # an operator result (`(a - b) < (c - d)`) has the common type
+                # of its operands; one side may be of another integer type
+                x = self.typed(x)
+                if self.has("mixsign") and self.chance(0.3):
+                    t2 = r.choice(INT_TYPES)
+                    y = self.expr(t2, max(depth - 1, 0))
+                    if y.lit is not None:
+                        y = E(f"cast[{t2}]({y.a})", y.c, t2)
+                y = self.typed(y)
             op = r.choice(["<", "<=", ">", ">=", "==", "!="])
             if is_float(t):
                 c = f"((uint64_t)(({x.c}) {op} ({y.c})))"
+            elif t2 != t:
+                cast = "(int64_t)" if is_signed(common_type(t, t2)) else "(uint64_t)"
+                c = f"((uint64_t)({cast}({x.c}) {op} {cast}({y.c})))"
+                return E(f"({x.a} {op} {y.a})", c, "bool")
             elif is_signed(t):
                 c = f"((uint64_t)((int64_t)({x.c}) {op} (int64_t)({y.c})))"
             else:
                 c = f"((uint64_t)((uint64_t)({x.c}) {op} (uint64_t)({y.c})))"
             if self.has("chaincmp") and not is_float(t) and r.random() < 0.15:
-                z = self.cmp_operand(self.expr(t, max(depth - 1, 0)), t)
+                z = self.typed(self.expr(t, max(depth - 1, 0)))
                 op2 = r.choice(["<", "<=", ">", ">=", "==", "!="])
                 cast = "(int64_t)" if is_signed(t) else "(uint64_t)"
                 c = (f"((uint64_t)({cast}({x.c}) {op} {cast}({y.c}) && "
@@ -769,9 +820,13 @@ class Program:
         ct = CTYPE[t]
         cur = f"(uint64_t)({tc})"
         if op in ("/", "%"):
-            d = self.int_expr(t, ed - 1)
+            t2 = t
+            if self.has("mixsign") and self.chance(0.3):
+                t2 = r.choice(INT_TYPES)     # done in the common type of t, t2
+                s = is_signed(common_type(t, t2))
+            d = self.int_expr(t2, ed - 1)
             m = r.choice([3, 7, 127])
-            ea = f"(({d.a}) & {self.lit_txt(t, m)}) + {self.lit_txt(t, 2)}"
+            ea = f"cast[{t2}](({d.a}) & {self.lit_txt(t2, m)}) + {self.lit_txt(t2, 2)}"
             ec = f"((({d.c}) & {m}ULL) + 2ULL)"
             if s:
                 c = f"{tc} = ({ct})((int64_t)({cur}) {op} (int64_t)({ec}));"

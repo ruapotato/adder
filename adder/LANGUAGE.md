@@ -229,11 +229,95 @@ return values, the 6 argument registers for parameters. Sub-8-byte
 loads/stores use the sized form (`movb`/`movw`/`movl`); reads
 zero-extend or sign-extend per the type's signedness.
 
-Signedness drives the codegen for `<`, `<=`, `>`, `>=`, `>>`, `/`,
-`//`, and `%`. If either operand is `uint*`, the codegen emits the
-unsigned variant (`setb`/`setbe`/`seta`/`setae`, `shrq`, `divq`); if
-both are signed, the signed variant (`setl`/`setle`/`setg`/`setge`,
-`sarq`, `idivq`). Equality (`==` / `!=`) is sign-agnostic.
+### Signedness of operations
+
+Adder follows C's *usual arithmetic conversions* for the signedness of
+a result, adjusted for its explicit widths. Every integer value is a
+64-bit word (a load sign- or zero-extends by the declared type; a store
+or `cast[T]` truncates); arithmetic is done on those words and wraps at
+64 bits. What the type of an expression decides is whether
+`<` `<=` `>` `>=`, `>>`, `/` `//` `%` (and `/=` `%=` `>>=`) and an
+integer -> float conversion are **signed** or **unsigned**.
+`==`, `!=`, `+`, `-`, `*`, `&`, `|`, `^`, `<<` give the same bits
+either way.
+
+The type of an integer expression:
+
+| Expression | Type |
+|---|---|
+| variable, field, element, call, `cast[T](x)`, `p[0]` / `*p` | its declared type |
+| `bool`, `char` | 1-byte unsigned |
+| a `Ptr[T]` (and an array, which stands for its address), `p + n`, `&x` | 8-byte unsigned |
+| integer literal (`5`, `-1`, `0xFF`, `'a'`) | *untyped*: it takes the type of the other operand |
+| `-x`, `~x` | the type of `x` (as in C) |
+| `x << n`, `x >> n` | the type of `x`; the type of `n` does not matter |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a // b`, `a % b`, `a & b`, `a \| b`, `a ^ b` | the **common type** of `a` and `b` (below) |
+| `a if c else b` | the common type of `a` and `b` |
+| `a < b`, `a == b`, `a and b`, `not a` | `bool` |
+
+The **common type** of two integer types:
+
+* both signed, or both unsigned: the wider one;
+* one signed and one unsigned: the signed one if it is **wider** than the
+  unsigned one, else the unsigned one (C's rule: a wider signed type can
+  hold every value of the narrower unsigned one).
+
+| | `uint8` | `uint16` | `uint32` | `uint64` |
+|---|---|---|---|---|
+| `int8`  | `uint8` | `uint16` | `uint32` | `uint64` |
+| `int16` | `int16` | `uint16` | `uint32` | `uint64` |
+| `int32` | `int32` | `int32`  | `uint32` | `uint64` |
+| `int64` | `int64` | `int64`  | `int64`  | `uint64` |
+
+An untyped literal takes the type of the other operand; an expression of
+literals only (`-7 / 2`, `1 << 40`) is `int64`, like C's `int`; a literal
+of 2^63 or more is `uint64`.
+
+The operations then are:
+
+* `a < b`, `a <= b`, `a > b`, `a >= b`: signed if the common type of
+  `a` and `b` is signed, else unsigned. In a chained comparison
+  `a < b < c` each link (`a < b`, `b < c`) is decided on its own pair.
+* `a / b`, `a // b`, `a % b`: likewise in the common type. Division
+  truncates toward zero; `%` takes the sign of the dividend.
+* `a >> n`: arithmetic (sign-filling) if `a`'s type is signed, else
+  logical.
+* `t /= v`, `t %= v`, `t >>= n` are `t = t / v`, `t = t % v`,
+  `t = t >> n`: the common type of `t` and `v`, the type of `t`.
+* `cast[float64](x)` (or an integer operand of a float operation):
+  unsigned if `x`'s type is unsigned.
+
+```python
+a: int32 = 7
+b: int32 = 2
+(-a) >> 1          # -4: -a is an int32, so the shift is arithmetic
+(-a) / (-b)        # 3: a signed divide
+u1: uint32 = 1
+u2: uint32 = 2
+(u1 - u2) < 4      # False: uint32 - uint32 is uint32, compared unsigned
+                   # (u1 - u2 is the word 2^64 - 1)
+l: int64 = -5
+w: uint32 = 3
+l < w              # True: int64 is wider than uint32, so signed
+i: int32 = -6
+i / w              # unsigned: int32 is not wider than uint32 (as in C)
+```
+
+Where this differs from C, on purpose:
+
+* **No integer promotion.** C first turns `int8`/`uint8`/`int16`/`uint16`
+  (and `char`, `bool`) into `int`; Adder keeps the declared type. So
+  `u8a - u8b < 0` is an unsigned comparison (always false) in Adder and a
+  signed one in C; `int8 + uint8` is `uint8`. Write
+  `cast[int32](u8a) - cast[int32](u8b)` for C's result.
+* **No conversion to the common width.** C converts both operands to the
+  common type before it computes, so `-1 == 0xFFFFFFFF` is true for an
+  `int32` and a `uint32` in C. Adder compares the 64-bit words
+  (`0xFFFF_FFFF_FFFF_FFFF` and `0x0000_0000_FFFF_FFFF`), which differ, and
+  `int32 / uint32` divides the 64-bit words. The ordering of `<` is the
+  same as C's for every pair of values; cast an operand to say which width
+  you mean.
+* Integer literals have no type of their own (C's are `int`).
 
 ### Compound Types
 
@@ -386,13 +470,13 @@ read-modify-write at codegen time:
 | `+=`     | add              |
 | `-=`     | subtract         |
 | `*=`     | multiply         |
-| `/=`     | divide (signed)  |
-| `%=`     | modulo (signed)  |
+| `/=`     | divide           |
+| `%=`     | modulo           |
 | `&=`     | bitwise AND      |
 | `\|=`    | bitwise OR       |
 | `^=`     | bitwise XOR      |
 | `<<=`    | left shift       |
-| `>>=`    | arithmetic right shift |
+| `>>=`    | right shift      |
 
 They work on `Identifier`, `MemberExpr` (struct-field), and `IndexExpr`
 (array/pointer-index) targets. For non-identifier targets the address is
@@ -420,8 +504,10 @@ arr[2] = 3
 arr[2] *= 7         # arr[2] = 21
 ```
 
-Note: `/=`, `%=`, and `>>=` honour the operand / target's signedness:
-signed types get `idivq` / `sarq`, unsigned types get `divq` / `shrq`.
+Note: `/=` and `%=` are signed or unsigned by the common type of the
+target and the value, `>>=` by the target's type ("Signedness of
+operations" above): `idivq` / `sarq` when signed, `divq` / `shrq` when
+unsigned.
 Works uniformly on simple-identifier targets and on complex
 (`arr[i]`, `obj.field`) targets.
 
@@ -1419,7 +1505,8 @@ hi: int32 = max(x, y)   # larger of x, y
 
 Lowered to `cmpq %rcx, %rax` + `cmovg/cmovl %rcx, %rax` — one compare
 and one conditional move. No branch, no call, no heap. Works for any
-integer type; uses signed comparison (same default as `<`/`>`).
+integer type; signed or unsigned as `a < b` is (the common type of the
+operands, "Signedness of operations").
 
 These are only intercepted when `min`/`max` are NOT shadowed by a
 user-defined function or local variable — existing code that defines its
@@ -1487,7 +1574,7 @@ safe: int32 = clamp(raw_val, 0, 255)   # ensure 0 ≤ safe ≤ 255
 
 Returns `lo` if `x < lo`, `hi` if `x > hi`, otherwise `x`. Equivalent
 to `min(max(x, lo), hi)` but computed in a single 6-instruction inline
-sequence using signed comparisons:
+sequence of comparisons (signed or unsigned as `<` would be):
 
 ```asm
 <eval hi> → push
@@ -1501,8 +1588,8 @@ cmpq %rcx, %rax    ; result vs hi
 cmovg %rcx, %rax   ; if result > hi: rax = hi
 ```
 
-No call, no branch, no heap. Works for any integer type; uses signed
-comparison (same convention as `<`/`>`).
+No call, no branch, no heap. Works for any integer type; signed or
+unsigned by the common type of `x`, `lo` and `hi`, as `<` is.
 
 Same shadowing rule as all other builtins: a user-defined `def clamp`
 takes precedence if it appears in the same compilation unit.

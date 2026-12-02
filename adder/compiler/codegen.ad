@@ -73,6 +73,7 @@ from compiler.parser import (
     nd_c,
     nd_d,
     nd_tvol,
+    nd_sgn,
     nd_num,
     nd_next,
     nd_line,
@@ -2160,6 +2161,10 @@ def type_signedness(tnode: uint32) -> uint32:
 def expr_signedness(node: uint32) -> uint32:
     if node == 0:
         return 0
+    # the signedness the prepass decided for this operand (ps_note_sgn)
+    an: uint32 = nd_sgn[node] & 3
+    if an != 0:
+        return an
     k: uint32 = nd_kind[node]
     if k == ND_CAST:
         return type_signedness(nd_a[node])
@@ -2308,6 +2313,9 @@ def div_use_signed(lnode: uint32, rnode: uint32) -> uint32:
 def shr_value_signedness(node: uint32) -> uint32:
     if node == 0:
         return 0
+    an: uint32 = nd_sgn[node] & 3
+    if an != 0:
+        return an
     if nd_kind[node] == ND_BINARY:
         bop: uint32 = nd_aux[node]
         if bop == BINOP_SHL or bop == BINOP_SHR:
@@ -8960,9 +8968,15 @@ def chain_is(node: uint32) -> uint32:
 # (0/1) lands in %rax. Mirrors codegen_x86._emit_compare_rax_rcx (cmpq %rcx,%rax;
 # setcc %al; movzbq %al,%rax) with the SAME signed/unsigned setcc selection the
 # standard ND_BINARY compare path uses (rel_setcc over the operand signedness).
-def emit_chain_cmp(left_node: uint32, op: uint32, right_node: uint32):
+# `link` is the link's own ND_BINARY node: its nd_sgn bits 2-3 (ps_note_sgn)
+# give the link's signedness, the common type of its two operands.
+def emit_chain_cmp(left_node: uint32, op: uint32, right_node: uint32, link: uint32):
     l_sgn: uint32 = expr_signedness(left_node)
     r_sgn: uint32 = expr_signedness(right_node)
+    lks: uint32 = (nd_sgn[link] >> 2) & 3
+    if lks != 0:
+        l_sgn = lks
+        r_sgn = lks
     emit_cmp_rcx_rax()
     if op == BINOP_EQ:
         emit_setcc_al(0x94)
@@ -9005,7 +9019,8 @@ def gen_chained_compare(node: uint32):
         spine[depth] = cur
         depth = depth + 1
         lf: uint32 = nd_a[cur]
-        if nd_kind[lf] == ND_BINARY and is_rel_binop(nd_aux[lf]) != 0:
+        # a parenthesised comparison is an operand, not a link (chain_is)
+        if nd_kind[lf] == ND_BINARY and is_rel_binop(nd_aux[lf]) != 0 and nd_num[lf] == 0:
             cur = lf
         else:
             break
@@ -9022,7 +9037,7 @@ def gen_chained_compare(node: uint32):
     emit_push_rax()
     gen_expr(expr0)
     emit_pop_rcx()
-    emit_chain_cmp(expr0, op0, expr1)
+    emit_chain_cmp(expr0, op0, expr1, s0)
     emit_test_rax_rax()
     false_fix[nfalse] = emit_jz_fwd()
     nfalse = nfalse + 1
@@ -9042,7 +9057,7 @@ def gen_chained_compare(node: uint32):
         emit_pop_rcx()
         emit_mov_rcx_rax()
         emit_mov_rdx_rcx()
-        emit_chain_cmp(left_j, op_j, right_j)
+        emit_chain_cmp(left_j, op_j, right_j, sj)
         emit_test_rax_rax()
         false_fix[nfalse] = emit_jz_fwd()
         nfalse = nfalse + 1
@@ -19347,6 +19362,160 @@ def ps_scaled(intnode: uint32, size: uint32, line: uint32) -> uint32:
     return m
 
 
+# ---------------------------------------------------------------------------
+# Signedness of operations (LANGUAGE.md "Signedness of operations"): C's usual
+# arithmetic conversions, on Adder's explicit widths and without C's integer
+# promotion.  The integer CLASS of an expression is 0 (not an integer, or not
+# known here), PS_LIT (an integer literal, or an expression of literals only:
+# it takes the other operand's type) or sgn | (bytes << 4), sgn 1 = unsigned,
+# 2 = signed:
+#   * a variable, field, element, call, cast or `*p` has its declared type;
+#     bool and char are 1-byte unsigned, a Ptr (or an array, which decays to
+#     its address) an 8-byte unsigned;
+#   * `-x` and `~x` have x's type; `x << n` and `x >> n` have x's type;
+#   * `a op b` (+ - * / // % & | ^) and `c ? a : b` have the COMMON type of the
+#     two: one class if both are the same sign (the wider); if they differ, the
+#     signed type if it is wider than the unsigned one, else the unsigned one;
+#   * a comparison, `and`, `or`, `not` is a bool.
+# `/ // % < <= > >=` use the common type of their operands, `>>` its left
+# operand's type, an int -> float conversion its operand's; a class that is
+# still PS_LIT (literals only) is signed, like C's int.  The decision is
+# recorded on the operand nodes (nd_sgn, bits 0-1) for the backends' own
+# signedness queries (expr_signedness, shr_value_signedness, ssa_expr_sgn,
+# ssa_shr_value_sgn) to return; for a chained comparison it is recorded on
+# each link node (bits 2-3), since a middle operand belongs to two links.
+# When an operand's class is not known here nothing is recorded and the
+# backend decides as before.
+# ---------------------------------------------------------------------------
+PS_LIT: uint32 = 3
+
+
+def ps_ity_of_type(t: uint32) -> uint32:
+    if t == 0:
+        return 0
+    k: uint32 = nd_kind[t]
+    if k == ND_VOLATILE_TYPE:
+        return ps_ity_of_type(nd_a[t])
+    if k == ND_PTR_TYPE or k == ND_ARRAY_TYPE or k == ND_FN_TYPE:
+        return 1 | (8 << 4)
+    if k != ND_TYPE:
+        return 0
+    if type_float_width(t) != 0:
+        return 0
+    sg: uint32 = type_signedness(t)
+    if sg == 0:
+        return 0
+    return sg | (prim_type_size(t) << 4)
+
+
+def ps_ity_common(a: uint32, b: uint32) -> uint32:
+    if a == 0 or b == 0:
+        return 0
+    if a == PS_LIT:
+        return b
+    if b == PS_LIT:
+        return a
+    sa: uint32 = a & 3
+    sb: uint32 = b & 3
+    wa: uint32 = a >> 4
+    wb: uint32 = b >> 4
+    if sa == sb:
+        if wa >= wb:
+            return a
+        return b
+    # mixed: the signed type when it is wider than the unsigned one
+    if sa == 2:
+        if wa > wb:
+            return a
+        return b
+    if wb > wa:
+        return b
+    return a
+
+
+def ps_ity(e: uint32) -> uint32:
+    if e == 0:
+        return 0
+    k: uint32 = nd_kind[e]
+    if k == ND_INT_LIT:
+        if nd_num[e] >= cast[uint64](0x8000000000000000):
+            return 1 | (8 << 4)               # does not fit an int64
+        return PS_LIT
+    if k == ND_CHAR_LIT or k == ND_BOOL_LIT:
+        return PS_LIT
+    if k == ND_SIZEOF:
+        return 1 | (8 << 4)
+    if k == ND_UNARY:
+        uop: uint32 = nd_aux[e]
+        if uop == UNOP_NEG or uop == UNOP_BIT_NOT:
+            return ps_ity(nd_a[e])
+        if uop == UNOP_NOT:
+            return 1 | (1 << 4)
+        if uop == UNOP_ADDR:
+            return 1 | (8 << 4)
+        return ps_ity_of_type(ps_expr_type(e))
+    if k == ND_BINARY:
+        op: uint32 = nd_aux[e]
+        if op == BINOP_SHL or op == BINOP_SHR:
+            return ps_ity(nd_a[e])
+        if op == BINOP_ADD or op == BINOP_SUB or op == BINOP_MUL or op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD or op == BINOP_BIT_AND or op == BINOP_BIT_OR or op == BINOP_BIT_XOR:
+            if ps_float_width(e) != 0:
+                return 0
+            pt: uint32 = ps_expr_type(e)
+            if pt != 0 and nd_kind[pt] == ND_PTR_TYPE:
+                return 1 | (8 << 4)           # `p + n`
+            return ps_ity_common(ps_ity(nd_a[e]), ps_ity(nd_b[e]))
+        if (op >= BINOP_EQ and op <= BINOP_GTE) or op == BINOP_AND or op == BINOP_OR:
+            return 1 | (1 << 4)
+        return 0
+    if k == ND_CONDITIONAL:
+        return ps_ity_common(ps_ity(nd_b[e]), ps_ity(nd_c[e]))
+    return ps_ity_of_type(ps_expr_type(e))
+
+
+# The signedness (1/2) an operation of integer class `c` is done with; 0 if
+# the class is not known.
+def ps_ity_sgn(c: uint32) -> uint32:
+    if c == 0:
+        return 0
+    if c == PS_LIT:
+        return 2
+    return c & 3
+
+
+def ps_note_ctx(e: uint32, sg: uint32):
+    if e != 0 and sg != 0:
+        nd_sgn[e] = (nd_sgn[e] & cast[uint32](0xFFFFFFFC)) | sg
+
+
+# Record the signedness of the operation `e` (a binary operator node) on its
+# operands, or on its links for a chained comparison.
+def ps_note_sgn(e: uint32):
+    op: uint32 = nd_aux[e]
+    if op == BINOP_SHR:
+        ps_note_ctx(nd_a[e], ps_ity_sgn(ps_ity(nd_a[e])))
+        return
+    rel: uint32 = 0
+    if op == BINOP_LT or op == BINOP_LTE or op == BINOP_GT or op == BINOP_GTE or op == BINOP_EQ or op == BINOP_NEQ:
+        rel = 1
+    if rel != 0 and chain_is(e) != 0:
+        # chained comparison: each link `x op y` in the common type of x, y
+        cur: uint32 = e
+        while chain_is(cur) != 0:
+            lk: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_b[nd_a[cur]]), ps_ity(nd_b[cur])))
+            nd_sgn[cur] = (nd_sgn[cur] & 3) | (lk << 2)
+            cur = nd_a[cur]
+        lk0: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_a[cur]), ps_ity(nd_b[cur])))
+        nd_sgn[cur] = (nd_sgn[cur] & 3) | (lk0 << 2)
+        return
+    if op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD or op == BINOP_LT or op == BINOP_LTE or op == BINOP_GT or op == BINOP_GTE:
+        if ps_float_width(nd_a[e]) != 0 or ps_float_width(nd_b[e]) != 0:
+            return
+        sg: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_a[e]), ps_ity(nd_b[e])))
+        ps_note_ctx(nd_a[e], sg)
+        ps_note_ctx(nd_b[e], sg)
+
+
 def ps_expr(e: uint32):
     if e == 0:
         return
@@ -19357,10 +19526,13 @@ def ps_expr(e: uint32):
             # a uint64 converted to or from a float (see fp_conv_u64)
             dfw0: uint32 = type_float_width(nd_a[e])
             sfw0: uint32 = ps_float_width(nd_b[e])
-            if dfw0 != 0 and sfw0 == 0 and ps_is_u64(ps_expr_type(nd_b[e])) != 0:
+            if dfw0 != 0 and sfw0 == 0 and (ps_is_u64(ps_expr_type(nd_b[e])) != 0 or ps_ity_sgn(ps_ity(nd_b[e])) == 1):
                 nd_num[e] = 1
             if dfw0 == 0 and sfw0 != 0 and ps_is_u64(nd_a[e]) != 0:
                 nd_num[e] = 1
+            if dfw0 != 0 and sfw0 == 0:
+                # an integer converted to a float: by its own type's sign
+                ps_note_ctx(nd_b[e], ps_ity_sgn(ps_ity(nd_b[e])))
         return
     if k == ND_CALL or k == ND_METHOD_CALL or k == ND_SLICE_NEW:
         if k != ND_SLICE_NEW:
@@ -19410,11 +19582,14 @@ def ps_expr(e: uint32):
             if ps_float_width(nd_b[e]) > bfw:
                 bfw = ps_float_width(nd_b[e])
             bop2: uint32 = nd_aux[e]
-            if bfw != 0 and (bop2 == BINOP_ADD or bop2 == BINOP_SUB or bop2 == BINOP_MUL or bop2 == BINOP_DIV or bop2 == BINOP_IDIV or (bop2 >= BINOP_EQ and bop2 <= BINOP_GTE)):
-                if ps_float_width(nd_a[e]) == 0 and ps_is_u64(ps_expr_type(nd_a[e])) != 0:
+            # (not a chained comparison: its left operand is a link)
+            if bfw != 0 and chain_is(e) == 0 and (bop2 == BINOP_ADD or bop2 == BINOP_SUB or bop2 == BINOP_MUL or bop2 == BINOP_DIV or bop2 == BINOP_IDIV or (bop2 >= BINOP_EQ and bop2 <= BINOP_GTE)):
+                if ps_float_width(nd_a[e]) == 0 and (ps_is_u64(ps_expr_type(nd_a[e])) != 0 or ps_ity_sgn(ps_ity(nd_a[e])) == 1):
                     nd_a[e] = ps_u64_to_float(nd_a[e], bfw)
-                if ps_float_width(nd_b[e]) == 0 and ps_is_u64(ps_expr_type(nd_b[e])) != 0:
+                if ps_float_width(nd_b[e]) == 0 and (ps_is_u64(ps_expr_type(nd_b[e])) != 0 or ps_ity_sgn(ps_ity(nd_b[e])) == 1):
                     nd_b[e] = ps_u64_to_float(nd_b[e], bfw)
+        if k == ND_BINARY:
+            ps_note_sgn(e)
         if k == ND_BINARY and (nd_aux[e] == BINOP_ADD or nd_aux[e] == BINOP_SUB):
             ls: uint32 = ps_ptr_scale(nd_a[e])
             rs: uint32 = ps_ptr_scale(nd_b[e])
@@ -19492,6 +19667,14 @@ def ps_stmt(s: uint32):
                     nd_aux[s] = AUGOP_NONE
                     nd_b[s] = ps_float_coerced(bn, at)
         aug: uint32 = nd_aux[s]
+        # `t /= v`, `t %= v` are done in the common type of t and v, `t >>= n`
+        # in t's type (LANGUAGE.md "Signedness of operations").
+        if (aug == AUGOP_DIV or aug == AUGOP_MOD) and ps_float_width(nd_a[s]) == 0 and ps_float_width(nd_b[s]) == 0:
+            asg: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_a[s]), ps_ity(nd_b[s])))
+            ps_note_ctx(nd_a[s], asg)
+            ps_note_ctx(nd_b[s], asg)
+        elif aug == AUGOP_SHR:
+            ps_note_ctx(nd_a[s], ps_ity_sgn(ps_ity(nd_a[s])))
         if (aug == AUGOP_ADD or aug == AUGOP_SUB) and nd_kind[nd_a[s]] == ND_IDENT:
             sc: uint32 = ps_ptr_scale(nd_a[s])
             if sc > 1:

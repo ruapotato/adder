@@ -3450,7 +3450,7 @@ class X86CodeGen:
                 # Signedness follows the FIELD type (see Percpu branch).
                 self._emit_arith_rax_rcx(
                     bin_op,
-                    signed=self._compound_target_signed(target),
+                    signed=self._aug_signed(bin_op, target, value),
                 )
                 self.emit("    popq %rcx")    # addr -> rcx
                 self.emit_store_sized(size, "%rcx", "%rax")
@@ -3500,7 +3500,7 @@ class X86CodeGen:
                 # Signedness follows the array ELEMENT type.
                 self._emit_arith_rax_rcx(
                     bin_op,
-                    signed=self._compound_target_signed(target),
+                    signed=self._aug_signed(bin_op, target, value),
                 )
                 self.emit("    popq %rcx")    # addr -> rcx
                 self.emit_store_sized(size, "%rcx", "%rax")
@@ -3977,7 +3977,7 @@ class X86CodeGen:
                 # fix-up for sub-8-byte int targets.
                 src_t = self.get_expr_type(inner)
                 if self._is_float_type(src_t) or self._is_float_type(cast_to):
-                    self._emit_fp_convert(src_t, cast_to)
+                    self._emit_fp_convert(self._conv_src_type(inner, src_t), cast_to)
                     if not self._is_float_type(cast_to):
                         self._emit_cast_widen_from_i64(cast_to)
                 else:
@@ -4837,6 +4837,16 @@ class X86CodeGen:
             return
         self.emit(f"    cvtt{sfx}2si %xmm0, %rax")
 
+    def _conv_src_type(self, expr: Expr, t: Optional[Type]) -> Optional[Type]:
+        """The source type an int -> float conversion of `expr` (static type
+        `t`) uses: an integer of unsigned class (LANGUAGE.md "Signedness of
+        operations") converts as a uint64 word, any other as before."""
+        if self._is_float_type(t):
+            return t
+        if self._ity_signed(self._ity(expr)) is False:
+            return Type("uint64")
+        return t
+
     def _is_uint64_type(self, t: Optional[Type]) -> bool:
         return (t is not None and not isinstance(
                     t, (PointerType, FunctionPointerType, ArrayType, PercpuType))
@@ -4870,11 +4880,11 @@ class X86CodeGen:
         # Right operand first (matches integer path), convert to float width,
         # spill its bits.
         self.gen_expr(right)
-        self._emit_operand_to_float(self.get_expr_type(right), width)
+        self._emit_operand_to_float(self._conv_src_type(right, self.get_expr_type(right)), width)
         self.emit("    pushq %rax")
         # Left operand, convert to float width.
         self.gen_expr(left)
-        self._emit_operand_to_float(self.get_expr_type(left), width)
+        self._emit_operand_to_float(self._conv_src_type(left, self.get_expr_type(left)), width)
         self.emit("    popq %rcx")
         # %rax = left bits, %rcx = right bits.
         self._emit_fp_binop(op, width)
@@ -4895,6 +4905,113 @@ class X86CodeGen:
             return False
         return None
 
+    # ---- Signedness of operations (LANGUAGE.md) ------------------------
+    # C's usual arithmetic conversions on Adder's explicit widths, without
+    # C's integer promotion.  The integer CLASS of an expression is None
+    # (not an integer, or not known), "L" (an integer literal, or literals
+    # only: it takes the other operand's type) or (signed, bytes):
+    #   * a variable, field, element, call, cast or `*p` has its declared
+    #     type; bool / char are 1-byte unsigned, a pointer (or an array)
+    #     8-byte unsigned;
+    #   * `-x`, `~x`, `x << n`, `x >> n` have x's type;
+    #   * `a op b` (+ - * / // % & | ^) and `a if c else b` have the COMMON
+    #     type: the wider if both have one sign; if the signs differ, the
+    #     signed type if it is wider than the unsigned one, else the
+    #     unsigned one;
+    #   * a comparison, `and`, `or`, `not` is a bool.
+    # `/ // % < <= > >=` use the common type of their operands, `>>` its
+    # left operand's, an int -> float conversion its operand's; "L" is
+    # signed (C's int).  Mirrors codegen.ad's ps_ity / ps_note_sgn.
+    _ITY_LIT = "L"
+
+    def _ity_of_type(self, t: Optional[Type]):
+        if t is None:
+            return None
+        if isinstance(t, PercpuType):
+            t = t.base_type
+        if isinstance(t, (PointerType, FunctionPointerType, ArrayType)):
+            return (False, 8)
+        name = getattr(t, "name", None)
+        if name in self._UNSIGNED_INT_NAMES:
+            return (False, self.get_type_size(t))
+        if name in self._SIGNED_INT_NAMES:
+            return (True, self.get_type_size(t))
+        return None
+
+    def _ity_common(self, a, b):
+        if a is None or b is None:
+            return None
+        if a == self._ITY_LIT:
+            return b
+        if b == self._ITY_LIT:
+            return a
+        if a[0] == b[0]:
+            return a if a[1] >= b[1] else b
+        sgn, uns = (a, b) if a[0] else (b, a)
+        return sgn if sgn[1] > uns[1] else uns
+
+    def _ity(self, expr: Expr):
+        if isinstance(expr, IntLiteral):
+            return (False, 8) if expr.value >= (1 << 63) else self._ITY_LIT
+        if isinstance(expr, (CharLiteral, BoolLiteral)):
+            return self._ITY_LIT
+        if isinstance(expr, SizeOfExpr):
+            return (False, 8)
+        if isinstance(expr, UnaryExpr):
+            if expr.op in (UnaryOp.NEG, UnaryOp.BIT_NOT):
+                return self._ity(expr.operand)
+            if expr.op is UnaryOp.NOT:
+                return (False, 1)
+            if expr.op is UnaryOp.ADDR:
+                return (False, 8)
+            return self._ity_of_type(self.get_expr_type(expr))
+        if isinstance(expr, BinaryExpr):
+            op = expr.op
+            if op in (BinOp.SHL, BinOp.SHR):
+                return self._ity(expr.left)
+            if op in (BinOp.ADD, BinOp.SUB, BinOp.MUL, BinOp.DIV, BinOp.IDIV,
+                      BinOp.MOD, BinOp.BIT_AND, BinOp.BIT_OR, BinOp.BIT_XOR):
+                if self._float_width(self.get_expr_type(expr)) is not None:
+                    return None
+                if isinstance(self._ptr_operand_type(expr), PointerType):
+                    return (False, 8)
+                return self._ity_common(self._ity(expr.left), self._ity(expr.right))
+            if op in self._RELATIONAL_OPS or op in (BinOp.AND, BinOp.OR):
+                return (False, 1)
+            return None
+        if isinstance(expr, ConditionalExpr):
+            return self._ity_common(self._ity(expr.then_expr), self._ity(expr.else_expr))
+        return self._ity_of_type(self.get_expr_type(expr))
+
+    def _ity_signed(self, c) -> Optional[bool]:
+        """Signed (True) / unsigned (False) operation for class c; None when
+        the class is not known (the caller's own rule applies)."""
+        if c is None:
+            return None
+        if c == self._ITY_LIT:
+            return True
+        return c[0]
+
+    def _op_signed(self, left: Expr, right: Expr) -> Optional[bool]:
+        """Signedness of `/ // % < <= > >=` on (left, right): their common
+        type's; None when it is not known here."""
+        if self._expr_is_float(left) or self._expr_is_float(right):
+            return None
+        return self._ity_signed(self._ity_common(self._ity(left), self._ity(right)))
+
+    def _aug_signed(self, bin_op: BinOp, target: Expr, value: Expr) -> Optional[bool]:
+        """`target op= value`: `/=`, `%=` in the common type of target and
+        value, `>>=` in target's type (as `target = target op value`)."""
+        if bin_op in (BinOp.DIV, BinOp.IDIV, BinOp.MOD):
+            s = self._op_signed(target, value)
+        elif bin_op is BinOp.SHR:
+            s = self._ity_signed(self._ity(target))
+        else:
+            s = None
+        if s is None:
+            return self._compound_target_signed(target)
+        return s
+
     def _rel_cc(self, signed_cc: str, left: Expr, right: Expr) -> str:
         """Pick the right setcc/jcc mnemonic for a relational compare.
 
@@ -4908,6 +5025,11 @@ class X86CodeGen:
         comparison to unsigned" semantics and is what we want for the
         common `if x < 0xFFFF...:` pattern over uint64.
         """
+        s = self._op_signed(left, right)
+        if s is not None:
+            if s:
+                return signed_cc
+            return {"l": "b", "le": "be", "g": "a", "ge": "ae"}[signed_cc]
         lt = self.get_expr_type(left)
         rt = self.get_expr_type(right)
         lu = self._is_unsigned_type(lt)
@@ -5068,6 +5190,9 @@ class X86CodeGen:
         `_is_unsigned_type(get_expr_type(...))`, so identifier/cast/member
         dividends are byte-identical.
         """
+        s = self._op_signed(left, right)
+        if s is not None:
+            return s
         lu = self._shr_value_unsigned(left)
         ru = self._shr_value_unsigned(right)
         if lu is True or ru is True:
@@ -5094,6 +5219,9 @@ class X86CodeGen:
         else signed if EITHER is signed (C usual-arithmetic-conversion),
         else unknown. Unknown defaults to logical (the long-standing
         unsigned-default this backend shipped)."""
+        s = self._ity_signed(self._ity(left))
+        if s is not None:
+            return s
         return self._shr_value_unsigned(left) is False
 
     def _shr_value_unsigned(self, expr: Expr) -> Optional[bool]:
@@ -5844,8 +5972,8 @@ class X86CodeGen:
             max(a,b): if a ≥ b return a, else return b
                         cmovl %rcx, %rax   — if a < b, replace rax with rcx(b)
 
-        Signedness defaults to signed (like the rest of our integer math).
-        Result lands in %rax.  No branch, no call, no heap.
+        Signed or unsigned like `a < b` (LANGUAGE.md "Signedness of
+        operations").  Result lands in %rax.  No branch, no call, no heap.
         """
         # Eval b first, push; eval a, pop rcx → rax=a, rcx=b
         self.gen_expr(b)
@@ -5853,12 +5981,14 @@ class X86CodeGen:
         self.gen_expr(a)
         self.emit("    popq %rcx")
         self.emit("    cmpq %rcx, %rax")   # a - b sets SF/OF/ZF
+        # Signed or unsigned as `a < b` is (the common type of a and b).
+        uns = self._op_signed(a, b) is False
         if which == "min":
             # If a > b (rax > rcx), take b (rcx)
-            self.emit("    cmovg %rcx, %rax")
+            self.emit("    cmova %rcx, %rax" if uns else "    cmovg %rcx, %rax")
         else:  # max
             # If a < b (rax < rcx), take b (rcx)
-            self.emit("    cmovl %rcx, %rax")
+            self.emit("    cmovb %rcx, %rax" if uns else "    cmovl %rcx, %rax")
 
     def _gen_abs_inline(self, x: Expr) -> None:
         """Inline abs(x) using negq + cmovl.
@@ -5940,10 +6070,12 @@ class X86CodeGen:
         self.gen_expr(x)                       # rax = x
         self.emit("    popq %rcx")             # rcx = lo
         self.emit("    cmpq %rcx, %rax")       # x vs lo
-        self.emit("    cmovl %rcx, %rax")      # if x < lo: rax = lo
+        uns = self._ity_signed(self._ity_common(
+            self._ity_common(self._ity(x), self._ity(lo)), self._ity(hi))) is False
+        self.emit("    cmovb %rcx, %rax" if uns else "    cmovl %rcx, %rax")      # if x < lo: rax = lo
         self.emit("    popq %rcx")             # rcx = hi
         self.emit("    cmpq %rcx, %rax")       # result vs hi
-        self.emit("    cmovg %rcx, %rax")      # if result > hi: rax = hi
+        self.emit("    cmova %rcx, %rax" if uns else "    cmovg %rcx, %rax")      # if result > hi: rax = hi
 
     def _normalize_call_args(self, call: CallExpr) -> list:
         """Resolve keyword arguments and fill omitted trailing arguments

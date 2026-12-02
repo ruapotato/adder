@@ -319,6 +319,14 @@ nd_c: Array[65536, uint32]
 nd_d: Array[65536, uint32]
 nd_next: Array[65536, uint32]      # sibling chain for variable-length lists
 nd_line: Array[65536, uint32]
+# Signedness annotations written by codegen.ad's prepass (ps_note_sgn), read
+# by every backend's signedness decisions (LANGUAGE.md, "Signedness of
+# operations"): bits 0-1 = the signedness (1 unsigned / 2 signed) an operand
+# of `/ % >> < <= > >=` (or of an int -> float conversion) is to be treated
+# with, the operation's common type; bits 2-3 = the signedness of the
+# comparison a chained-comparison link node does itself.  0 = not decided
+# (the backends' own resolution applies).
+nd_sgn: Array[65536, uint32]
 # p_llvm_lane: set by the host driver for --backend=llvm BEFORE parsing.  It
 # enables two parser behaviours that the hand-written x86 lane does not have,
 # so that lane (and its seed byte-identity gates) is untouched:
@@ -420,6 +428,7 @@ def node_new(kind: uint32) -> uint32:
     nd_next[id] = 0
     nd_line[id] = 0
     nd_tvol[id] = 0
+    nd_sgn[id] = 0
     return id
 
 

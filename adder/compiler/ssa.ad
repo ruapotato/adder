@@ -61,6 +61,7 @@ from compiler.parser import (
     nd_c,
     nd_d,
     nd_tvol,
+    nd_sgn,
     nd_next,
     ND_INT_LIT,
     ND_SIZEOF,
@@ -949,6 +950,11 @@ def ssa_member_struct_of(obj: uint32) -> uint32:
 def ssa_expr_sgn(node: uint32) -> uint32:
     if node == 0:
         return 0
+    # the signedness codegen.ad's prepass decided for this operand
+    # (ps_note_sgn: LANGUAGE.md "Signedness of operations")
+    an: uint32 = nd_sgn[node] & 3
+    if an != 0:
+        return an
     k: uint32 = nd_kind[node]
     if k == ND_CAST:
         # `cast[T](x)` : the CAST's declared signedness, mirroring codegen
@@ -1070,6 +1076,9 @@ def ssa_expr_sgn(node: uint32) -> uint32:
 def ssa_shr_value_sgn(node: uint32) -> uint32:
     if node == 0:
         return 0
+    an: uint32 = nd_sgn[node] & 3
+    if an != 0:
+        return an
     if nd_kind[node] == ND_BINARY:
         bop: uint32 = nd_aux[node]
         if bop == BINOP_SHL or bop == BINOP_SHR:
@@ -3706,7 +3715,13 @@ def ssa_build_cmp(op: uint32, la: uint32, rb: uint32, lnode: uint32, rnode: uint
     sv_a[v3] = la
     sv_b[v3] = rb
     sv_ast[v3] = node
-    sv_c[v3] = ssa_cmp_setcc(op, ssa_expr_sgn(lnode), ssa_expr_sgn(rnode))
+    ls: uint32 = ssa_expr_sgn(lnode)
+    rs: uint32 = ssa_expr_sgn(rnode)
+    lks: uint32 = (nd_sgn[node] >> 2) & 3      # a chain link's own signedness
+    if lks != 0:
+        ls = lks
+        rs = lks
+    sv_c[v3] = ssa_cmp_setcc(op, ls, rs)
     sv_type[v3] = SVT_I1
     bb_append(ssa_cur_bb, v3)
     return v3

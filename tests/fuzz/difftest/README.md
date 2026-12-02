@@ -72,23 +72,17 @@ deletes lines and blocks while the two lanes still disagree (or, with
 The generator keeps to the Adder value model (LANGUAGE.md,
 docs/cortex_m7.md): every integer is a 64-bit word, loads extend by the
 declared type, stores and casts truncate, arithmetic is 64-bit and wraps,
-`/ % >> < <= > >=` are signed only when both operands are signed. Divisors
+`/ % >> < <= > >=` are signed or unsigned by C's usual arithmetic
+conversions on Adder's widths (LANGUAGE.md "Signedness of operations":
+`-x`, `~x` and `x >> n` have x's type, `a op b` and `a if c else b` the
+common type of a and b; `gen.common_type`). Divisors
 are never 0 or -1 under a minimum, shift counts are 0..63, a float is
 clamped into range before it becomes an integer, every loop has a constant
 bound, and operands have no side effects (Adder evaluates a binary operator's
 right operand first). The C side computes the same thing on `uint64_t` words.
-
-It also steers around behaviour every lane shares but LANGUAGE.md does not
-state (these are questions for the language owner, not fuzzer findings):
-
-* the result of unary `-`/`~` and of a conditional expression has no
-  signedness: `-a >> 1` shifts logically and `(-a) / (-b)` divides unsigned
-  even for signed `a`, `b`; such results are wrapped in `cast[T]`;
-* two operator results are compared signed even when unsigned
-  (`(u1 - u2) < (u3 - u4)`); comparison operands are cast;
-* a function does not narrow its result to the declared type
-  (`-> uint16` returning 90000 gives 90000), and the seed re-extends a
-  signed narrow call result where it is cast wider; returns are cast;
+The `mixsign` feature mixes two integer types in `/ % >> < <= > >=` and
+`/= %=`; unary and conditional results and operator results are used
+unwrapped.
 
 Locals are not initialised (LANGUAGE.md, as in C), so the program clears a
 local array or class itself before it reads one.

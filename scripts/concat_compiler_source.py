@@ -118,6 +118,7 @@ HOST_BUFFER_OVERRIDES = {
         ("nd_next: Array[65536, uint32]", "nd_next: Array[4194304, uint32]"),
         ("nd_line: Array[65536, uint32]", "nd_line: Array[4194304, uint32]"),
         ("nd_tvol: Array[65536, uint32]", "nd_tvol: Array[4194304, uint32]"),
+        ("nd_sgn: Array[65536, uint32]", "nd_sgn: Array[4194304, uint32]"),
     ],
     "codegen.ad": [
         ("CODE_CAP: uint32 = 2097152", "CODE_CAP: uint32 = 16777216"),
