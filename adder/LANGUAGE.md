@@ -445,6 +445,27 @@ reads an indeterminate value. Give it an initialiser
 initialisers" below) or assign it before use. Globals are different:
 a global without an initialiser is in `.bss` and starts at zero.
 
+### Local array initialisers
+
+A local array may be initialised from a list, as in C:
+
+```python
+xs: Array[4, int32] = [10, 20, 30, 40]
+ys: Array[8, uint8] = [1, 2]          # ys[2..7] are 0
+m: Array[2, Array[3, int16]] = [[1, 2, 3], [4]]   # m[1][1], m[1][2] are 0
+```
+
+The listed elements are stored in order; when the list is shorter than
+the array, every element it leaves out is **zero**. A list with more
+elements than the array is a compile error. A nested list initialises an
+array of arrays. This happens every time the declaration runs (in a
+loop, each iteration). Elements are converted as an assignment converts
+them (`[1, 2]` for an `Array[2, float64]` stores 1.0 and 2.0). An
+array of classes, and a string for a local byte array, cannot be
+initialised this way (assign the elements). (A local float array is
+outside the LLVM lane's subset; the seed and the native backend take
+one.)
+
 ### One assignment per statement
 
 Each assignment statement has a single target. Tuple-unpacking

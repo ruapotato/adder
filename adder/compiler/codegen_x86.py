@@ -44,6 +44,7 @@ from .ast_nodes import (
     UnsafeStmt,
     Expr, Stmt,
     CallExpr, Identifier, StringLiteral, IntLiteral, CharLiteral, BoolLiteral,
+    ListLiteral,
     NoneLiteral, FloatLiteral,
     BinaryExpr, UnaryExpr, BinOp, UnaryOp,
     IndexExpr, MemberExpr, CastExpr, ContainerOfExpr,
@@ -2361,19 +2362,65 @@ class X86CodeGen:
         )
         self.gen_call(synth)
 
+    def _ai_check(self, t: ArrayType, lst: ListLiteral, name: str) -> bool:
+        """Check a local array's initialiser list against its type; True
+        when every element is given (else the rest is zeroed)."""
+        n = t.size
+        if len(lst.elements) > n:
+            raise CodeGenError(
+                f"x86: local array '{name}' has {n} elements; its initialiser "
+                f"lists {len(lst.elements)}")
+        full = len(lst.elements) == n
+        for el in lst.elements:
+            if isinstance(t.element_type, ArrayType):
+                if not isinstance(el, ListLiteral):
+                    raise CodeGenError(
+                        f"x86: local array '{name}': an element of an array "
+                        f"of arrays is initialised by a list")
+                full = self._ai_check(t.element_type, el, name) and full
+            elif isinstance(el, ListLiteral) or (
+                    getattr(t.element_type, "name", None) in self.structs):
+                raise CodeGenError(
+                    f"x86: local array '{name}': this element cannot be "
+                    f"initialised from a list")
+        return full
+
+    def _ai_stores(self, t: ArrayType, lst: ListLiteral, path: Expr) -> None:
+        for i, el in enumerate(lst.elements):
+            tgt = IndexExpr(path, IntLiteral(i))
+            if isinstance(t.element_type, ArrayType):
+                self._ai_stores(t.element_type, el, tgt)
+            else:
+                self.gen_assignment(tgt, el, None)
+
     def gen_stmt(self, stmt: Stmt) -> None:
         match stmt:
             case ExprStmt(expr=expr):
                 self.gen_expr(expr)
 
             case VarDecl(name=name, var_type=var_type, value=value):
+                if isinstance(var_type, ArrayType) and isinstance(value, ListLiteral):
+                    # `xs: Array[4, int32] = [10, 20]`: the listed elements are
+                    # stored, the rest zeroed, as in C (LANGUAGE.md); a nested
+                    # list initialises an array of arrays.  Mirrors codegen.ad's
+                    # ps_ai_decl.
+                    full = self._ai_check(var_type, value, name)
+                    var = self.ctx.alloc_local(
+                        name, self.get_type_size(var_type), var_type)
+                    if not full:
+                        self.emit(f"    leaq {var.offset}(%rbp), %rdi")
+                        self.emit(f"    movq ${self.get_type_size(var_type)}, %rcx")
+                        self.emit("    xorl %eax, %eax")
+                        self.emit("    rep stosb")
+                    self._ai_stores(var_type, value, Identifier(name))
+                    return
                 if isinstance(var_type, ArrayType) and value is not None:
                     # `buf: Array[8, uint8] = "hi"` stored the literal's
-                    # ADDRESS into the array's first 8 bytes; a list literal
-                    # was refused deeper down.  Refuse both, clearly.
+                    # ADDRESS into the array's first 8 bytes.  Refuse it,
+                    # clearly.
                     raise CodeGenError(
                         f"x86: local array '{name}' cannot have an initializer "
-                        f"(assign its elements)")
+                        f"other than a list (assign its elements)")
                 var = self.ctx.alloc_local(
                     name, self.get_type_size(var_type), var_type
                 )

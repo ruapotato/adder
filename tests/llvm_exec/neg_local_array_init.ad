@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 David Hamner
-# A local array with an initializer is refused.  The seed stored a string
+# A local array with a string initializer is refused.  The seed stored the
 # literal's ADDRESS into the array's first bytes, the native backend dropped
-# the initializer (string or list) silently; the LLVM lane already refused
-# it.  (LANGUAGE.md shows `xs: Array[4, int32] = [10, 20, 30, 40]` as valid;
-# no lane implements it.)
+# the initializer silently; the LLVM lane already refused it.  (A LIST
+# initializer is supported: array_init.ad.)
 # lanes: seed ad adopt llvm
 # expect-error: cannot have an initializer|reason=24|BAILED
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64

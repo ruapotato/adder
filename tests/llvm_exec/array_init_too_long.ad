@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A local array's initialiser list longer than the array is an error (in C
+# too); so is a nested list for a scalar element.
+# lanes: seed llvm thumb ad adopt
+# expect-error: initiali|reason=29
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+def main() -> int32:
+    xs: Array[3, int32] = [1, 2, 3, 4]
+    return xs[0]

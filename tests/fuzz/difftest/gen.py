@@ -73,6 +73,7 @@ ALL_FEATURES = [
     "ptrint",       # Ptr[T] <-> uint64 casts and indexing through the result
     "cabi",         # some functions are `extern "C" def` (LLVM lane; the seed refuses them)
     "mixsign",      # `/ % >> < <= > >=` (and /= %= >>=) on operands of two integer types
+    "arrinit",      # local arrays initialised from a list (`= [a, b]`; the rest is zero)
 ]
 
 # Feature sets that keep programs inside one lane's accepted subset.
@@ -1183,6 +1184,12 @@ class Program:
                     t = "int32"
                 n = r.randint(1, 6)
                 name = self.uid("la")
+                if self.has("arrinit") and r.random() < 0.4:
+                    els = [self.expr(t, 1) for _ in range(r.randint(1, n))]
+                    self.emit(ind, f"{name}: Array[{n}, {t}] = [{', '.join(e.a for e in els)}]",
+                              f"{CTYPE[t]} {name}[{n}] = {{{', '.join(f'({CTYPE[t]})({e.c})' for e in els)}}};")
+                    self.declare(Var(name, "arr", t, n))
+                    continue
                 self.emit(ind, f"{name}: Array[{n}, {t}]", f"{CTYPE[t]} {name}[{n}] = {{0}};")
                 self.declare(Var(name, "arr", t, n))
                 self.zero_local(ind, self.scopes[-1][-1])
@@ -1190,13 +1197,20 @@ class Program:
             t = self.pick_type(allow_float=False)
             n, m = r.randint(1, 3), r.randint(1, 4)
             name = self.uid("l2d")
-            self.emit(ind, f"{name}: Array[{n}, Array[{m}, {t}]]", f"{CTYPE[t]} {name}[{n}][{m}] = {{{{0}}}};")
             v = Var(name, "arr2", t, n)
             v.m = m
-            self.declare(v)
-            for i in range(n):
-                for j in range(m):
-                    self.emit(ind, f"{name}[{i}][{j}] = {self.zero_text(t)}", None)
+            if self.has("arrinit") and r.random() < 0.4:
+                rows = [[self.ilit_e(t) for _ in range(r.randint(1, m))] for _ in range(r.randint(1, n))]
+                ra = ", ".join("[" + ", ".join(e.a for e in row) + "]" for row in rows)
+                rc = ", ".join("{" + ", ".join(f"({CTYPE[t]})({e.c})" for e in row) + "}" for row in rows)
+                self.emit(ind, f"{name}: Array[{n}, Array[{m}, {t}]] = [{ra}]", f"{CTYPE[t]} {name}[{n}][{m}] = {{{rc}}};")
+                self.declare(v)
+            else:
+                self.emit(ind, f"{name}: Array[{n}, Array[{m}, {t}]]", f"{CTYPE[t]} {name}[{n}][{m}] = {{{{0}}}};")
+                self.declare(v)
+                for i in range(n):
+                    for j in range(m):
+                        self.emit(ind, f"{name}[{i}][{j}] = {self.zero_text(t)}", None)
         if self.structs and r.random() < 0.5:
             st = r.choice(self.structs)
             name = self.uid("ls")

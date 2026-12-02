@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Local array initialisers (LANGUAGE.md): `xs: Array[4, int32] = [10, 20, 30,
+# 40]` stores the listed elements; a shorter list zeroes the rest, as C does
+# (every time the declaration runs: `ys` below, in a loop); a nested list
+# initialises an array of arrays.  They were refused by every lane.
+# lanes: seed llvm thumb ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def sum4(p: Ptr[int32]) -> int64:
+    return cast[int64](p[0]) + cast[int64](p[1]) + cast[int64](p[2]) + cast[int64](p[3])
+
+def main() -> int32:
+    xs: Array[4, int32] = [10, 20, 30, 40]
+    pr(cast[uint64](xs[0] + xs[3]))
+    k: int32 = 0
+    while k < 3:
+        ys: Array[5, uint8] = [1, 2]
+        pr(cast[uint64](ys[1]) + cast[uint64](ys[4]))
+        ys[4] = 9
+        k = k + 1
+    zs: Array[4, int32] = [-1]
+    pr(cast[uint64](sum4(&zs[0])))
+    m: Array[2, Array[3, int16]] = [[1, 2, 3], [4]]
+    pr(cast[uint64](m[0][2] * 10 + m[1][0] + m[1][2]))
+    return 0

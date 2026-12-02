@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Local array initialisers (LANGUAGE.md): `xs: Array[4, int32] = [10, 20, 30,
+# 40]` stores the listed elements; a shorter list zeroes the rest, as C does
+# (every time the declaration runs: `ys` below, in a loop); a nested list
+# initialises an array of arrays.  They were refused by every lane.
+# A float array local is outside the LLVM lane's subset.
+# lanes: seed ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def main() -> int32:
+    fs: Array[3, float64] = [1.5, 2]
+    pr(cast[uint64](fs[0] + fs[1] + fs[2]))
+    gs: Array[4, float32] = [cast[float32](0.25), cast[float32](0.5), cast[float32](1.0), cast[float32](2.25)]
+    pr(cast[uint64]((gs[0] + gs[1] + gs[2] + gs[3]) * cast[float32](4.0)))
+    return 0

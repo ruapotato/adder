@@ -912,6 +912,8 @@ def cg_err_text() -> Ptr[char]:
         return "a local array cannot have an initializer (assign its elements)"
     if cg_err_reason == 27:
         return "--ropi: a global Ptr cannot be initialised with a string literal (its address is not known at link time); assign it in code"
+    if cg_err_reason == 29:
+        return "a local array's initialiser list has more elements than the array (or an element that cannot initialise it)"
     if cg_err_reason == 28:
         return "assignment to an undeclared name (declare it first: `name: T = value`)"
     if cg_err_reason == 25:
@@ -14573,9 +14575,10 @@ def gen_stmt(node: uint32):
         # decl with an initialiser stores it into the slot.
         tnode: uint32 = nd_a[node]
         if tnode != 0 and nd_kind[tnode] == ND_ARRAY_TYPE:
-            # Array slot already reserved; no initialiser store.  An
-            # initialiser (`xs: Array[4, int32] = [1, 2, 3, 4]`, `= "hi"`) is
-            # refused: it used to be dropped silently.
+            # Array slot already reserved; no initialiser store.  A list
+            # initialiser became element stores in the prepass (ps_ai_decl);
+            # any other one (`= "hi"`) is refused: it used to be dropped
+            # silently.
             if nd_b[node] != 0:
                 cg_fail(24, node)
                 return
@@ -19755,6 +19758,205 @@ def ps_expr(e: uint32):
     return
 
 
+# ---------------------------------------------------------------------------
+# Local array initialisers (LANGUAGE.md): `xs: Array[4, int32] = [10, 20]`
+# stores each listed element and zeroes the rest, as C does; a nested list
+# initialises an array of arrays; more elements than the array has is an
+# error (reason 29).  The declaration loses its initialiser and is followed
+# by the stores, built here once for every backend:
+#   _aipN: Ptr[uint8] = cast[Ptr[uint8]](&xs[0]...[0])   (only when some
+#   _aicN: uint64 = 0                                      element is left
+#   while _aicN < sizeof(xs): _aipN[_aicN] = 0; _aicN += 1 out: the zeroing)
+#   xs[0] = 10
+#   xs[1] = 20
+# ---------------------------------------------------------------------------
+
+# Check list `lst` against array type `t`: 1 if it fits (0 = too many
+# elements somewhere, or an element of a shape that cannot initialise).
+# `out_full` is cleared when some element is left out (the rest is zeroed).
+def ps_ai_check(t: uint32, lst: uint32, out_full: Ptr[uint32]) -> uint32:
+    if nd_kind[lst] != ND_LIST_LIT or nd_kind[t] != ND_ARRAY_TYPE:
+        return 0
+    n: uint64 = nd_num[t]
+    et: uint32 = nd_a[t]
+    cnt: uint64 = 0
+    el: uint32 = nd_a[lst]
+    while el != 0:
+        cnt = cnt + 1
+        if nd_kind[et] == ND_ARRAY_TYPE:
+            if ps_ai_check(et, el, out_full) == 0:
+                return 0
+        elif nd_kind[el] == ND_LIST_LIT or struct_lookup_by_node(et) != 0:
+            return 0
+        el = nd_next[el]
+    if cnt > n:
+        return 0
+    if cnt < n:
+        out_full[0] = 0
+    return 1
+
+
+def ps_ai_name(prefix: Ptr[uint8], id: uint32, out_len: Ptr[uint32]) -> uint32:
+    off: uint32 = strbuf_pos
+    i: uint32 = 0
+    while prefix[i] != 0:
+        strbuf_append(prefix[i])
+        i = i + 1
+    d: Array[12, uint8]
+    k: uint32 = 0
+    v: uint32 = id
+    if v == 0:
+        d[0] = 48
+        k = 1
+    while v != 0:
+        d[k] = cast[uint8](48 + v % 10)
+        v = v / 10
+        k = k + 1
+    while k > 0:
+        k = k - 1
+        strbuf_append(d[k])
+    out_len[0] = strbuf_pos - off
+    return off
+
+
+def ps_ai_ident(off: uint32, len_: uint32, line: uint32) -> uint32:
+    n: uint32 = node_new(ND_IDENT)
+    nd_name_off[n] = off
+    nd_name_len[n] = len_
+    nd_line[n] = line
+    return n
+
+
+def ps_ai_lit(v: uint64, line: uint32) -> uint32:
+    n: uint32 = node_new(ND_INT_LIT)
+    nd_num[n] = v
+    nd_line[n] = line
+    return n
+
+
+def ps_ai_index(base: uint32, i: uint32, line: uint32) -> uint32:
+    n: uint32 = node_new(ND_INDEX)
+    nd_a[n] = base
+    nd_b[n] = i
+    nd_line[n] = line
+    return n
+
+
+def ps_ai_assign(tgt: uint32, val: uint32, line: uint32) -> uint32:
+    n: uint32 = node_new(ND_ASSIGN)
+    nd_a[n] = tgt
+    nd_b[n] = val
+    nd_aux[n] = AUGOP_NONE
+    nd_line[n] = line
+    return n
+
+
+# A copy of the index path `path` (ND_IDENT, or ND_INDEX of a copy and a
+# literal) so that every store has nodes of its own.
+def ps_ai_copy_path(path: uint32) -> uint32:
+    if nd_kind[path] == ND_IDENT:
+        return ps_ai_ident(nd_name_off[path], nd_name_len[path], nd_line[path])
+    return ps_ai_index(ps_ai_copy_path(nd_a[path]), ps_ai_lit(nd_num[nd_b[path]], nd_line[path]), nd_line[path])
+
+
+# Append `path[i] = elem` for every element of `lst` (recursing into nested
+# lists) after statement `tail`; returns the new tail.
+def ps_ai_stores(t: uint32, lst: uint32, path: uint32, tail: uint32) -> uint32:
+    et: uint32 = nd_a[t]
+    i: uint64 = 0
+    el: uint32 = nd_a[lst]
+    cur: uint32 = tail
+    while el != 0:
+        nx: uint32 = nd_next[el]
+        nd_next[el] = 0
+        tgt: uint32 = ps_ai_index(ps_ai_copy_path(path), ps_ai_lit(i, nd_line[path]), nd_line[path])
+        if nd_kind[et] == ND_ARRAY_TYPE:
+            cur = ps_ai_stores(et, el, tgt, cur)
+        else:
+            st: uint32 = ps_ai_assign(tgt, el, nd_line[path])
+            nd_next[st] = nd_next[cur]
+            nd_next[cur] = st
+            cur = st
+        i = i + 1
+        el = nx
+    return cur
+
+
+# Rewrite the declaration `s` of a local array with a list initialiser.
+def ps_ai_decl(s: uint32):
+    t: uint32 = nd_a[s]
+    lst: uint32 = nd_b[s]
+    full: uint32 = 1
+    if ps_ai_check(t, lst, &full) == 0:
+        cg_fail(29, s)
+        return
+    nd_b[s] = 0
+    line: uint32 = nd_line[s]
+    tail: uint32 = s
+    if full == 0:
+        # zero the whole array first: a byte loop through a Ptr[uint8]
+        pl: uint32 = 0
+        po: uint32 = ps_ai_name("_aip", s, &pl)
+        cl: uint32 = 0
+        co: uint32 = ps_ai_name("_aic", s, &cl)
+        u8t: uint32 = node_new(ND_TYPE)
+        nd_aux[u8t] = 6
+        pt: uint32 = node_new(ND_PTR_TYPE)
+        nd_a[pt] = u8t
+        u64t: uint32 = node_new(ND_TYPE)
+        nd_aux[u64t] = 9
+        # &xs[0][0]... : the first scalar element
+        first: uint32 = ps_ai_ident(nd_name_off[s], nd_name_len[s], line)
+        et: uint32 = t
+        while nd_kind[et] == ND_ARRAY_TYPE:
+            first = ps_ai_index(first, ps_ai_lit(0, line), line)
+            et = nd_a[et]
+        adr: uint32 = node_new(ND_UNARY)
+        nd_aux[adr] = UNOP_ADDR
+        nd_a[adr] = first
+        nd_line[adr] = line
+        cst: uint32 = node_new(ND_CAST)
+        nd_a[cst] = pt
+        nd_b[cst] = adr
+        nd_line[cst] = line
+        dp: uint32 = node_new(ND_VAR_DECL)
+        nd_name_off[dp] = po
+        nd_name_len[dp] = pl
+        nd_a[dp] = pt
+        nd_b[dp] = cst
+        nd_line[dp] = line
+        dc: uint32 = node_new(ND_VAR_DECL)
+        nd_name_off[dc] = co
+        nd_name_len[dc] = cl
+        nd_a[dc] = u64t
+        nd_b[dc] = ps_ai_lit(0, line)
+        nd_line[dc] = line
+        cmpn: uint32 = node_new(ND_BINARY)
+        nd_aux[cmpn] = BINOP_LT
+        nd_a[cmpn] = ps_ai_ident(co, cl, line)
+        nd_b[cmpn] = ps_ai_lit(cast[uint64](type_size_of(t)), line)
+        nd_line[cmpn] = line
+        z: uint32 = ps_ai_assign(ps_ai_index(ps_ai_ident(po, pl, line), ps_ai_ident(co, cl, line), line), ps_ai_lit(0, line), line)
+        inc: uint32 = node_new(ND_BINARY)
+        nd_aux[inc] = BINOP_ADD
+        nd_a[inc] = ps_ai_ident(co, cl, line)
+        nd_b[inc] = ps_ai_lit(1, line)
+        nd_line[inc] = line
+        st2: uint32 = ps_ai_assign(ps_ai_ident(co, cl, line), inc, line)
+        nd_next[z] = st2
+        wl: uint32 = node_new(ND_WHILE)
+        nd_a[wl] = cmpn
+        nd_b[wl] = z
+        nd_line[wl] = line
+        nd_next[wl] = nd_next[s]
+        nd_next[dc] = wl
+        nd_next[dp] = dc
+        nd_next[s] = dp
+        tail = wl
+    path: uint32 = ps_ai_ident(nd_name_off[s], nd_name_len[s], line)
+    ps_ai_stores(t, lst, path, tail)
+
+
 def ps_chain(head: uint32):
     s: uint32 = head
     while s != 0:
@@ -19764,6 +19966,9 @@ def ps_chain(head: uint32):
 
 def ps_stmt(s: uint32):
     k: uint32 = nd_kind[s]
+    if k == ND_VAR_DECL and nd_a[s] != 0 and nd_kind[nd_a[s]] == ND_ARRAY_TYPE \
+            and nd_b[s] != 0 and nd_kind[nd_b[s]] == ND_LIST_LIT:
+        ps_ai_decl(s)                 # the stores follow; they are visited next
     if k == ND_VAR_DECL:
         ps_expr(nd_b[s])
         if nd_b[s] != 0 and nd_a[s] != 0:
