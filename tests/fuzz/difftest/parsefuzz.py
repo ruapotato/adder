@@ -11,6 +11,7 @@ answer with a diagnostic and a nonzero exit, or compile it -- never crash
 
   python3 tests/fuzz/difftest/parsefuzz.py --seed 1 --count 300 -j 4
   python3 tests/fuzz/difftest/parsefuzz.py --one 17     # keep the case
+  python3 tests/fuzz/difftest/parsefuzz.py --corpus tests --count 300   # mangle real code
 
 Compilers: host_ac native (`ad`), host_ac --backend=llvm for x86_64 and
 thumbv7em (`llvm`, `thumb`), and the seed (`seed`).
@@ -92,9 +93,15 @@ def classify(rc, err, timeout_rc="timeout"):
     return None
 
 
-def check(seed, workroot, keep):
+CORPUS = []
+
+
+def check(seed, workroot, keep, corpus=None):
     r = random.Random(seed * 7919 + 1)
-    src, _ = gen.Program(seed, gen.ALL_FEATURES, 0.5).render()
+    if corpus:
+        src = Path(corpus[seed % len(corpus)]).read_text(errors="replace")
+    else:
+        src, _ = gen.Program(seed, gen.ALL_FEATURES, 0.5).render()
     bad = mangle(src, r)
     d = workroot / f"m{seed}"
     d.mkdir(parents=True, exist_ok=True)
@@ -125,13 +132,16 @@ def main():
     ap.add_argument("--one", type=int)
     ap.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 3))
     ap.add_argument("--out", default=str(run.REPO / "build" / "parsefuzz"))
+    ap.add_argument("--corpus", help="mangle the .ad files under this directory instead of generated programs")
     args = ap.parse_args()
+    corpus = sorted(str(p) for p in Path(args.corpus).rglob("*.ad")) if args.corpus else None
     workroot = Path(args.out)
     workroot.mkdir(parents=True, exist_ok=True)
     seeds = [args.one] if args.one is not None else list(range(args.seed, args.seed + args.count))
     nfail = 0
     with ProcessPoolExecutor(max_workers=args.jobs) as ex:
-        for seed, fails in ex.map(check, seeds, [workroot] * len(seeds), [args.one is not None] * len(seeds)):
+        for seed, fails in ex.map(check, seeds, [workroot] * len(seeds), [args.one is not None] * len(seeds),
+                                  [corpus] * len(seeds)):
             if fails:
                 nfail += 1
                 print(f"FAIL m{seed}: " + "; ".join(f"{n}: {w}" for n, w in fails), flush=True)
