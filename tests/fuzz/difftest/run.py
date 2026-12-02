@@ -221,6 +221,12 @@ def check(seed, features, lanes, workroot, keep, size):
             res[ln] = R("crash", detail=f"harness exception: {e!r}")
     ref = res["c"]
     fails = []
+    if ref.kind == "runfail" and "timeout" in ref.detail:
+        # the program itself runs too long (calls nested in loops multiply):
+        # nothing to compare against
+        if not keep:
+            shutil.rmtree(d, ignore_errors=True)
+        return seed, [], {"c": ("skip", "")}
     if ref.kind != "ok":
         fails.append(("c", ref.kind + " " + ref.detail))
     for ln in lanes:
