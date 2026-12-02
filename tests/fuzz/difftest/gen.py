@@ -468,7 +468,9 @@ class Program:
             op = r.choice(["-", "~"])
             if self.chance(0.3):
                 return E(f"cast[{t}]({op}({e.a}))", f"((uint64_t)({CTYPE[t]})({op}({e.c})))", t)
-            return E(f"({op}({e.a}))", f"((uint64_t)({op}({e.c})))", t)
+            # (literals only stay untyped: e.lit is not None marks it)
+            return E(f"({op}({e.a}))", f"((uint64_t)({op}({e.c})))", t,
+                     lit=0 if e.lit is not None else None)
         if k < 0.74:
             # conversion from another integer type
             st = r.choice(INT_TYPES)
@@ -566,12 +568,14 @@ class Program:
                 c = f"((uint64_t)((int64_t)({x.c}) >> ({yc})))"
             else:
                 c = f"((uint64_t)({x.c}) >> ({yc}))"
-            return E(f"({x.a} {op} {ya})", c, t)
+            # a shift has its left operand's type: literals only stay untyped
+            return E(f"({x.a} {op} {ya})", c, t, lit=0 if x.lit is not None else None)
         y = self.operand(t, depth)
         if x.lit is not None and y.lit is not None:
             y = self.typed(y)
         c = f"((uint64_t)({x.c}) {op} (uint64_t)({y.c}))"
-        return E(f"({x.a} {op} {y.a})", c, t)
+        return E(f"({x.a} {op} {y.a})", c, t,
+                 lit=0 if x.lit is not None and y.lit is not None else None)
 
     def mixed_binop(self, t, op, depth):
         """`x op y` with x of type t and y of another integer type: done in
@@ -579,6 +583,8 @@ class Program:
         r = self.r
         t2 = r.choice(INT_TYPES)
         x = self.typed(self.int_expr(t, depth - 1))
+        if x.lit is not None or t == "int64":
+            x = E(f"cast[{t}]({x.a})", x.c, t)
         y = self.int_expr(t2, depth - 1)
         if op == ">>":
             ya, yc = f"(({y.a}) & {self.lit_txt(t2, 63)})", f"(({y.c}) & 63ULL)"
@@ -590,7 +596,7 @@ class Program:
         m = r.choice([1, 3, 7, 127])
         off = r.choice([1, 2, 3])
         ya = f"cast[{t2}]((({y.a}) & {self.lit_txt(t2, m)}) + {self.lit_txt(t2, off)})"
-        yc = f"((({y.c}) & {m}ULL) + {off}ULL)"
+        yc = f"((uint64_t)({CTYPE[t2]})((({y.c}) & {m}ULL) + {off}ULL))"
         cop = "%" if op == "%" else "/"
         if is_signed(common_type(t, t2)):
             c = f"((uint64_t)((int64_t)({x.c}) {cop} (int64_t)({yc})))"
@@ -678,8 +684,12 @@ class Program:
                 if self.has("mixsign") and self.chance(0.3):
                     t2 = r.choice(INT_TYPES)
                     y = self.expr(t2, max(depth - 1, 0))
-                    if y.lit is not None:
+                    # an int64 expression may be of literals only (untyped:
+                    # it would take the other operand's type): pin both
+                    if y.lit is not None or t2 == "int64":
                         y = E(f"cast[{t2}]({y.a})", y.c, t2)
+                    if x.lit is not None or t == "int64":
+                        x = E(f"cast[{t}]({x.a})", x.c, t)
                 y = self.typed(y)
             op = r.choice(["<", "<=", ">", ">=", "==", "!="])
             if is_float(t):
