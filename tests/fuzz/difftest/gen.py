@@ -69,13 +69,16 @@ ALL_FEATURES = [
     "u64float",     # uint64 <-> float conversions of values >= 2^63
     "arr2d",        # two-dimensional integer arrays, global and local
     "ptrint",       # Ptr[T] <-> uint64 casts and indexing through the result
+    "cabi",         # some functions are `extern "C" def` (LLVM lane; the seed refuses them)
 ]
 
 # Feature sets that keep programs inside one lane's accepted subset.
 PROFILES = {
-    "all": [],
+    "all": ["cabi"],
     # the LLVM lane (and so thumbv7em, which has no fallback backend)
-    "llvm": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr"],
+    "llvm": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr", "cabi"],
+    # extern "C" functions; the seed lane refuses the whole program
+    "cabi": ["ternary", "forrange", "f32global", "localfarr", "ptrfloat", "forarr"],
     # (kept for old command lines: the seed's uint64 <-> float limit is fixed)
     "seed": [],
     "native": ["ternary", "f32global", "localfarr", "ptrfloat", "forarr",
@@ -525,7 +528,7 @@ class Program:
             dc = f"((({d.c}) & {m}ULL) + {off}ULL)"
             if s and r.random() < 0.3:
                 off2 = r.choice([2, 3])
-                da = f"-((({d.a}) & {self.lit_txt(t, m)}) + {self.lit_txt(t, off2)})"
+                da = f"cast[{t}](-((({d.a}) & {self.lit_txt(t, m)}) + {self.lit_txt(t, off2)}))"
                 dc = f"(-((({d.c}) & {m}ULL) + {off2}ULL))"
             cop = "%" if op == "%" else "/"
             if s:
@@ -1068,7 +1071,8 @@ class Program:
                 pa.append(f"{pn}: {pt}")
                 pc.append(f"{CTYPE[pt]} {pn}")
                 scope.append(Var(pn, "scalar", pt))
-        self.ad.append(f"def {name}({', '.join(pa)}) -> {ret}:")
+        cabi = 'extern "C" ' if self.has("cabi") and r.random() < 0.3 else ""
+        self.ad.append(f"{cabi}def {name}({', '.join(pa)}) -> {ret}:")
         self.cc.append(f"static {CTYPE[ret]} {name}({', '.join(pc) or 'void'}) {{")
         self.scopes = [scope]
         self.local_aggregates(1)
