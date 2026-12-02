@@ -1169,6 +1169,40 @@ class X86CodeGen:
             _walk_fields(cls)
             return offset
 
+        def first_field_align(cls_name: str) -> Optional[int]:
+            """Natural alignment of `cls_name`'s first flattened field
+            (bases first, depth-first), None if it has no field."""
+            c = classes.get(cls_name)
+            if c is None:
+                return None
+            for b in c.bases:
+                a = first_field_align(b)
+                if a is not None:
+                    return a
+            if c.fields:
+                return self.natural_align(c.fields[0].field_type)
+            return None
+
+        def align_to_first_field(cls_name: str, off: int) -> int:
+            a = first_field_align(cls_name)
+            if a is None:
+                return off
+            return (off + a - 1) & ~(a - 1)
+
+        def fields_end_from(cls_name: str, off: int) -> int:
+            """Offset past `cls_name`'s flattened fields when laid out
+            from absolute offset `off`, as layout_struct places them."""
+            c = classes.get(cls_name)
+            if c is None:
+                return off
+            for b in c.bases:
+                off = fields_end_from(b, off)
+            for f in c.fields:
+                align = self.natural_align(f.field_type)
+                off = (off + align - 1) & ~(align - 1)
+                off += self.get_type_size(f.field_type)
+            return off
+
         # Topological-ish walk: resolving a class's methods requires
         # its bases' tables to be ready. Recurse and memoise.
         def resolve(name: str) -> dict[str, tuple[str, FunctionDef, int]]:
@@ -1183,19 +1217,23 @@ class X86CodeGen:
             table: dict[str, tuple[str, FunctionDef, int]] = {}
             running_offset = 0
             for base in cls.bases:
-                # Bases listed left-to-right; later bases shadow
-                # earlier ones (Python MRO semantics flattened). Each
-                # base's inherited methods get their existing
-                # receiver_offset bumped by the running offset of this
-                # base within `cls`.
+                # Bases listed left-to-right; the LEFTMOST base providing
+                # a method wins (LANGUAGE.md; the native backend's
+                # method_owner) -- this loop used to let later bases
+                # shadow earlier ones.  Each base's inherited methods get
+                # their receiver_offset bumped by where the base's fields
+                # BEGIN within `cls`: layout_struct aligns the base's first
+                # field, so that is the running end ALIGNED, not the
+                # running end itself (`class C(A, B)` with A = {int32} and
+                # B = {int64, ...} put B's methods' self 4 bytes early).
                 base_table = resolve(base)
+                start = align_to_first_field(base, running_offset)
                 for mname, (mowner, mdef, moff) in base_table.items():
-                    table[mname] = (mowner, mdef, running_offset + moff)
-                # Advance by base's actual flattened-field span (not
-                # the .bss-padded total_size — that would push the
-                # next base past where layout_struct actually placed
-                # its fields).
-                running_offset += end_of_fields(base)
+                    if mname not in table:
+                        table[mname] = (mowner, mdef, start + moff)
+                # Advance past the base's flattened fields as laid out
+                # from here (not the .bss-padded total_size).
+                running_offset = fields_end_from(base, running_offset)
             # Class's own methods override inherited ones (first-match
             # wins from the perspective of the resolved table the
             # CHILD exposes). The class's own methods always sit at
@@ -6344,10 +6382,12 @@ class X86CodeGen:
         else:
             receiver = _UnaryExpr(UnaryOp.ADDR, mc.obj, span)
         if receiver_offset != 0:
-            # Pointer arithmetic in Adder is un-scaled (byte
-            # arithmetic) — just add the byte offset.
+            # A byte offset: go through uint64, because `Ptr[C] + n` is
+            # element-scaled (a `self.base_method()` inside a method, whose
+            # receiver is the Ptr[C] `self`, moved n * sizeof(C) bytes).
             receiver = _BinaryExpr(
-                BinOp.ADD, receiver, _IntLiteral(receiver_offset, span), span
+                BinOp.ADD, _CastExpr(Type("uint64", span), receiver, span),
+                _IntLiteral(receiver_offset, span), span
             )
             # Carry the pointer type through the cast so any further
             # type inference on the receiver still works.

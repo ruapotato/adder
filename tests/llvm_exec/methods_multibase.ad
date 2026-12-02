@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Methods inherited from the second base of a class: the receiver is moved
+# to where that base's fields begin in the derived layout, which is the end
+# of the earlier bases ALIGNED to the base's first field (both compilers
+# used the unaligned end, 4 bytes short here), and the seed added that
+# offset to a Ptr[C] `self` as a pointer, scaled by sizeof(C).  When two
+# bases have a method of the same name the leftmost base's wins
+# (LANGUAGE.md); the seed took the rightmost.  (Method calls are outside the
+# LLVM lane.)
+# lanes: seed ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+class A:
+    a: int32
+    def geta(self) -> int32:
+        return self.a
+    def seta(self, v: int32):
+        self.a = v
+    def who(self) -> int64:
+        return 1
+
+class B:
+    b: int64
+    c: int8
+    def getb(self) -> int64:
+        return self.b + cast[int64](self.c)
+    def bump(self, k: int64) -> int64:
+        self.b = self.b + k
+        return self.b
+    def who(self) -> int64:
+        return 2
+
+class C(A, B):
+    d: uint16
+    def getd(self) -> int64:
+        return cast[int64](self.d) + self.getb()
+
+gc: C
+
+def main() -> int32:
+    x: C
+    x.a = 3
+    x.b = 100
+    x.c = -2
+    x.d = 7
+    pr(cast[uint64](x.geta()))
+    pr(cast[uint64](x.getb()))
+    pr(cast[uint64](x.getd()))
+    x.seta(-9)
+    pr(cast[uint64](x.a))
+    pr(cast[uint64](x.bump(5)))
+    pr(cast[uint64](x.b))
+    p: Ptr[C] = &gc
+    p[0].b = 40
+    pr(cast[uint64](p[0].bump(2)))
+    pr(cast[uint64](gc.b))
+    pr(cast[uint64](x.who()))
+    return 0

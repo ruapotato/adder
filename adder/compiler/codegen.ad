@@ -11741,11 +11741,53 @@ def receiver_offset_for(cls: uint32, m_off: uint32, m_len: uint32) -> uint32:
         bc: uint32 = class_lookup_decl(nd_name_off[b], nd_name_len[b])
         if bc != 0:
             if method_owner(bc, m_off, m_len) != 0:
+                # the base's fields begin at the running end ALIGNED to its
+                # first field (layout_struct aligns every field): `class
+                # C(A, B)`, A = {int32}, B = {int64, ...} put B's self 4
+                # bytes early
                 inner: uint32 = receiver_offset_for(bc, m_off, m_len)
+                fa: uint32 = class_first_field_align(bc)
+                if fa != 0:
+                    running = (running + fa - 1) & cast[uint32](0 - fa)
                 return running + inner
-            running = running + class_end_of_fields(bc)
+            running = class_fields_end_from(bc, running)
         b = nd_next[b]
     return 0xFFFFFFFF
+
+
+# Natural alignment of `cls`'s first flattened field (bases first), 0 if none.
+def class_first_field_align(cls: uint32) -> uint32:
+    b: uint32 = nd_c[cls]
+    while b != 0:
+        bc: uint32 = class_lookup_decl(nd_name_off[b], nd_name_len[b])
+        if bc != 0:
+            a: uint32 = class_first_field_align(bc)
+            if a != 0:
+                return a
+        b = nd_next[b]
+    f: uint32 = nd_a[cls]
+    if f != 0:
+        return natural_align(nd_a[f])
+    return 0
+
+
+# Offset past `cls`'s flattened fields laid out from absolute offset `off`.
+def class_fields_end_from(cls: uint32, off0: uint32) -> uint32:
+    off: uint32 = off0
+    b: uint32 = nd_c[cls]
+    while b != 0:
+        bc: uint32 = class_lookup_decl(nd_name_off[b], nd_name_len[b])
+        if bc != 0:
+            off = class_fields_end_from(bc, off)
+        b = nd_next[b]
+    f: uint32 = nd_a[cls]
+    while f != 0:
+        tnode: uint32 = nd_a[f]
+        align: uint32 = natural_align(tnode)
+        off = (off + align - 1) & cast[uint32](0 - align)
+        off = off + type_size_of(tnode)
+        f = nd_next[f]
+    return off
 
 
 # -----------------------------------------------------------------------
