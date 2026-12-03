@@ -201,6 +201,11 @@ and friends to assert a source-tree invariant, and those trees do not exist in
 this repository. Parts A–D — the actual codegen assertions — pass. It has been
 left failing rather than trimmed, so the discrepancy stays visible.
 
+`scripts/test_host_ac_diag_lines.sh` checks that `host_ac`'s lex, parse and
+code-generation failures name the file and its own line, `(FILE:LINE)`, after
+the line of the merged import closure (`line=N`), which is all they gave
+before.
+
 `scripts/test_llvm_exec.sh` runs the execution regressions in `tests/llvm_exec/`
 on the seed, the native backend, the LLVM lane for x86_64 and for thumbv7em
 (under `qemu-arm`), each against an `.expected` output.

@@ -140,6 +140,25 @@ drv_order_buf: Array[131072, uint8] # NUL-terminated paths, append order
 drv_order_pos: uint32 = 0
 drv_order_count: uint32 = 0
 
+# Where each file's lines are in the merged stream, so that a diagnostic
+# (which the lexer, parser and code generator give as a line of the MERGED
+# source: imported modules first) can also name the file and its own line.
+# drv_nl counts the newlines put into drv_src; drv_file_line0[i] is the
+# merged line on which file i (append order) begins, 0 if it was not read.
+# The import lines the merge drops are recorded as (file, original line),
+# in order, so that the mapping back is exact even for an import that is
+# not at the top of its file.
+drv_nl: uint32 = 0
+drv_file_line0: Array[512, uint32]
+DRV_DROP_MAX: uint32 = 16384
+drv_drop_fi: Array[16384, uint32]
+drv_drop_ln: Array[16384, uint32]
+drv_drop_n: uint32 = 0
+drv_drop_full: uint32 = 0           # more drops than recorded: the mapping is approximate
+drv_cur_fi: uint32 = 0
+drv_scan_i: uint32 = 0              # drv_file offset up to which newlines are counted ...
+drv_scan_ln: uint32 = 1             # ... and the line number there
+
 # Closure-wide EXPORTED name set: NUL-terminated names back-to-back. A name
 # here is never mangled even with a leading `_`.
 DRV_EXP_CAP: uint32 = 262144
@@ -812,11 +831,57 @@ def drv_merge_ordered():
             drv_cand[cp] = drv_order_buf[off + cp]
             cp = cp + 1
         drv_cand[cp] = 0
+        drv_file_line0[fi] = 0
         if drv_read_file_to_scratch() != 0:
             drv_build_modslug(&drv_cand[0])
             drv_collect_privates()
+            drv_file_line0[fi] = drv_nl + 1
+            drv_cur_fi = fi
+            drv_scan_i = 0
+            drv_scan_ln = 1
             drv_append_stripped()
         fi = fi + 1
+
+
+# Record that the line at drv_file offset i (of file drv_cur_fi) is dropped.
+def drv_note_drop(i: uint32):
+    while drv_scan_i < i and drv_scan_i < drv_file_len:
+        if drv_file[drv_scan_i] == 10:
+            drv_scan_ln = drv_scan_ln + 1
+        drv_scan_i = drv_scan_i + 1
+    if drv_drop_n >= DRV_DROP_MAX:
+        drv_drop_full = 1
+        return
+    drv_drop_fi[drv_drop_n] = drv_cur_fi
+    drv_drop_ln[drv_drop_n] = drv_scan_ln
+    drv_drop_n = drv_drop_n + 1
+
+
+# After a diagnostic's "line=N" (a line of the merged stream): " (FILE:LINE)",
+# the file it is in and its own line there.
+def drv_err_where(l: uint32):
+    fi: uint32 = 0
+    best: int32 = -1
+    while fi < drv_order_count:
+        if drv_file_line0[fi] != 0 and drv_file_line0[fi] <= l:
+            best = cast[int32](fi)
+        fi = fi + 1
+    if best < 0:
+        return
+    f: uint32 = cast[uint32](best)
+    orig: uint32 = l - drv_file_line0[f] + 1
+    k: uint32 = 0
+    while k < drv_drop_n:
+        if drv_drop_fi[k] == f and drv_drop_ln[k] <= orig:
+            orig = orig + 1
+        k = k + 1
+    drv_err(" (")
+    drv_err(&drv_order_buf[drv_order_off[f]])
+    drv_err(":")
+    drv_err_u32(orig)
+    if drv_drop_full != 0:
+        drv_err(", about")
+    drv_err(")")
 
 
 # Append drv_file[] to drv_src, dropping any line that begins (column 0)
@@ -845,6 +910,8 @@ drv_src_over: uint32 = 0
 def drv_src_put(c: uint8):
     if drv_src_len < DRV_SRC_CAP - 1:
         drv_src[drv_src_len] = c
+        if c == 10:
+            drv_nl = drv_nl + 1
         drv_src_len = drv_src_len + 1
     else:
         drv_src_over = 1
@@ -953,6 +1020,8 @@ def drv_append_stripped():
                     skipping_cont = 1
             else:
                 drop_line = 0
+        if at_line_start != 0 and drop_line != 0:
+            drv_note_drop(i)
         c: uint8 = drv_file[i]
         if drop_line == 0:
             # Comments and string/char literals are token text the seed never
@@ -1530,6 +1599,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     drv_file_count = 0
     drv_order_pos = 0
     drv_order_count = 0
+    drv_nl = 0
+    drv_drop_n = 0
+    drv_drop_full = 0
     drv_exp_pos = 0
     # Guard: the main file must exist.
     if drv_path_exists() == 0:
@@ -1584,6 +1656,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if lex_tokenize() < 0:
         drv_err("[host_ac] FAIL: lex error at line ")
         drv_err_u32(lex_err_line)
+        drv_err_where(lex_err_line)
         drv_err(": ")
         drv_err(cast[Ptr[uint8]](lex_err_text()))
         drv_err("\n")
@@ -1594,6 +1667,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if p_err != 0:
         drv_err("[host_ac] FAIL: parse error at line ")
         drv_err_u32(p_err_line)
+        drv_err_where(p_err_line)
         drv_err("\n")
         return 4
 
@@ -1633,6 +1707,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             drv_err_u32(cg_err_reason)
             drv_err(" line=")
             drv_err_u32(cg_err_line())
+            drv_err_where(cg_err_line())
             if cg_err_reason == 18:
                 drv_err(" (function starts there; SSA bail reason=")
                 drv_err_u32(llvm_bail_reason)
@@ -1697,6 +1772,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         drv_err(")")
         drv_err(" line=")
         drv_err_u32(cg_err_line())
+        drv_err_where(cg_err_line())
         drv_err(" kind=")
         drv_err_u32(cg_err_kind())
         drv_err("\n")
