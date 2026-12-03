@@ -486,6 +486,9 @@ ssa_mem_isarr: Array[256, uint32]       # 1 => array local (indexed access only)
 # and 2-D struct-MEMBER cases.
 ssa_mem_rowstride: Array[256, uint32]   # 2-D local: inner-row byte size (M*esz)
 ssa_mem_estruct: Array[256, uint32]     # 1-D local array of a class: its struct index (esz = st_total)
+# Float width (4/8) of a local Array[N, float32/64] (1-D or 2-D) element, 0 for
+# an integer element (LLVM path only: the native path bails a float array).
+ssa_mem_efw: Array[256, uint32]
 # Pointee width/signedness for a pointer local/param (0 width => not derefable in
 # subset).  Independent of ssa_ismem: a promotable pointer scalar still records
 # these so `*p` can pick the load width.
@@ -497,6 +500,12 @@ ssa_ptr_efw: Array[256, uint32]
 # Float width of the pointee of the region ssa_region_base last returned (a
 # local or global Ptr[float]), 0 otherwise.
 ssa_region_fw: uint32 = 0
+# Float width of the element of the 2-D container ssa_array2d_base last
+# resolved, 0 otherwise.
+ssa_a2d_fw: uint32 = 0
+# Float width of the element ssa_member_ptr_index_addr last addressed
+# (`obj.arr[i]`, `obj.ptr[i]` on a float array / Ptr[float] field), 0 otherwise.
+ssa_mpi_fw: uint32 = 0
 
 # Struct/record typing for a local/param, for member access `obj.field`.
 # ssa_local_struct[nid] = struct-table index (+1), 0 = not a struct/struct-ptr.
@@ -2405,6 +2414,23 @@ def ssa_expr_tnode(e: uint32) -> uint32:
     return 0
 
 
+# Float width (4/8) of the element an index of type node `tn` reaches: an
+# Array[N, float] (or Array[N, Array[M, float]]: the innermost element) or a
+# Ptr[float]; 0 for anything else.
+def ssa_type_elem_fw(tn: uint32) -> uint32:
+    if tn == 0:
+        return 0
+    k: uint32 = nd_kind[tn]
+    if k != ND_ARRAY_TYPE and k != ND_PTR_TYPE:
+        return 0
+    e: uint32 = nd_a[tn]
+    while e != 0 and nd_kind[e] == ND_ARRAY_TYPE:
+        e = nd_a[e]
+    if e == 0:
+        return 0
+    return type_float_width(e)
+
+
 # Element width (and signedness, float width) of a pointer to `pointee` for
 # `p[i]`, or 0 when it is not a machine scalar (a class: the region path).
 def ssa_pointee_esz(pointee: uint32, out_esgn: Ptr[uint32], out_fw: Ptr[uint32]) -> uint32:
@@ -2919,6 +2945,7 @@ def ssa_member_ptr_index_addr(member: uint32, idxnode: uint32,
                               out_esz: Ptr[uint32], out_esgn: Ptr[uint32]) -> uint32:
     out_esz[0] = 0
     out_esgn[0] = 0
+    ssa_mpi_fw = 0
     si: uint32 = 0
     base: uint32 = ssa_member_base_addr(nd_a[member], &si)
     if base == 0 or si == 0:
@@ -2951,6 +2978,7 @@ def ssa_member_ptr_index_addr(member: uint32, idxnode: uint32,
     idxv: uint32 = ssa_lower_expr(idxnode, ssa_cur_bb)
     if idxv == 0:
         return 0
+    ssa_mpi_fw = ssa_type_elem_fw(struct_field_decl_type(si, nd_name_off[member], nd_name_len[member]))
     out_esz[0] = esz
     if esgn != 0:
         out_esgn[0] = esgn
@@ -3105,6 +3133,7 @@ def ssa_array2d_base(arr2d: uint32, out_rowstride: Ptr[uint32], out_struct: Ptr[
     out_struct[0] = 0
     out_esz[0] = 0
     out_esgn[0] = 0
+    ssa_a2d_fw = 0
     k: uint32 = nd_kind[arr2d]
     if k == ND_IDENT:
         # 2-D scalar-array LOCAL: base = its alloca address, row stride recorded
@@ -3115,6 +3144,7 @@ def ssa_array2d_base(arr2d: uint32, out_rowstride: Ptr[uint32], out_struct: Ptr[
             out_rowstride[0] = ssa_mem_rowstride[lnid]
             out_esz[0] = ssa_mem_esz[lnid]
             out_esgn[0] = ssa_mem_esgn[lnid]
+            ssa_a2d_fw = ssa_mem_efw[lnid]
             return ssa_mem_addr[lnid]
         # 2-D scalar-array global: base = its symbol addr.
         gi: uint32 = ssa_global_array_2d(nd_name_off[arr2d], nd_name_len[arr2d])
@@ -3126,6 +3156,7 @@ def ssa_array2d_base(arr2d: uint32, out_rowstride: Ptr[uint32], out_struct: Ptr[
         out_rowstride[0] = m * es
         out_esz[0] = es
         out_esgn[0] = ssa_array2_elem_sgn(gi)
+        ssa_a2d_fw = type_float_width(nd_a[innerT])
         return ssa_globaladdr(gi, ssa_cur_bb)
     if k == ND_MEMBER:
         # 2-D array FIELD of a struct: base = struct base + field offset.
@@ -3153,13 +3184,15 @@ def ssa_array2d_base(arr2d: uint32, out_rowstride: Ptr[uint32], out_struct: Ptr[
         if esi != 0:
             out_struct[0] = esi
             return faddr
-        if type_float_width(elemT) != 0:
-            return 0
         es2: uint32 = prim_type_size(elemT)
+        efw2: uint32 = type_float_width(elemT)
+        if efw2 != 0:
+            es2 = efw2                            # a float element: loaded/stored typed
         if es2 != 1 and es2 != 2 and es2 != 4 and es2 != 8:
             return 0
         out_esz[0] = es2
         out_esgn[0] = type_signedness(elemT)
+        ssa_a2d_fw = efw2
         return faddr
     return 0
 
@@ -3212,6 +3245,7 @@ def ssa_region_base(base: uint32, out_stride: Ptr[uint32], out_struct: Ptr[uint3
                     return ssa_mem_addr[nid]
                 out_esz[0] = ssa_mem_esz[nid]
                 out_esgn[0] = ssa_mem_esgn[nid]
+                ssa_region_fw = ssa_mem_efw[nid]
                 return ssa_mem_addr[nid]
             return 0
         # GLOBAL container.
@@ -3289,6 +3323,7 @@ def ssa_region_base(base: uint32, out_stride: Ptr[uint32], out_struct: Ptr[uint3
             else:
                 out_esgn[0] = 1
             out_stride[0] = esize
+            ssa_region_fw = ssa_type_elem_fw(tnode)
             return faddr
         if esize != 0:
             # POINTER field (Ptr[X]): region = the loaded pointer value.
@@ -3307,6 +3342,7 @@ def ssa_region_base(base: uint32, out_stride: Ptr[uint32], out_struct: Ptr[uint3
             else:
                 out_esgn[0] = 1
             out_stride[0] = esize
+            ssa_region_fw = ssa_type_elem_fw(struct_field_decl_type(sa, nd_name_off[base], nd_name_len[base]))
             return pv2
         return 0
     if k == ND_STRING_LIT:
@@ -3352,9 +3388,11 @@ def ssa_region_base(base: uint32, out_stride: Ptr[uint32], out_struct: Ptr[uint3
         a2b: uint32 = ssa_array2d_base(nd_a[base], &rows, &i2st, &i2sz, &i2sgn)
         if a2b == 0:
             return 0
+        a2fw: uint32 = ssa_a2d_fw
         rowaddr: uint32 = ssa_addr_index(a2b, nd_b[base], rows)
         if rowaddr == 0:
             return 0
+        ssa_region_fw = a2fw
         out_struct[0] = i2st
         out_esz[0] = i2sz
         out_esgn[0] = i2sgn
@@ -3388,8 +3426,13 @@ def ssa_region_from_ptr(base: uint32, pointee: uint32, out_stride: Ptr[uint32],
         out_esgn[0] = 1
         out_stride[0] = 8
         return pv
-    if type_float_width(pointee) != 0:
-        return 0
+    pfw: uint32 = type_float_width(pointee)
+    if pfw != 0:
+        # a float pointee: elements are loaded and stored as floats
+        out_esz[0] = pfw
+        out_stride[0] = pfw
+        ssa_region_fw = pfw
+        return pv
     ps: uint32 = prim_type_size(pointee)
     if ps != 1 and ps != 2 and ps != 4 and ps != 8:
         return 0
@@ -4675,7 +4718,7 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
             maddr: uint32 = ssa_member_ptr_index_addr(base, nd_b[node], &mesz, &mesgn)
             if maddr == 0:
                 return 0
-            return ssa_load_at(maddr, mesz, mesgn)
+            return ssa_load_elem(maddr, mesz, mesgn, ssa_mpi_fw)
         # `g[i][j]` rvalue: 2-D scalar-element GLOBAL array (LLVM path).
         if ssa_mm_addr() != 0 and nd_kind[base] == ND_INDEX and nd_kind[nd_a[base]] == ND_IDENT:
             g2: uint32 = ssa_global_array_2d(nd_name_off[nd_a[base]], nd_name_len[nd_a[base]])
@@ -4708,7 +4751,7 @@ def ssa_lower_expr(node: uint32, bb: uint32) -> uint32:
                 laddr: uint32 = ssa_local_index_addr(bnid, nd_b[node])
                 if laddr == 0:
                     return 0
-                return ssa_load_at(laddr, ssa_mem_esz[bnid], ssa_mem_esgn[bnid])
+                return ssa_load_elem(laddr, ssa_mem_esz[bnid], ssa_mem_esgn[bnid], ssa_mem_efw[bnid])
             # `p[i]` on a POINTER local/param: *(p + i*elem).
             if ssa_mem_any() != 0 and ssa_ptr_esz[bnid] != 0:
                 paddr: uint32 = ssa_ptr_index_addr(bnid, nd_b[node])
@@ -4862,7 +4905,7 @@ def ssa_lower_local_index_store(bb: uint32, stmt: uint32, target: uint32,
         addr: uint32 = ssa_local_index_addr(bnid, nd_b[target])
         if addr == 0:
             return ssa_cur_bb
-        cur: uint32 = ssa_load_at(addr, es, ssa_mem_esgn[bnid])
+        cur: uint32 = ssa_load_elem(addr, es, ssa_mem_esgn[bnid], ssa_mem_efw[bnid])
         if cur == 0:
             return ssa_cur_bb
         rhs: uint32 = ssa_lower_expr(nd_b[stmt], ssa_cur_bb)
@@ -4924,9 +4967,10 @@ def ssa_lower_member_index_store(bb: uint32, stmt: uint32, target: uint32) -> ui
     addr: uint32 = ssa_member_ptr_index_addr(nd_a[target], nd_b[target], &esz, &esgn)
     if addr == 0:
         return ssa_cur_bb
+    mfw: uint32 = ssa_mpi_fw
     aug: uint32 = nd_aux[stmt]
     if aug != 0:
-        cur: uint32 = ssa_load_at(addr, esz, esgn)
+        cur: uint32 = ssa_load_elem(addr, esz, esgn, mfw)
         if cur == 0:
             return ssa_cur_bb
         rhs: uint32 = ssa_lower_expr(nd_b[stmt], ssa_cur_bb)
@@ -5255,6 +5299,7 @@ def ssa_intern_local(off: uint32, len_: uint32, tnode: uint32) -> uint32:
     # before any phi is typed), so this is inert for native codegen.
     ssa_local_fw[nid] = 0
     ssa_mem_rowstride[nid] = 0                # cleared here; re-stamped by the 2-D arm
+    ssa_mem_efw[nid] = 0                      # ... and the float element width by the array arm
     # ---- local Array[N, T]: a stack slot addressed by index --------------
     if nd_kind[tnode] == ND_ARRAY_TYPE:
         if ssa_mem_any() == 0:
@@ -5279,10 +5324,13 @@ def ssa_intern_local(off: uint32, len_: uint32, tnode: uint32) -> uint32:
             rows2d = cast[uint32](nd_num[tnode])
             tnode = elem                              # inner Array[M, T] is the row
             elem = nd_a[elem]
-        if type_float_width(elem) != 0:
+        efw: uint32 = type_float_width(elem)
+        if efw != 0 and ssa_mm_float() == 0:
             ssa_set_bail_at(SBR_FLOAT, 58)
             return NM_MAX
         aesz: uint32 = prim_type_size(elem)
+        if efw != 0:
+            aesz = efw
         # Array[N, Class]: the element is the class's full size (prim_type_size
         # says 8 for a class name, which made the slot N*8 bytes and `&a[i]`
         # a + 8*i).  1-D only; its elements are reached through
@@ -5302,6 +5350,7 @@ def ssa_intern_local(off: uint32, len_: uint32, tnode: uint32) -> uint32:
         ssa_mem_isarr[nid] = 1
         ssa_mem_esz[nid] = aesz
         ssa_mem_estruct[nid] = aesi
+        ssa_mem_efw[nid] = efw
         ssa_mem_esgn[nid] = type_signedness(elem)
         ssa_local_sgn[nid] = 1                # a bare array ident decays to an addr
         ssa_local_size[nid] = 8
@@ -6000,6 +6049,7 @@ def ssa_build_function(fn: uint32) -> uint32:
         ssa_mem_isarr[i] = 0
         ssa_mem_rowstride[i] = 0
         ssa_mem_estruct[i] = 0
+        ssa_mem_efw[i] = 0
         ssa_ptr_esz[i] = 0
         ssa_ptr_efw[i] = 0
         ssa_ptr_vol[i] = 0

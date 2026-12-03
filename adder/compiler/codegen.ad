@@ -13803,6 +13803,21 @@ def struct_field_type_node(sidx1: uint32, name_off: uint32, name_len: uint32) ->
     return 0
 
 
+# The declared type node of field [name_off,len) of struct sidx1 (any type),
+# or 0 if there is no such field.
+def struct_field_decl_type(sidx1: uint32, name_off: uint32, name_len: uint32) -> uint32:
+    si: uint32 = sidx1 - 1
+    base: uint32 = st_field_base[si]
+    n: uint32 = st_nfields[si]
+    i: uint32 = 0
+    while i < n:
+        idx: uint32 = base + i
+        if name_match(sf_name_off[idx], sf_name_len[idx], name_off, name_len) != 0:
+            return sf_decl_type[idx]
+        i = i + 1
+    return 0
+
+
 # Element width (and signedness via out param) of a member-typed index base
 # `obj.field` used as `obj.field[i]`. Resolves obj's struct, then the field's
 # recorded element size. Returns 0 when obj.field is not an indexable member.

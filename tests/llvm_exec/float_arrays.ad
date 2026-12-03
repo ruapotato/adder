@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Float elements wherever an array or a pointer can be: a local
+# Array[N, float32] (1-D and 2-D), a float array field of a class (1-D and
+# 2-D, reached through a Ptr[Class]), a Ptr[float32] field, a cast pointer.
+# The LLVM lane refused the local arrays and the 2-D field (no backend to
+# fall back to on thumbv7em) and loaded a 1-D float32 field element as an
+# integer, converting its bit pattern to float (d.ov[5] * x was wrong).
+# Found porting minimp3 (all float32) to Hamnix Micro.
+# lanes: llvm thumb
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: int64):
+    nd: int64 = 0
+    neg: int64 = 0
+    v: int64 = val
+    if v < 0:
+        neg = 1
+        v = 0 - v
+    _digs[31] = cast[uint8](10)
+    if v == 0:
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > 0:
+        _digs[30 - nd] = cast[uint8](v % 10 + 48)
+        nd = nd + 1
+        v = v / 10
+    if neg != 0:
+        _digs[30 - nd] = cast[uint8](45)
+        nd = nd + 1
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+class Dec:
+    ov: Array[2, Array[6, float32]]
+    one: Array[8, float32]
+    n: int32
+    pf: Ptr[float32]
+
+gd: Dec
+gbuf: Array[4, float32]
+
+# x1000, rounded toward zero, so the output is an integer
+def k(x: float32) -> int64:
+    return cast[int64](x * cast[float32](1000))
+
+def local1(x: float32) -> float32:
+    t: Array[9, float32]
+    i: int32 = 0
+    while i < 9:
+        t[i] = x * cast[float32](i)
+        i = i + 1
+    t[2] += cast[float32](0.5)
+    t[3] *= x
+    return t[2] + t[3] + t[8]
+
+def local2(x: float32) -> float32:
+    m: Array[3, Array[4, float32]]
+    i: int32 = 0
+    while i < 3:
+        j: int32 = 0
+        while j < 4:
+            m[i][j] = cast[float32](i * 10 + j) * x
+            j = j + 1
+        i = i + 1
+    m[2][1] -= cast[float32](1)
+    p: Ptr[float32] = &m[1][0]
+    return m[2][1] + p[3] + m[0][3]
+
+def fields(d: Ptr[Dec], x: float32) -> float32:
+    i: int32 = 0
+    while i < 8:
+        d[0].one[i] = x + cast[float32](i)
+        i = i + 1
+    d[0].one[3] *= cast[float32](2)
+    d[0].ov[1][5] = d[0].one[5] * x
+    d[0].ov[0][2] = cast[float32](0.25)
+    d[0].ov[0][2] += d[0].ov[1][5]
+    d[0].pf = &gbuf[0]
+    d[0].pf[1] = cast[float32](7.5)
+    d[0].pf[1] += x
+    return d[0].one[5] * x + d[0].one[3] + d[0].ov[0][2] + d[0].pf[1] + gbuf[1]
+
+def main() -> int32:
+    x: float32 = cast[float32](1.5)
+    pr(k(local1(x)))
+    pr(k(local2(x)))
+    pr(k(fields(&gd, x)))
+    pr(k(gd.ov[1][5]))
+    q: Ptr[float32] = cast[Ptr[float32]](&gd.one[0])
+    pr(k(q[7]))
+    return 0
