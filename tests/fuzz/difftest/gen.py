@@ -547,7 +547,9 @@ class Program:
             if s and r.random() < 0.3:
                 off2 = r.choice([2, 3])
                 da = f"cast[{t}](-((({d.a}) & {self.lit_txt(t, m)}) + {self.lit_txt(t, off2)}))"
-                dc = f"(-((({d.c}) & {m}ULL) + {off2}ULL))"
+                # the cast is the oracle's too: for int8, -(127 + 3) wraps
+                # to 126 (it can never wrap to 0 or -1)
+                dc = f"((uint64_t)({CTYPE[t]})(-((({d.c}) & {m}ULL) + {off2}ULL)))"
             cop = "%" if op == "%" else "/"
             if s:
                 c = f"((uint64_t)((int64_t)({x.c}) {cop} (int64_t)({dc})))"
