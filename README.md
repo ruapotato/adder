@@ -155,8 +155,10 @@ Also on this branch:
   layer). LLVM lane, all three targets. Structures go by pointer; no varargs.
 - On `thumbv7em`: functions with no result are `void`, string literals are
   read-only data.
-- `--llvm-optsize` / `--llvm-minsize` emit the size-optimisation attributes
-  (clang's `-Os` does nothing for a `.ll` file).
+- `-Os` / `-Oz`, as clang spells them, emit the size-optimisation attributes
+  (`optsize`; `minsize optsize`). Pass host_ac the same `-O` as clang: clang's
+  own `-Oz` does nothing for a `.ll` file and still unrolls loops.
+  `--llvm-optsize` / `--llvm-minsize` are the older spellings.
 - `volatile` on a local, a parameter or an array element type is a compile
   error on the LLVM lane instead of being silently ignored.
 
@@ -208,7 +210,7 @@ before.
 
 `scripts/test_llvm_exec.sh` runs the execution regressions in `tests/llvm_exec/`
 on the seed, the native backend, the LLVM lane for x86_64 and for thumbv7em
-(under `qemu-arm`), each against an `.expected` output.
+(under `qemu-arm`, at `-O2` and at `-Oz`), each against an `.expected` output.
 `tests/fuzz/difftest/` is a differential fuzzer over all of those lanes with a
 C oracle (`python3 tests/fuzz/difftest/run.py --quick`; see its README).
 

@@ -76,10 +76,38 @@ silently a null pointer.
 
 ### Size optimisation
 
-`--llvm-optsize` adds `optsize` to every function, `--llvm-minsize` adds
-`minsize optsize` (what clang's `-Os` / `-Oz` do for C). Available on all three
-LLVM targets, off by default. clang's own `-Os`/`-Oz` flags have **no effect**
-on a textual `.ll`: optimisation for size is a per-function attribute.
+Give host_ac the same `-O` as clang: `-Oz` writes `minsize optsize` on every
+function, `-Os` writes `optsize`, `-O0`..`-O3` and `-Og` write neither. That
+is all clang's `-Os` / `-Oz` do for C (no loop metadata). clang compiling a
+`.ll` or `.bc` takes the attributes from the IR, so **`clang -Oz` alone does
+not optimise for size**: it still unrolls loops (a register wait loop came out
+four times over) and inlines with the speed threshold. Measured on the Hamnix
+Micro firmware for the Feather nRF52840 (2026-12-03): the kernel 47 KB smaller
+(225,032 bytes of code to 177,680) and its programs 47 KB smaller (389,668 bytes
+to 342,676).
+
+```sh
+build/cutover/host_ac.elf --backend=llvm --target=thumbv7em-none-eabihf -Oz prog.ad prog.ll
+clang --target=thumbv7em-none-eabihf -mcpu=cortex-m4 ... -Oz -c prog.ll -o prog.o
+```
+
+The last `-O` wins, as in clang; an unknown level is an error, and so are
+`-Os`/`-Oz` without `--backend=llvm` (the native backend has no size
+optimisation). `scripts/adder_cc_llvm*.sh` pass their `ADDER_LLVM_CLANG_OPT`
+to host_ac as well as to clang.
+
+`--llvm-optsize` / `--llvm-minsize` are the older spellings of the same
+attributes and stay in force whatever `-O` says. All three LLVM targets.
+
+At `-Oz` LLVM calls `__aeabi_llsl`, `__aeabi_llsr` and `__aeabi_lasr` for
+64-bit shifts instead of expanding them inline; the run-time must supply them
+(the firmware's `arch/armv7m/aeabi.S`, the tests' `rt_thumb.c`).
+
+Tests: `scripts/test_llvm_thumbv7em.sh` (the attributes, and that
+`tests/thumbv7em/minsize_loop.ad`'s counted loop and wait loop are not
+unrolled, with a control showing that they are without the attributes); the
+`thumbz` lane of `scripts/test_llvm_exec.sh` and of the differential fuzzer
+runs every program at `-Oz` under qemu-arm.
 
 ## The value model on a 32-bit target
 
