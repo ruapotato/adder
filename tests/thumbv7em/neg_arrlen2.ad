@@ -1,0 +1,7 @@
+# An array length whose constant expression is below zero.
+AL2_N: uint32 = 5
+nal2_a: Array[AL2_N - 6, uint8]
+
+
+def nal2_f() -> uint32:
+    return 0

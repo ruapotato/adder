@@ -539,8 +539,9 @@ def tok_text_is(tok_idx: uint32, lit: Ptr[uint8]) -> uint32:
 # -----------------------------------------------------------------------
 # Named array lengths.  `Array[N, T]` takes for N a number, the name of a
 # module-level integer constant (`N: uint32 = 64`, declared earlier in the
-# merged source: in this file above the use, or in an imported module), or a
-# product of those (`Array[ROWS * COLS, uint8]`).  The length is the
+# merged source: in this file above the use, or in an imported module), or an
+# integer constant expression of those with + - * and parentheses
+# (`Array[ROWS * COLS, uint8]`, `Array[N + 1, T]`; parse_array_len_expr).  The length is the
 # constant's initial value, folded here; the parser records every top-level
 # `NAME: <integer type> = <integer literal>` as it goes.
 # -----------------------------------------------------------------------
@@ -582,6 +583,43 @@ def parse_array_len_term() -> uint64:
                     return p_const_val[k]
     p_err = 1
     return 0
+
+
+# An array length: an integer constant expression of such terms, as in C's
+# `int a[N + 1]`: + and - of products (*) of terms or parenthesised
+# expressions (`Array[(NWORK + NQ + 1) * MSIZE, uint8]`).  Folded here; a
+# result below zero is a parse error.
+def parse_array_len_factor() -> uint64:
+    if accept(TOK_LPAREN) != 0:
+        v: uint64 = parse_array_len_expr()
+        expect(TOK_RPAREN)
+        return v
+    return parse_array_len_term()
+
+
+def parse_array_len_product() -> uint64:
+    v: uint64 = parse_array_len_factor()
+    while accept(TOK_STAR) != 0:
+        v = v * parse_array_len_factor()
+    return v
+
+
+def parse_array_len_expr() -> uint64:
+    v: uint64 = parse_array_len_product()
+    while 1 == 1:
+        if accept(TOK_PLUS) != 0:
+            v = v + parse_array_len_product()
+        elif accept(TOK_MINUS) != 0:
+            r: uint64 = parse_array_len_product()
+            if r > v:
+                if p_err == 0:
+                    p_err_line = tok_line[p_pos]
+                p_err = 1
+                return 0
+            v = v - r
+        else:
+            return v
+    return v
 
 
 # -----------------------------------------------------------------------
@@ -708,9 +746,7 @@ def parse_type() -> uint32:
     if t == TOK_ARRAY:
         advance()
         expect(TOK_LBRACKET)
-        sz: uint64 = parse_array_len_term()
-        while accept(TOK_STAR) != 0:
-            sz = sz * parse_array_len_term()
+        sz: uint64 = parse_array_len_expr()
         expect(TOK_COMMA)
         et: uint32 = parse_type()
         expect(TOK_RBRACKET)

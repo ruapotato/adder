@@ -1,5 +1,6 @@
 # Named array lengths: a module-level integer constant, one imported from
-# another module, and products of those and numbers.
+# another module, and integer constant expressions of those and numbers
+# (+, -, *, parentheses, as C's array bounds).
 from tests.thumbv7em.arrlen.sizes import AL_ROWS, AL_COLS
 
 AL_N: uint32 = 5
@@ -7,6 +8,9 @@ al_a: Array[AL_N, uint32]
 al_b: Array[AL_ROWS * AL_COLS, uint8]
 al_c: Array[2 * AL_N, uint16]
 al_d: Array[AL_ROWS, uint64]
+al_e: Array[AL_N + 1, uint32]
+al_f: Array[(AL_ROWS + 2) * AL_COLS - 4, uint8]
+al_g: Array[AL_N * 2 + AL_ROWS - 3 + (1), uint8]
 
 
 def al_use(i: uint32) -> uint32:
@@ -14,4 +18,7 @@ def al_use(i: uint32) -> uint32:
     loc[0] = 1
     al_a[i] = AL_N
     al_d[0] = 0
+    al_e[AL_N] = 1
+    al_f[0] = 2
+    al_g[0] = 3
     return al_a[i] + cast[uint32](al_b[1]) + cast[uint32](loc[0]) + cast[uint32](al_c[1])

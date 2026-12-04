@@ -384,6 +384,12 @@ expect_eq "Array[AL_ROWS * AL_COLS, uint8] (imported constants) is 48 bytes" "$(
 expect_eq "Array[2 * AL_N, uint16] is 20 bytes" "$(grep -c '^@al_c = .*\[20 x i8\]' "$T/al.ll")" 1
 expect_eq "Array[AL_ROWS, uint64] is 48 bytes" "$(grep -c '^@al_d = .*\[48 x i8\]' "$T/al.ll")" 1
 expect_eq "a local Array[AL_COLS, uint8] is 8 bytes" "$(count "$T/al.ll" al_use 'alloca .8 x i8.,')" 1
+expect_eq "Array[AL_N + 1, uint32] is 24 bytes" "$(grep -c '^@al_e = .*\[24 x i8\]' "$T/al.ll")" 1
+expect_eq "Array[(AL_ROWS + 2) * AL_COLS - 4, uint8] is 60 bytes" "$(grep -c '^@al_f = .*\[60 x i8\]' "$T/al.ll")" 1
+expect_eq "Array[AL_N * 2 + AL_ROWS - 3 + (1), uint8] is 14 bytes (precedence)" "$(grep -c '^@al_g = .*\[14 x i8\]' "$T/al.ll")" 1
+rm -f "$T/nal2.ll"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/neg_arrlen2.ad "$T/nal2.ll" 2>"$T/err"; rc=$?
+if [ $rc -ne 0 ] && grep -q "parse error at line 3" "$T/err"; then ok "an array length below zero is a parse error"; else bad "neg_arrlen2.ad accepted (exit $rc)"; fi
 rm -f "$T/nal.ll"
 "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/neg_arrlen.ad "$T/nal.ll" 2>"$T/err"; rc=$?
 if [ $rc -ne 0 ] && grep -q "parse error at line 2" "$T/err"; then ok "an unknown name as an array length is a parse error"; else bad "neg_arrlen.ad accepted (exit $rc)"; fi
