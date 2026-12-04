@@ -1156,6 +1156,15 @@ def drv_strlen(s: Ptr[uint8]) -> uint64:
 
 
 # Write a NUL-terminated string to stderr (fd 2).
+def drv_err_dup_name():
+    # reason 25: the name defined twice (the merged modules give no line)
+    if cg_err_reason != 25 or cg_err_node == 0 or nd_name_len[cg_err_node] == 0:
+        return
+    drv_err(": '")
+    __syscall3(1, 2, cast[uint64](&strbuf[nd_name_off[cg_err_node]]), cast[uint64](nd_name_len[cg_err_node]))
+    drv_err("'")
+
+
 def drv_err(msg: Ptr[uint8]):
     __syscall3(1, 2, cast[uint64](msg), drv_strlen(msg))
 
@@ -1735,6 +1744,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if cg_err != 0:
             drv_err("[host_ac] FAIL: ")
             drv_err(cast[Ptr[uint8]](cg_err_text()))
+            drv_err_dup_name()
             drv_err(" reason=")
             drv_err_u32(cg_err_reason)
             drv_err(" line=")
@@ -1799,6 +1809,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if cg_err != 0:
         drv_err("[host_ac] FAIL: ")
         drv_err(cg_err_text())
+        drv_err_dup_name()
         drv_err(" (reason=")
         drv_err_u32(cg_err_reason)
         drv_err(")")
