@@ -1443,6 +1443,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     want_opt: uint32 = 0                    # --opt (opt-in; now routes through the SSA pipeline)
     want_llvm: uint32 = 0                   # --backend=llvm / --emit-llvm (opt-in; OPTIONAL LLVM backend)
     bad_target: uint64 = 0                  # first unrecognised --target=... arg (hard error)
+    bad_opt: uint64 = 0                     # first unrecognised -O... arg (hard error)
+    want_size: uint32 = 0                   # the last -O: 0 = -O0..-O3, 1 = -Os, 2 = -Oz
     pos_in: uint64 = 0
     pos_out: uint64 = 0
     pos_dump: uint64 = 0
@@ -1553,6 +1555,24 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 # always been accepted by being ignored here, and stays so.
                 if bad_target == 0 and drv_arg_starts(astr, "--target=x86_64-adder-user") == 0:
                     bad_target = argv[ai]
+        elif drv_arg_starts(astr, "-O") != 0:
+            # clang's optimisation level, spelled as clang spells it, so that a
+            # build passes the same -O to host_ac and to clang.  On the LLVM
+            # lane it chooses the per-function size attributes, which is all
+            # clang's -Os/-Oz do for C: clang given a .ll/.bc takes the
+            # attributes from the IR, so -Oz on clang's command line alone
+            # still unrolls loops.  -Os = `optsize`, -Oz = `minsize optsize`,
+            # -O0..-O3 and -Og = neither.  The last one given wins, as in clang.  An
+            # unknown level is an error (it used to be taken for a file name).
+            # --llvm-optsize/--llvm-minsize stay in force whatever -O says.
+            if drv_arg_eq(astr, "-Oz") != 0:
+                want_size = 2
+            elif drv_arg_eq(astr, "-Os") != 0:
+                want_size = 1
+            elif drv_arg_eq(astr, "-O0") != 0 or drv_arg_eq(astr, "-O1") != 0 or drv_arg_eq(astr, "-O2") != 0 or drv_arg_eq(astr, "-O3") != 0 or drv_arg_eq(astr, "-Og") != 0:
+                want_size = 0
+            elif bad_opt == 0:
+                bad_opt = argv[ai]
         else:
             # A positional arg, in order: in, out, dump.
             if pos_n == 0:
@@ -1569,6 +1589,18 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         drv_err(cast[Ptr[uint8]](bad_target))
         drv_err("' (known: --target=x86_64-linux, x86_64-adder-user, x86_64-bare-metal, aarch64[-bare-metal], thumbv7em-none-eabihf)\n")
         return 2
+    if bad_opt != 0:
+        drv_err("[host_ac] FAIL: unknown optimisation level '")
+        drv_err(cast[Ptr[uint8]](bad_opt))
+        drv_err("' (known: -O0, -O1, -O2, -O3, -Og, -Os, -Oz)\n")
+        return 2
+    if want_size != 0 and want_llvm == 0:
+        # The native lane has no size attributes; saying nothing would leave
+        # a build believing it was optimised for size.
+        drv_err("[host_ac] FAIL: -Os/-Oz need --backend=llvm (the native backend has no size optimisation)\n")
+        return 2
+    if want_size > cg_llvm_optsize:
+        cg_llvm_optsize = want_size
     if cg_llvm_target == 2 and want_llvm == 0:
         drv_err("[host_ac] FAIL: --target=thumbv7em-none-eabihf requires --backend=llvm (the native backend only emits x86_64)\n")
         return 2

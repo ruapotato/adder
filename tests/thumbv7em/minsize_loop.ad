@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Fixture for scripts/test_llvm_thumbv7em.sh: loops that clang -O2 unrolls and
+# -Oz must not.  host_ac -Oz writes `minsize optsize` on every function;
+# without them clang -Oz given the .ll unrolled both (the nRF52 RNG wait loop
+# came out four times over, 2026-12-03).
+
+# A counted loop over an array.
+def sum_words(p: Ptr[uint32], n: uint32) -> uint32:
+    s: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        s = s + p[i]
+        i = i + 1
+    return s
+
+# A register wait loop, as soc/nrf52/rng.ad has: wait for VALRDY.
+def wait_ready():
+    while cast[Ptr[volatile uint32]](0x4000D100)[0] == 0:
+        pass
+
+def main() -> int32:
+    wait_ready()
+    return 0

@@ -122,7 +122,9 @@ PROG_SAFE="$(printf '%s' "$PROG" | tr -c 'A-Za-z0-9._-' '_')"
 LL="${OUT_ELF%.elf}.ll"; [ "$LL" = "$OUT_ELF" ] && LL="$OUT_ELF.ll"
 
 # 1) host_ac emits the whole module as textual LLVM IR.
-if ! "$HOST_AC" --backend=llvm "$IN_AD" "$LL"; then
+# The same -O as clang below: at -Os/-Oz host_ac writes the size attributes
+# (clang takes them from the IR; its own -Oz alone does not stop unrolling).
+if ! "$HOST_AC" --backend=llvm "$OPTLVL" "$IN_AD" "$LL"; then
     echo "[cc_llvm_native64] ERROR: host_ac --backend=llvm failed on $IN_AD" >&2
     exit 1
 fi

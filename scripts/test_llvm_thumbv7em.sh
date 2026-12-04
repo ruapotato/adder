@@ -231,6 +231,50 @@ else
     bad "optsize/minsize modules rejected by clang"
 fi
 
+# -Os/-Oz, spelled as clang spells them: the attributes clang writes for C at
+# that level (minsize optsize / optsize).  clang given a .ll takes them from
+# the IR, so without them `clang -Oz` still unrolled loops (the nRF52 RNG wait
+# loop four times over).  minsize_loop.ad: a counted loop and a wait loop.
+ML=tests/thumbv7em/minsize_loop.ad
+"$HOST_AC" --backend=llvm --target=$TRIPLE -Oz $ML "$T/ml_oz.ll" 2>/dev/null || bad "-Oz rejected"
+"$HOST_AC" --backend=llvm --target=$TRIPLE -Os $ML "$T/ml_os.ll" 2>/dev/null || bad "-Os rejected"
+"$HOST_AC" --backend=llvm --target=$TRIPLE -O2 $ML "$T/ml_o2.ll" 2>/dev/null || bad "-O2 rejected"
+mfn="$(grep -c '^define ' "$T/ml_oz.ll")"
+expect_eq "-Oz: every define has minsize optsize" "$(grep -c '^define .* minsize optsize {$' "$T/ml_oz.ll")" "$mfn"
+expect_eq "-Os: every define has optsize" "$(grep -c '^define .* optsize {$' "$T/ml_os.ll")" "$mfn"
+expect_eq "-Os: no minsize" "$(grep -c 'minsize' "$T/ml_os.ll")" 0
+expect_eq "-O2: no size attribute" "$(grep -c 'optsize' "$T/ml_o2.ll")" 0
+"$HOST_AC" --backend=llvm --target=$TRIPLE -Oz -O2 $ML "$T/ml_last.ll" 2>/dev/null
+expect_eq "-Oz -O2: the last -O wins" "$(grep -c 'optsize' "$T/ml_last.ll")" 0
+"$HOST_AC" --backend=llvm --target=$TRIPLE --llvm-minsize -O2 $ML "$T/ml_flag.ll" 2>/dev/null
+expect_eq "--llvm-minsize -O2: the explicit flag stays" "$(grep -c '^define .* minsize optsize {$' "$T/ml_flag.ll")" "$mfn"
+"$HOST_AC" --backend=llvm --target=$TRIPLE -Ox $ML "$T/ml_bad.ll" 2>"$T/err"; rc=$?
+expect_eq "-Ox: an unknown level is an error" "$rc" 2
+expect_eq "-Ox: named in the message" "$(grep -c "unknown optimisation level '-Ox'" "$T/err")" 1
+"$HOST_AC" -Oz $ML "$T/ml_native.elf" 2>/dev/null; rc=$?
+expect_eq "-Oz on the native lane is refused" "$rc" 2
+# load volatile / load inside a function of clang's output IR
+oloads() { awk -v fn="$2" '/^define / { infn = (index($0, "@" fn "(") > 0) } infn && /= load / { n++ } /^}/ { infn = 0 } END { print n + 0 }' "$1"; }
+if "$CLANG" $CF -Oz -S -emit-llvm "$T/ml_oz.ll" -o "$T/ml_oz.opt.ll" 2>"$T/err" \
+        && "$CLANG" $CF -Oz -S -emit-llvm "$T/ml_o2.ll" -o "$T/ml_o2oz.opt.ll" 2>>"$T/err" \
+        && "$CLANG" $CF -Oz -c "$T/ml_oz.ll" -o "$T/ml_oz.o" 2>>"$T/err"; then
+    expect_eq "-Oz: the counted loop is not unrolled (one load)" "$(oloads "$T/ml_oz.opt.ll" sum_words)" 1
+    expect_eq "-Oz: the wait loop is not unrolled (one volatile load)" "$(oloads "$T/ml_oz.opt.ll" wait_ready)" 1
+    expect_eq "-Oz: no llvm.loop unroll metadata" "$(grep -c 'llvm.loop.unroll' "$T/ml_oz.ll")" 0
+    "$OBJDUMP" -d --no-show-raw-insn "$T/ml_oz.o" > "$T/ml_oz.dis"
+    # (the address itself comes from the literal pool: ldr rN, [pc, ...])
+    expect_eq "-Oz: wait_ready reads the register once per turn (one ldr rN, [rM])" "$(insns "$T/ml_oz.dis" wait_ready '\tldr\tr[0-9]+, \[r[0-9]+\]')" 1
+    # the check can see an unrolled loop: the module without the attributes
+    # through the same clang -Oz is unrolled
+    if [ "$(oloads "$T/ml_o2oz.opt.ll" wait_ready)" -gt 1 ]; then
+        ok "control: without the attributes clang -Oz unrolls the wait loop ($(oloads "$T/ml_o2oz.opt.ll" wait_ready) loads)"
+    else
+        bad "control: the module without attributes was not unrolled either (the check proves nothing)"
+    fi
+else
+    bad "minsize_loop: $(head -3 "$T/err")"
+fi
+
 echo "$TAG (9) extern \"C\": natural C widths in both directions"
 "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/cabi.ad "$T/cabi.ll" 2>"$T/err" || bad "cabi.ad: $(cat "$T/err")"
 has() { if grep -qF -- "$2" "$T/cabi.ll"; then ok "$1"; else bad "$1: missing '$2'"; fi; }
