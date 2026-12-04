@@ -11,6 +11,8 @@
 #   thumb  host_ac --backend=llvm --target=thumbv7em-none-eabihf, clang -O2,
 #          tests/fuzz/difftest/rt_thumb.c, run under qemu-arm -cpu cortex-m7
 #          (skipped with a note when qemu-arm or ld.lld is missing)
+#   thumbz the same at -Oz (host_ac -Oz: every function `minsize optsize`,
+#          clang -Oz); run wherever the thumb lane runs
 #   ad     the self-hosted native backend (codegen.ad), through the host dump
 #          harness tests/fuzz/ad_codegen_host.py; `adopt` the same with --opt
 #
@@ -69,14 +71,16 @@ if r.kind != "ok":
 sys.stdout.write((r.stdout + "\n" if r.stdout else "") + f"exit {r.exit}\n")
 PY
             return 0 ;;
-        thumb)
-            timeout 120 "$HOST_AC" --backend=llvm --target=thumbv7em-none-eabihf "$src" "$b.tl" >"$b.thumb.log" 2>&1 \
-                || { echo "emit failed: $(head -c 300 "$b.thumb.log")"; return 1; }
-            $CLANG $TF -O2 -x ir -c "$b.tl" -o "$b.to" >>"$b.thumb.log" 2>&1 \
-                || { echo "clang failed: $(grep -m1 error "$b.thumb.log")"; return 1; }
-            ld.lld -static -e _start "$b.to" "$W/rt_thumb.o" -o "$b.arm" >>"$b.thumb.log" 2>&1 \
-                || { echo "link failed: $(head -c 300 "$b.thumb.log")"; return 1; }
-            timeout 20 qemu-arm -cpu cortex-m7 "$b.arm" >"$out" 2>&1 ;;
+        thumb|thumbz)
+            local ol=-O2; [ "$lane" = thumbz ] && ol=-Oz
+            local tb="$b.$lane"
+            timeout 120 "$HOST_AC" --backend=llvm --target=thumbv7em-none-eabihf $ol "$src" "$tb.tl" >"$tb.log" 2>&1 \
+                || { echo "emit failed: $(head -c 300 "$tb.log")"; return 1; }
+            $CLANG $TF $ol -x ir -c "$tb.tl" -o "$tb.to" >>"$tb.log" 2>&1 \
+                || { echo "clang failed: $(grep -m1 error "$tb.log")"; return 1; }
+            ld.lld -static -e _start "$tb.to" "$W/rt_thumb.o" -o "$tb.arm" >>"$tb.log" 2>&1 \
+                || { echo "link failed: $(head -c 300 "$tb.log")"; return 1; }
+            timeout 20 qemu-arm -cpu cortex-m7 "$tb.arm" >"$out" 2>&1 ;;
     esac
     local rc=$?
     echo "exit $rc" >>"$out"
@@ -90,11 +94,12 @@ for src in "${srcs[@]}"; do
     exp="${src%.ad}.expected"
     lanes="$(sed -n 's/^# lanes: *//p' "$src" | head -1)"
     [ -n "$lanes" ] || lanes="seed llvm thumb"
+    lanes="$(echo " $lanes " | sed 's/ thumb / thumb thumbz /')"
     # `# expect-error: RE`: every lane must refuse the program with a message
     # matching RE (a construct that used to be miscompiled silently).
     experr="$(sed -n 's/^# expect-error: *//p' "$src" | head -1)"
     for lane in $lanes; do
-        if [ "$lane" = thumb ] && [ "$have_thumb" = 0 ]; then continue; fi
+        if [ "${lane#thumb}" != "$lane" ] && [ "$have_thumb" = 0 ]; then continue; fi
         b="$W/$name"
         if [ -n "$experr" ]; then
             if why="$(run_lane "$lane" "$src" "$b")"; then
