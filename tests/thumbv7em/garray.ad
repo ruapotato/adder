@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A global array initialised with a list: its bytes are in .data (the
+# initializer was dropped without a word, and the array read as zeros).
+GA_U8: Array[4, uint8] = [7, 8, 9]
+GA_I32: Array[3, int32] = [-1, 300, 0x7FFFFFFF]
+GA_F64: Array[3, float64] = [1.5, -2, 0.25]
+GA_U64: Array[2, uint64] = [0x123456789ABCDEF0, 1]
+GA_B: Array[2, bool] = [True, False]
+
+
+def run_all() -> int64:
+    if GA_U8[0] != 7 or GA_U8[2] != 9 or GA_U8[3] != 0:
+        return 1
+    if GA_I32[0] != -1 or GA_I32[1] != 300 or GA_I32[2] != 2147483647:
+        return 2
+    if GA_F64[0] != 1.5 or GA_F64[1] != -2.0 or GA_F64[2] != 0.25:
+        return 3
+    if GA_U64[0] != 0x123456789ABCDEF0 or GA_U64[1] != 1:
+        return 4
+    if GA_B[0] != True or GA_B[1] != False:
+        return 5
+    return 0

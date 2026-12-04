@@ -919,6 +919,8 @@ def cg_err_text() -> Ptr[char]:
         return "assignment to an undeclared name (declare it first: `name: T = value`)"
     if cg_err_reason == 25:
         return "duplicate top-level definition (a function, global or class name is defined twice)"
+    if cg_err_reason == 30:
+        return "a global array's initializer must be a list of constants that fits the array (or a string, for a byte array)"
     return "unknown"
 
 
@@ -18916,6 +18918,58 @@ def layout_global(decl: uint32):
                 sj = sj + 1
             glob_define(nd_name_off[decl], nd_name_len[decl], doff, es, 0)
             glob_set_type_node(tnode)
+            return
+        # A list-initialised 1-D array (`t: Array[4, uint8] = [1, 2, 3, 4]`,
+        # `f: Array[2, float64] = [0.5, -1.5]`): its bytes in .data, each
+        # element a constant (an integer, a negative one, a bool, a char; a
+        # float or an integer for a float64 array), the rest zero.  It used to
+        # fall to the .bss branch below: the initializer was dropped without a
+        # word and the array read as zeros.  Any other initializer of an
+        # array (a nested list, a name, an expression) is refused.
+        if val != 0 and nd_kind[val] == ND_LIST_LIT and nd_kind[nd_a[tnode]] != ND_ARRAY_TYPE:
+            acap: uint64 = nd_num[tnode]
+            abytes: uint32 = type_size_of(tnode)
+            afw: uint32 = type_float_width(inner_t)
+            aoff: uint32 = gdata_reserve(abytes)
+            az: uint32 = 0
+            while az < abytes:
+                gdata[aoff + az] = 0
+                az = az + 1
+            ael: uint32 = nd_a[val]
+            acnt: uint64 = 0
+            while ael != 0:
+                if acnt >= acap:
+                    cg_fail(30, ael)
+                    return
+                abits: uint64 = 0
+                aiv: int64 = 0
+                if afw != 0:
+                    if const_float_bits(ael, afw, &abits) == 0:
+                        if afw == 8 and const_int_value(ael, &aiv) != 0:
+                            afv: float64 = cast[float64](aiv)
+                            abits = cast[Ptr[uint64]](&afv)[0]
+                        else:
+                            cg_fail(30, ael)
+                            return
+                elif const_int_value(ael, &aiv) != 0:
+                    abits = cast[uint64](aiv)
+                elif nd_kind[ael] == ND_BOOL_LIT or nd_kind[ael] == ND_CHAR_LIT:
+                    abits = nd_num[ael]
+                else:
+                    cg_fail(30, ael)
+                    return
+                ab: uint32 = 0
+                while ab < es:
+                    gdata[aoff + cast[uint32](acnt) * es + ab] = cast[uint8](abits & 255)
+                    abits = abits >> 8
+                    ab = ab + 1
+                acnt = acnt + 1
+                ael = nd_next[ael]
+            glob_define(nd_name_off[decl], nd_name_len[decl], aoff, es, 0)
+            glob_set_type_node(tnode)
+            return
+        if val != 0:
+            cg_fail(30, val)
             return
         # Zero-init array → .bss: reserve VIRTUAL space only (no file bytes,
         # no gdata[] writes). This is the crux of the BSS model: an array

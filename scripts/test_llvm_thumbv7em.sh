@@ -411,7 +411,7 @@ if [ $rc -ne 0 ] && grep -q "needs the LLVM lane" "$T/err"; then ok "the native 
 # Run both on the host through the x86_64 LLVM lane (the same front end and
 # SSA lowering): run_all() must return 0.
 printf '#include <stdio.h>\n#include <stdint.h>\nextern int64_t run_all(void);\nint main(void){int64_t r=run_all();printf("%%lld\\n",(long long)r);return r!=0;}\n' > "$T/drv.c"
-for f in classidx strglobal; do
+for f in classidx strglobal garray; do
     if "$HOST_AC" --backend=llvm tests/thumbv7em/$f.ad "$T/$f.x.ll" 2>"$T/err" \
             && "$CLANG" -Wno-override-module -O2 -c "$T/$f.x.ll" -o "$T/$f.x.o" 2>>"$T/err" \
             && "$CLANG" -no-pie "$T/$f.x.o" "$T/drv.c" -o "$T/$f.x" 2>>"$T/err"; then
@@ -433,6 +433,16 @@ if "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/narrow_tail.ad "$T
 else
     bad "narrow_tail.ad: $(head -3 "$T/err")"
 fi
+
+echo "$TAG a global array initialised with a list"
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/garray.ad "$T/ga.ll" 2>"$T/err" || bad "garray.ad: $(cat "$T/err")"
+expect_eq "GA_U8 holds 7 8 9 0 in .data" "$(grep -c '^@GA_U8 = dso_local global .4 x i8. .i8 7, i8 8, i8 9, i8 0., align' "$T/ga.ll")" 1
+expect_eq "GA_F64 is not zero-initialised" "$(grep -c '^@GA_F64 = .*zeroinitializer' "$T/ga.ll")" 0
+for n in neg_garray neg_garray2; do
+    rm -f "$T/$n.ll"
+    "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/$n.ad "$T/$n.ll" 2>"$T/err"; rc=$?
+    if [ $rc -ne 0 ] && grep -q "initializer must be a list of constants" "$T/err"; then ok "$n.ad refused"; else bad "$n.ad accepted (exit $rc)"; fi
+done
 
 echo "$TAG @noinline"
 # C's __attribute__((noinline)): the define carries `noinline`, clang -O2

@@ -164,12 +164,12 @@ Every entry below is a key in `compiler/lexer.py::KEYWORDS` and
 becomes a typed token rather than an `IDENT`.
 
 ```
-Array       Dict        Enum        False       Fn          List
+Array       Async       Dict        Enum        False       Fn          List
 None        Optional    Ptr         Ref         True        Tuple
 and         as          asm         assert      async       auto
 await       bool        break       case        cast        char
 class       classmethod continue    dataclass   def         defer
-del         do          elif        else        except      extern
+del         dict        do          elif        else        enum        except      extern
 finally     float       float32     float64     for         from
 global      if          import      in          int         int16
 int32       int64       int8        interrupt   is          isinstance
@@ -332,8 +332,11 @@ p: Ptr[uint32]
 # constant's initial value, folded at parse time (self-hosted compiler
 # only; the Python seed takes a literal). Stored inline:
 # in a local frame, on the stack; as a global, in .bss (zero-init)
-# or .data (string-initialised). NO heap involvement.
+# or .data (initialised with a string, for a byte array, or with a list of
+# constants: integers, bools, chars, and floats for a float64 array; fewer
+# elements than N leave zeros, more are refused). NO heap involvement.
 buf: Array[16, uint8]
+POW10: Array[4, uint32] = [1, 10, 100, 1000]
 matrix: Array[8, Array[6, uint8]]    # 2-D works; indexes nest
 
 # Function pointer (see "Function Pointers" below).
