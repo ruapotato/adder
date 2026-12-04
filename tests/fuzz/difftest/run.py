@@ -14,6 +14,8 @@ agree with the C oracle (the same program in C, built by clang -O0):
   llvm0   the same at clang -O0
   thumb   host_ac --backend=llvm --target=thumbv7em-none-eabihf, clang -O2,
           linked with rt_thumb.c, run under qemu-arm -cpu cortex-m7
+  thumbz  the same at -Oz (host_ac -Oz: every function `minsize optsize`;
+          clang -Oz)
 
 A lane that refuses a program cleanly ("reject") is counted, not failed.
 A lane that crashes, hangs or prints something else is a FAIL; the case is
@@ -45,7 +47,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import gen  # noqa: E402
 
-ALL_LANES = ["seed", "ad", "adopt", "llvm", "llvm0", "thumb"]
+ALL_LANES = ["seed", "ad", "adopt", "llvm", "llvm0", "thumb", "thumbz"]
 HOST_AC = Path(os.environ.get("ADDER_HOST_AC", REPO / "build" / "cutover" / "host_ac.elf"))
 CLANG = os.environ.get("BENCH_CLANG") or (shutil.which("clang-19") and "clang-19") or "clang"
 THUMB_CF = ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m7", "-mfpu=fpv5-d16",
@@ -179,15 +181,15 @@ def thumb_rt():
     return _RT_O
 
 
-def lane_thumb(d):
-    ll, bad = emit_ll(d, "thumb", ["--target=thumbv7em-none-eabihf"])
+def lane_thumb(d, opt="-O2", name="thumb"):
+    ll, bad = emit_ll(d, name, ["--target=thumbv7em-none-eabihf", opt])
     if bad:
         return bad
-    o = d / "thumb.o"
-    rc, out, err = sh([CLANG] + THUMB_CF + ["-O2", "-x", "ir", "-c", str(ll), "-o", str(o)], COMPILE_TIMEOUT)
+    o = d / f"{name}.o"
+    rc, out, err = sh([CLANG] + THUMB_CF + [opt, "-x", "ir", "-c", str(ll), "-o", str(o)], COMPILE_TIMEOUT)
     if rc != 0:
         return R("crash", detail="clang: " + first_err(err))
-    elf = d / "thumb.bin"
+    elf = d / f"{name}.bin"
     rc, out, err = sh(["ld.lld", "-static", "-e", "_start", str(o), str(thumb_rt()), "-o", str(elf)], 60)
     if rc != 0:
         return R("crash", detail="ld.lld: " + first_err(err))
@@ -201,6 +203,7 @@ LANE_FN = {
     "llvm": lane_llvm,
     "llvm0": lambda d: lane_llvm(d, "-O0", "llvm0"),
     "thumb": lane_thumb,
+    "thumbz": lambda d: lane_thumb(d, "-Oz", "thumbz"),
 }
 
 
@@ -298,12 +301,14 @@ def main():
     for ln in lanes:
         if ln not in LANE_FN:
             ap.error(f"unknown lane {ln}")
-    if any(ln in ("llvm", "llvm0", "thumb") for ln in lanes) and not HOST_AC.exists():
+    if any(ln in ("llvm", "llvm0", "thumb", "thumbz") for ln in lanes) and not HOST_AC.exists():
         print(f"no {HOST_AC}: bootstrap it (scripts/_adder_cc.sh adder_cc_bootstrap)", file=sys.stderr)
         return 2
-    if "thumb" in lanes and not shutil.which("qemu-arm"):
-        print("qemu-arm missing: dropping the thumb lane", file=sys.stderr)
-        lanes.remove("thumb")
+    if not shutil.which("qemu-arm"):
+        for ln in ("thumb", "thumbz"):
+            if ln in lanes:
+                print(f"qemu-arm missing: dropping the {ln} lane", file=sys.stderr)
+                lanes.remove(ln)
     if any(ln in ("ad", "adopt") for ln in lanes):
         import ad_codegen_host as ach
         ach.build_driver()

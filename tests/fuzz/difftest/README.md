@@ -12,6 +12,7 @@ and compares each output with the C version built by clang at -O0:
 | `ad`, `adopt` | the self-hosted native backend (codegen.ad), `--opt` off / on, through `../ad_codegen_host.py` |
 | `llvm`, `llvm0` | `host_ac --backend=llvm`, clang `-O2` / `-O0`, x86_64, run on the host |
 | `thumb` | `host_ac --backend=llvm --target=thumbv7em-none-eabihf`, clang `-O2`, linked with `rt_thumb.c`, run under `qemu-arm -cpu cortex-m7` |
+| `thumbz` | the same at `-Oz`: `host_ac -Oz` (every function `minsize optsize`), clang `-Oz` |
 
 A lane that refuses a program with a clean error counts as `reject`. A lane
 that crashes, hangs, emits IR clang refuses, or prints something else is a

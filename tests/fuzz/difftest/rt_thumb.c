@@ -109,6 +109,13 @@ __attribute__((naked)) void __aeabi_ldivmod(void)
 /* ---- 64-bit integer <-> float (base PCS: values in core registers) ---
  * Exact: hi * 2^32 and lo are both exact doubles, so their sum is rounded
  * once, as a correctly rounded conversion must be. */
+/* 64-bit shifts: LLVM calls these for a `minsize` function (-Oz) instead of
+ * expanding the shift inline.  This file is compiled -O2, where the shift
+ * below is expanded, so they do not call themselves. */
+uint64_t __aeabi_llsl(uint64_t v, int n) { return v << n; }
+uint64_t __aeabi_llsr(uint64_t v, int n) { return v >> n; }
+int64_t __aeabi_lasr(int64_t v, int n) { return v >> n; }
+
 __attribute__((pcs("aapcs"))) double __aeabi_ul2d(uint64_t v)
 {
     return (double)(uint32_t)(v >> 32) * 4294967296.0 + (double)(uint32_t)v;
