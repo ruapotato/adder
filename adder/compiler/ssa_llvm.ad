@@ -167,6 +167,7 @@ from compiler.codegen import (
     glob_lookup,
     glob_init_str,
     cg_llvm_lane,
+    func_is_noinline,
 )
 
 # =======================================================================
@@ -2415,6 +2416,8 @@ def llvm_emit_function(fn: uint32, entry: uint32):
         ll_puts(" minsize optsize")
     elif cg_llvm_optsize == 1:
         ll_puts(" optsize")
+    if func_is_noinline(fn) != 0:
+        ll_puts(" noinline")              # @noinline: C's __attribute__((noinline))
     ll_puts(" {\n")
     llvm_cur_fn = fn
 

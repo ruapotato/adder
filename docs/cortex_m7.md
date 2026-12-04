@@ -99,6 +99,16 @@ to host_ac as well as to clang.
 `--llvm-optsize` / `--llvm-minsize` are the older spellings of the same
 attributes and stay in force whatever `-O` says. All three LLVM targets.
 
+`@noinline` on a function is C's `__attribute__((noinline))`: its define
+gets the `noinline` attribute, on every LLVM target, and clang keeps the
+calls.  Hamnix Micro's kernel needs it where one small function changes
+LLVM's inlining of everything around it: the message ring's `kmesg_put`
+inlined into `kputc` made LLVM stop inlining `kputc` and inline `kputs` and
+`kput_u64` at every caller instead, 20 KB more code on the Teensy at -O2;
+with `@noinline` on `kmesg_put` it is 1 KB (2026-12-04).
+`scripts/test_llvm_thumbv7em.sh` checks the attribute, the call clang keeps
+and the inlined control, and that it is refused on a class.
+
 At `-Oz` LLVM calls `__aeabi_llsl`, `__aeabi_llsr` and `__aeabi_lasr` for
 64-bit shifts instead of expanding them inline; the run-time must supply them
 (the firmware's `arch/armv7m/aeabi.S`, the tests' `rt_thumb.c`).

@@ -434,5 +434,25 @@ else
     bad "narrow_tail.ad: $(head -3 "$T/err")"
 fi
 
+echo "$TAG @noinline"
+# C's __attribute__((noinline)): the define carries `noinline`, clang -O2
+# keeps the call; the same function without it is inlined.  On a class it is
+# refused.
+if "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/noinline.ad "$T/ni.ll" 2>"$T/err" \
+        && "$CLANG" $CF -O2 -c "$T/ni.ll" -o "$T/ni.o" 2>>"$T/err"; then
+    expect_eq "@noinline: its define has the attribute" "$(grep -c '^define .*@bump_kept(.* noinline {$' "$T/ni.ll")" 1
+    expect_eq "@noinline: no other define has it" "$(grep -c 'noinline' "$T/ni.ll")" 1
+    # (an object file: the call's target is its relocation)
+    "$OBJDUMP" -dr --no-show-raw-insn "$T/ni.o" > "$T/ni.dis"
+    expect_eq "@noinline: main still calls bump_kept" "$(awk '/<main>:/,/^$/' "$T/ni.dis" | grep -cE 'R_ARM_THM_CALL\s+bump_kept')" 1
+    expect_eq "control: the plain function is inlined (no call)" "$(awk '/<main>:/,/^$/' "$T/ni.dis" | grep -cE 'R_ARM_THM_CALL\s+bump_plain')" 0
+else
+    bad "noinline.ad: $(head -3 "$T/err")"
+fi
+"$HOST_AC" --backend=llvm --target=$TRIPLE -Oz tests/thumbv7em/noinline.ad "$T/ni_oz.ll" 2>/dev/null
+expect_eq "@noinline with -Oz: minsize optsize noinline" "$(grep -c '^define .*@bump_kept(.* minsize optsize noinline {$' "$T/ni_oz.ll")" 1
+"$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/neg_noinline_class.ad "$T/nic.ll" 2>"$T/err"; rc=$?
+if [ $rc -ne 0 ] && grep -q "unsupported decorator" "$T/err"; then ok "@noinline on a class is refused"; else bad "@noinline on a class: exit $rc: $(head -2 "$T/err")"; fi
+
 if [ $fails -eq 0 ]; then echo "$TAG PASS"; exit 0; fi
 echo "$TAG FAIL ($fails assertion(s))"; exit 1

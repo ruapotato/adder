@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Fixture: @noinline names a function's code; on a class it means nothing and
+# is refused (reason 13, like any decorator without semantics).
+
+@noinline
+class Pair:
+    a: uint32
+    b: uint32
+
+def main() -> int32:
+    return 0

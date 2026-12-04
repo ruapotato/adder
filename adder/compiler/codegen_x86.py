@@ -1456,7 +1456,7 @@ class X86CodeGen:
                 # it has no default and a known type, so this loop
                 # accepts it transparently.
                 for m in decl.methods:
-                    _bad = [d for d in (m.decorators or []) if d != "unsafe"]
+                    _bad = [d for d in (m.decorators or []) if d not in ("unsafe", "noinline")]
                     if _bad:
                         raise CodeGenError(
                             f"x86: decorators are not supported "
@@ -1489,7 +1489,7 @@ class X86CodeGen:
                 # opt-in runtime safety checks in the whole function body (a
                 # function-level form of the `unsafe:` block — roadmap item 3).
                 # Any OTHER decorator is still rejected.
-                _bad = [d for d in (decl.decorators or []) if d != "unsafe"]
+                _bad = [d for d in (decl.decorators or []) if d not in ("unsafe", "noinline")]
                 if _bad:
                     raise CodeGenError(
                         f"x86: decorators are not supported "

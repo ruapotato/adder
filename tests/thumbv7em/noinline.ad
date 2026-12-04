@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Fixture for scripts/test_llvm_thumbv7em.sh: @noinline, C's
+# __attribute__((noinline)).  Two equal small functions; clang -O2 inlines
+# the plain one and must keep a call to the one marked @noinline.
+
+counter: uint32 = 0
+
+def bump_plain(n: uint32):
+    counter = counter + n
+
+@noinline
+def bump_kept(n: uint32):
+    counter = counter + n
+
+def main() -> int32:
+    bump_plain(3)
+    bump_kept(4)
+    return cast[int32](counter)
