@@ -87,12 +87,12 @@ def drv_dump_hex():
         col = col + 1
         if col >= 64:
             line[col] = 10        # '\n'
-            __syscall3(8, 1, cast[uint64](&line[0]), cast[uint64](col + 1))
+            __syscall3(8, 1, cast[uint64](&line[0]), cast[uint64](col) + 1)
             col = 0
         i = i + 1
     if col > 0:
         line[col] = 10
-        __syscall3(8, 1, cast[uint64](&line[0]), cast[uint64](col + 1))
+        __syscall3(8, 1, cast[uint64](&line[0]), cast[uint64](col) + 1)
 
 
 # Read the injected source at /src/input.ad into drv_src[]. Returns the
@@ -106,7 +106,7 @@ def drv_read_source() -> uint32:
         n: int64 = __syscall3(6,
                               cast[uint64](fd),
                               cast[uint64](&drv_src[0]) + cast[uint64](total),
-                              cast[uint64](DRV_SRC_CAP - total))
+                              cast[uint64](DRV_SRC_CAP) - cast[uint64](total))
         if n <= 0:
             break
         total = total + cast[uint32](n)

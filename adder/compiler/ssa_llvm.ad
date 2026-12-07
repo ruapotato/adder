@@ -844,7 +844,7 @@ def ll_put_hex64(v: uint64):
     ll_puts("0x")
     i: int32 = 15
     while i >= 0:
-        sh: uint64 = cast[uint64](cast[uint32](i) * 4)
+        sh: uint64 = cast[uint64](i) * 4
         d: uint32 = cast[uint32]((v >> sh) & cast[uint64](15))
         if d < 10:
             ll_putc(48 + d)               # '0'..'9'

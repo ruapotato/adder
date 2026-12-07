@@ -236,7 +236,7 @@ def ra_nl_load_file(path_addr: uint64, flag: uint8) -> uint32:
         n: int64 = __syscall3(0,
                               cast[uint64](fd),
                               cast[uint64](&ra_nl_buf[0]) + cast[uint64](total),
-                              cast[uint64](RA_NL_BUF_CAP - total))
+                              cast[uint64](RA_NL_BUF_CAP) - cast[uint64](total))
         if n <= 0:
             break
         total = total + cast[uint32](n)

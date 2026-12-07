@@ -136,12 +136,12 @@ def dump_hex():
         col = col + 1
         if col >= 64:
             line[col] = 10        # '\n'
-            sys_write(1, &line[0], cast[uint64](col + 1))
+            sys_write(1, &line[0], cast[uint64](col) + 1)
             col = 0
         i = i + 1
     if col > 0:
         line[col] = 10
-        sys_write(1, &line[0], cast[uint64](col + 1))
+        sys_write(1, &line[0], cast[uint64](col) + 1)
 
 
 def main() -> int32:

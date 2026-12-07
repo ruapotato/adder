@@ -335,12 +335,12 @@ def dump_hex(buf: Ptr[uint8], n: uint32):
         col = col + 1
         if col >= 64:
             line[col] = 10
-            sys_write(1, &line[0], cast[uint64](col + 1))
+            sys_write(1, &line[0], cast[uint64](col) + 1)
             col = 0
         i = i + 1
     if col > 0:
         line[col] = 10
-        sys_write(1, &line[0], cast[uint64](col + 1))
+        sys_write(1, &line[0], cast[uint64](col) + 1)
 
 
 def read_source(path: Ptr[char]) -> uint32:
@@ -352,7 +352,7 @@ def read_source(path: Ptr[char]) -> uint32:
         n: int64 = sys_read(fd,
                             cast[Ptr[uint8]](cast[uint64](&cc_src[0]) +
                                              cast[uint64](total)),
-                            cast[uint64](CC_SRC_CAP - total))
+                            cast[uint64](CC_SRC_CAP) - cast[uint64](total))
         if n <= 0:
             break
         total = total + cast[uint32](n)

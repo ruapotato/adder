@@ -82,7 +82,7 @@ def read_source(path: Ptr[char]) -> uint32:
         n: int64 = sys_read(fd,
                             cast[Ptr[uint8]](cast[uint64](&cc_src[0]) +
                                              cast[uint64](total)),
-                            cast[uint64](CC_SRC_CAP - total))
+                            cast[uint64](CC_SRC_CAP) - cast[uint64](total))
         if n <= 0:
             break
         total = total + cast[uint32](n)

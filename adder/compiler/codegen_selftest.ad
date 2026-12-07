@@ -633,7 +633,7 @@ def emu_run_at(start_pc: uint32, arg0: uint64, arg1: uint64) -> uint64:
             # leaq disp8(%rbp),%rax: 48 8D 45 disp8  (frame-slot address)
             if b1 == 0x8D and cast[uint32](code[pc + 2]) == 0x45:
                 disp: uint32 = cast[uint32](code[pc + 3])
-                rax = cast[uint64](rbp + sext8_to_idx(disp))
+                rax = cast[uint64](cast[uint32](rbp + sext8_to_idx(disp)))
                 pc = pc + 4
                 continue
             # leaq rel32(%rip),%rax: 48 8D 05 rel32  (global/string address).
@@ -645,7 +645,7 @@ def emu_run_at(start_pc: uint32, arg0: uint64, arg1: uint64) -> uint64:
             if b1 == 0x8D and cast[uint32](code[pc + 2]) == 0x05:
                 rel: uint64 = emu_rel32(pc + 3)
                 ripend: uint32 = pc + 7
-                rax = cast[uint64](ripend + cast[uint32](rel))
+                rax = cast[uint64](cast[uint32](ripend + cast[uint32](rel)))
                 pc = pc + 7
                 continue
             # cmpq %rcx,%rax: 48 39 C8  (sets the compare flag for setcc)

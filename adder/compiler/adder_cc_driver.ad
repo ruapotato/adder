@@ -134,7 +134,7 @@ def read_source(path: Ptr[char]) -> uint32:
         n: int64 = sys_read(fd,
                             cast[Ptr[uint8]](cast[uint64](&cc_src[0]) +
                                              cast[uint64](total)),
-                            cast[uint64](CC_SRC_CAP - total))
+                            cast[uint64](CC_SRC_CAP) - cast[uint64](total))
         if n <= 0:
             break
         total = total + cast[uint32](n)
@@ -157,7 +157,7 @@ def write_elf(out_path: Ptr[char]) -> int32:
         n: int64 = sys_write(fd,
                              cast[Ptr[uint8]](cast[uint64](&elf_buf[0]) +
                                               cast[uint64](written)),
-                             cast[uint64](elf_len - written))
+                             cast[uint64](elf_len) - cast[uint64](written))
         if n <= 0:
             sys_close(fd)
             return -1

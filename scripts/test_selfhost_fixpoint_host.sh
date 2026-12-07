@@ -11,6 +11,14 @@
 # so the seed and the native backend gave the compiler's own source the same
 # meaning.  n2 == n3: the fixed point.  The LLVM IR the two write for the
 # compiler is compared too (the lane every shipped binary is built with).
+#
+# The seed and the x86 backend are frozen (David, 2026-12-07): stage1 to
+# stage3 are the compiler under the rules of before that day.  The LLVM lane
+# has the current rules (32-bit wrap, integer promotion), so a fourth
+# compiler is built from the LLVM IR with clang (when there is one) and must
+# write the same image and the same IR again: the compiler's source means
+# the same under both rule sets (scripts/test_compiler_frozen_subset.sh is
+# the static check of that).
 # --check-bounds: also build the compiler with the seed's bounds checks and
 # have it compile itself on both lanes (an out-of-bounds table write traps).
 set -uo pipefail
@@ -36,6 +44,22 @@ else echo "$TAG   FAIL: no fixed point"; rc=1; fi
 if build/cutover/host_ac.elf --backend=llvm "$S" "$W/l1.ll" 2>/dev/null && "$W/stage2" --backend=llvm "$S" "$W/l2.ll" 2>/dev/null \
         && cmp -s "$W/l1.ll" "$W/l2.ll"; then echo "$TAG   ok: the same LLVM IR from both"
 else echo "$TAG   FAIL: the LLVM IR of the seed-built and the self-built compiler differs"; rc=1; fi
+CLANG="${BENCH_CLANG:-}"
+if [ -z "$CLANG" ]; then
+    if command -v clang-19 >/dev/null 2>&1; then CLANG=clang-19; else CLANG=clang; fi
+fi
+if command -v "$CLANG" >/dev/null 2>&1; then
+    if "$CLANG" -O1 -w "$W/l1.ll" scripts/adder_llvm_runtime.c -o "$W/stage_llvm" 2>"$W/clang.log" \
+            && "$W/stage_llvm" "$S" "$W/nl.elf" 2>>"$W/clang.log" \
+            && "$W/stage_llvm" --backend=llvm "$S" "$W/ll.ll" 2>>"$W/clang.log" \
+            && cmp -s "$W/nl.elf" "$W/n1.elf" && cmp -s "$W/ll.ll" "$W/l1.ll"; then
+        echo "$TAG   ok: the compiler built through the LLVM lane (current rules) writes the same image and IR"
+    else
+        echo "$TAG   FAIL: the compiler built through the LLVM lane differs: $(head -c 200 "$W/clang.log")"; rc=1
+    fi
+else
+    echo "$TAG   note: no clang: the LLVM-built compiler is not compared"
+fi
 if [ "${1:-}" = "--check-bounds" ]; then
     if python3 -m compiler.adder compile --target=x86_64-linux --check-bounds "$S" -o "$W/ac_bounds" >"$W/b.log" 2>&1 \
             && "$W/ac_bounds" "$S" "$W/b.elf" 2>>"$W/b.log" && "$W/ac_bounds" --backend=llvm "$S" "$W/b.ll" 2>>"$W/b.log" \

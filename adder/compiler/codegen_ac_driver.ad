@@ -161,12 +161,12 @@ def dump_hex():
         col = col + 1
         if col >= 64:
             line[col] = 10        # '\n'
-            sys_write(1, &line[0], cast[uint64](col + 1))
+            sys_write(1, &line[0], cast[uint64](col) + 1)
             col = 0
         i = i + 1
     if col > 0:
         line[col] = 10
-        sys_write(1, &line[0], cast[uint64](col + 1))
+        sys_write(1, &line[0], cast[uint64](col) + 1)
 
 
 # Set to 1 by read_source() when /src/input.ad is LARGER than cc_src[]: the
@@ -189,7 +189,7 @@ def read_source() -> uint32:
         n: int64 = sys_read(fd,
                             cast[Ptr[uint8]](cast[uint64](&cc_src[0]) +
                                              cast[uint64](total)),
-                            cast[uint64](CC_SRC_CAP - total))
+                            cast[uint64](CC_SRC_CAP) - cast[uint64](total))
         if n <= 0:
             break
         total = total + cast[uint32](n)
