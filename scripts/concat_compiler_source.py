@@ -187,6 +187,7 @@ HOST_BUFFER_OVERRIDES = {
         ("glob_is_float: Array[1024, uint32]", "glob_is_float: Array[32768, uint32]"),
         ("glob_is_percpu: Array[1024, uint32]", "glob_is_percpu: Array[32768, uint32]"),
         ("glob_is_vol: Array[1024, uint32]", "glob_is_vol: Array[32768, uint32]"),
+        ("glob_init_str: Array[1024, uint32]", "glob_init_str: Array[32768, uint32]"),
         ("MAX_DATA_FIXUPS: uint32 = 8192", "MAX_DATA_FIXUPS: uint32 = 131072"),
         ("df_at: Array[8192, uint32]", "df_at: Array[131072, uint32]"),
         ("df_data_off: Array[8192, uint32]", "df_data_off: Array[131072, uint32]"),
@@ -324,6 +325,14 @@ HOST_BUFFER_OVERRIDES = {
         ("ssa_local_struct_is_ptr: Array[256, uint32]", "ssa_local_struct_is_ptr: Array[2048, uint32]"),
         ("ssa_local_fw: Array[256, uint32]", "ssa_local_fw: Array[2048, uint32]"),
         ("ssa_local_fntype: Array[256, uint32]", "ssa_local_fntype: Array[2048, uint32]"),
+        # (2026-12-07) these five were left at 256: ssa_build_function's clearing
+        # loop runs to NM_MAX for every function, so the seed-built host_ac wrote
+        # 1792 zero words past each of them on every function it lowered.
+        ("ssa_ptr_vol: Array[256, uint32]", "ssa_ptr_vol: Array[2048, uint32]"),
+        ("ssa_mem_estruct: Array[256, uint32]", "ssa_mem_estruct: Array[2048, uint32]"),
+        ("ssa_mem_efw: Array[256, uint32]", "ssa_mem_efw: Array[2048, uint32]"),
+        ("ssa_ptr_efw: Array[256, uint32]", "ssa_ptr_efw: Array[2048, uint32]"),
+        ("ssa_local_tnode: Array[256, uint32]", "ssa_local_tnode: Array[2048, uint32]"),
         ("SSA_BB_MAX: uint32 = 1024", "SSA_BB_MAX: uint32 = 4096"),
         ("sb_first_val: Array[1024, uint32]", "sb_first_val: Array[4096, uint32]"),
         ("sb_last_val: Array[1024, uint32]", "sb_last_val: Array[4096, uint32]"),
@@ -407,7 +416,8 @@ _NM_INDEXED = {
                "ssa_mem_addr", "ssa_mem_esz", "ssa_mem_esgn", "ssa_mem_isarr",
                "ssa_mem_rowstride", "ssa_ptr_esz", "ssa_ptr_esgn",
                "ssa_local_struct", "ssa_local_struct_is_ptr", "ssa_local_fw",
-               "ssa_local_fntype"],
+               "ssa_local_fntype", "ssa_ptr_vol", "ssa_mem_estruct",
+               "ssa_mem_efw", "ssa_ptr_efw", "ssa_local_tnode"],
 }
 
 
@@ -428,6 +438,11 @@ def _check_nm_lockstep(mod, text):
                 text):
             if int(mm.group(1)) != nm:
                 stale.append("%s[%s] (want %d)" % (name, mm.group(1), nm))
+    if mod == "ssa.ad":
+        # every ssa_* array of the on-device 256 entries is a per-name table:
+        # one added to ssa.ad and not to the two lists is caught here
+        for mm in re.finditer(r"\n(ssa_[A-Za-z0-9_]*): Array\[256,", text):
+            stale.append("%s[256] (want %d)" % (mm.group(1), nm))
     if mod == "cfg.ad":
         lv = re.search(r"\nLV_WORDS: uint32 = (\d+)", text)
         if lv and int(lv.group(1)) != nm // 32:
@@ -543,6 +558,20 @@ def apply_host_buffer_overrides(mod, text):
     # is the one most likely to be raised in cfg.ad and forgotten in regalloc.ad
     # or ssa.ad.
     _check_nm_lockstep(mod, text)
+
+    # The per-global tables (glob_define writes every one at glob_count, up to
+    # the raised MAX_GLOBALS): one left at the on-device 1024 is written out of
+    # bounds by any unit with more globals than that (the compiler itself, a
+    # kernel).  glob_init_str was (2026-12-07): the stray zeros fell on other
+    # tables, harmlessly in the seed's layout, and in the self-built
+    # compiler's on the names (it could not compile itself).
+    if mod == "codegen.ad" and re.search(r"\nMAX_GLOBALS: uint32 = (?!1024\b)\d+", text):
+        left = re.findall(r"\n(glob_[A-Za-z0-9_]*): Array\[1024,", text)
+        if left:
+            raise SystemExit(
+                "[concat] ERROR: host build raised MAX_GLOBALS but left per-global "
+                "array(s) at 1024: %s. Add them to "
+                "HOST_BUFFER_OVERRIDES['codegen.ad']." % ", ".join(left))
 
     prefixes = {"lexer.ad": "tok_", "parser.ad": "nd_"}.get(mod)
     if prefixes is not None:
