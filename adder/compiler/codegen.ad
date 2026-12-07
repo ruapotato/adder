@@ -921,6 +921,8 @@ def cg_err_text() -> Ptr[char]:
         return "duplicate top-level definition (a function, global or class name is defined twice)"
     if cg_err_reason == 30:
         return "a global array's initializer must be a list of constants that fits the array (or a string, for a byte array)"
+    if cg_err_reason == 31:
+        return "`t /= v` or `t %= v` whose operands are converted to a 32-bit type (a signed with an unsigned one), with a call in t: write `x = x / v` on a temporary (t would be evaluated twice)"
     return "unknown"
 
 
@@ -20160,13 +20162,14 @@ def ps_audit(x: uint32, kind: uint32, at: uint32):
     ps_audit_n = ps_audit_n + 1
 
 
-# 1 when x is a 32-bit operation the rewrite cut that can pass below zero or
+# 1 when x is a uint32 operation the rewrite cut that can pass below zero or
 # has every bit above set: a difference, a negation, a complement (or a sum
 # or product of one).  Its uncut word (the rules before 2026-12-07, which the
 # frozen seed and x86 backend keep) differs from the cut one whenever that
-# happens, and a `>>`, `/` or `%` of it gives another answer then.
+# happens, and a `>>`, `/` or `%` of it gives another answer then.  (An int32
+# difference below zero is the same word in both.)
 def ps_c32_below(x: uint32) -> uint32:
-    if ps_is_c32_cast(x) == 0:
+    if ps_is_c32_cast(x) == 0 or nd_aux[nd_a[x]] != 8:
         return 0
     b: uint32 = nd_b[x]
     if nd_kind[b] == ND_UNARY:
@@ -20266,27 +20269,84 @@ def ps_lit_val(x: uint32, ok: Ptr[uint32]) -> int64:
 
 # Operand x of a comparison, `/` or `%` done in the 32-bit class c: x as a
 # value of that type (a new cast node), or x itself when it is one already.
-def ps_c32_conv(x: uint32, c: uint32) -> uint32:
+ps_conv_line: uint32 = 0             # the operation ps_c32_conv works for
+
+
+# 1 when x's word is already its value in the 32-bit class c (no conversion).
+def ps_c32_same(x: uint32, c: uint32) -> uint32:
     if x == 0:
-        return x
+        return 1
     xc: uint32 = ps_ity(x)
     if xc == c:
-        return x
+        return 1
     if nd_kind[x] == ND_INT_LIT and nd_num[x] <= 0x7FFFFFFF:
-        return x                        # the same value in either type
+        return 1                        # the same value in either type
     if xc == PS_LIT:
         # an expression of literals whose int64 value is one of the type's
         # (`-128`, `0xFFFFFFFF` for a uint32, `4096 - 1`): the same word
         lok: uint32 = 1
         lv: int64 = ps_lit_val(x, &lok)
         if lok != 0 and (c & 3) == 2 and lv >= -2147483648 and lv <= 2147483647:
-            return x
+            return 1
         if lok != 0 and (c & 3) == 1 and lv >= 0 and lv <= 4294967295:
-            return x
+            return 1
     if xc != PS_LIT and (xc & 3) == 1 and (c & 3) == 2 and (xc >> 4) < 4:
-        return x                        # uint8/uint16 in int32: the same value
+        return 1                        # uint8/uint16 in int32: the same value
     if xc != PS_LIT and (xc & 3) == (c & 3) and (xc >> 4) < 4:
-        return x                        # a narrower one of the same kind
+        return 1                        # a narrower one of the same kind
+    return 0
+
+
+# A copy of the expression e, for an expression that is read twice: a name,
+# a literal, an index, field, cast, unary or binary operation of those; 0
+# for anything else (a call: it must not run twice).
+def ps_clone(e: uint32) -> uint32:
+    if e == 0:
+        return 0
+    k: uint32 = nd_kind[e]
+    ca: uint32 = 0
+    cb: uint32 = 0
+    if k == ND_IDENT or k == ND_INT_LIT or k == ND_CHAR_LIT or k == ND_BOOL_LIT:
+        ca = 0
+    elif k == ND_UNARY or k == ND_MEMBER:
+        ca = ps_clone(nd_a[e])
+        if ca == 0:
+            return 0
+    elif k == ND_INDEX or (k == ND_BINARY and chain_is(e) == 0):
+        ca = ps_clone(nd_a[e])
+        cb = ps_clone(nd_b[e])
+        if ca == 0 or cb == 0:
+            return 0
+    elif k == ND_CAST:
+        ca = nd_a[e]                    # the type node, shared
+        cb = ps_clone(nd_b[e])
+        if cb == 0:
+            return 0
+    else:
+        return 0
+    n: uint32 = node_new(k)
+    if n == 0:
+        return 0
+    nd_aux[n] = nd_aux[e]
+    nd_num[n] = nd_num[e]
+    nd_name_off[n] = nd_name_off[e]
+    nd_name_len[n] = nd_name_len[e]
+    nd_name2_off[n] = nd_name2_off[e]
+    nd_name2_len[n] = nd_name2_len[e]
+    nd_a[n] = ca
+    nd_b[n] = cb
+    nd_line[n] = nd_line[e]
+    nd_tvol[n] = nd_tvol[e]
+    nd_sgn[n] = nd_sgn[e]
+    return n
+
+
+def ps_c32_conv(x: uint32, c: uint32) -> uint32:
+    if x == 0:
+        return x
+    if ps_c32_same(x, c) != 0:
+        return x
+    xc: uint32 = ps_ity(x)
     if ps_pa_on != 0 and (c & 3) == 1 and nd_kind[x] == ND_CAST and (nd_name2_len[x] == PS_PROM_MARK or nd_name2_len[x] == PS_PROMV_MARK) and ps_nonneg(x) == 0:
         xo: uint32 = ps_ity_o(x)
         if xo != 0 and xo != PS_LIT and (xo & 3) == 1 and (xo >> 4) < 4:
@@ -20305,6 +20365,8 @@ def ps_c32_conv(x: uint32, c: uint32) -> uint32:
         # (the operand's own word was used before: a negative int32 with a
         # uint32, a literal that does not fit)
         ps_audit_line[ps_audit_n] = nd_line[x]
+        if nd_line[x] == 0:
+            ps_audit_line[ps_audit_n] = ps_conv_line    # (a name has no line)
         ps_audit_kind[ps_audit_n] = 7
         ps_audit_n = ps_audit_n + 1
     return n
@@ -20369,6 +20431,7 @@ def ps_c32(e: uint32):
             ps_audit(nd_a[e], 2, e)     # a 64-bit operation of a cut value
             ps_audit(nd_b[e], 2, e)
         if ps_is_c32(cc) != 0 and (cmp != 0 or op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD):
+            ps_conv_line = nd_line[e]
             nd_a[e] = ps_c32_conv(nd_a[e], cc)
             nd_b[e] = ps_c32_conv(nd_b[e], cc)
     if arith != 0:
@@ -20777,6 +20840,33 @@ def ps_stmt(s: uint32):
             aft: uint32 = ps_expr_type(nd_a[s])
             if type_float_width(aft) != 0 and ps_float_width(nd_b[s]) == 0:
                 nd_b[s] = ps_float_coerced(nd_b[s], aft)
+        # `t /= v`, `t %= v` whose common type is a 32-bit one that t or v is
+        # not of (`i32 /= u32`, `u32 %= i8`): the operands are converted to
+        # it, as C converts them, so it is written out as `t = t / v` (t is
+        # read twice: only for a t that is a name or an index/field path of
+        # plain values; any other is refused, reason 31).  Before 2026-12-07 the words were divided as they
+        # were: -9 in an int32 divided by a uint32 7 gave -1840700271, not
+        # C's 613566755.
+        if cg_llvm_lane != 0 and (aug == AUGOP_DIV or aug == AUGOP_MOD) and ps_float_width(nd_a[s]) == 0 and ps_float_width(nd_b[s]) == 0:
+            acc: uint32 = ps_ity_common(ps_ity(nd_a[s]), ps_ity(nd_b[s]))
+            if ps_is_c32(acc) != 0 and (ps_c32_same(nd_a[s], acc) == 0 or ps_c32_same(nd_b[s], acc) == 0):
+                tcl: uint32 = ps_clone(nd_a[s])
+                dbn: uint32 = node_new(ND_BINARY)
+                if tcl != 0 and dbn != 0:
+                    nd_aux[dbn] = BINOP_DIV
+                    if aug == AUGOP_MOD:
+                        nd_aux[dbn] = BINOP_MOD
+                    nd_a[dbn] = tcl
+                    nd_b[dbn] = nd_b[s]
+                    nd_line[dbn] = nd_line[s]
+                    ps_note_sgn(dbn)
+                    ps_c32(dbn)
+                    nd_aux[s] = AUGOP_NONE
+                    nd_b[s] = dbn
+                    return
+                if tcl == 0:
+                    cg_fail(31, s)      # (not divided as the words are)
+                    return
         # `t /= v`, `t %= v` are done in the common type of t and v, `t >>= n`
         # in t's type (LANGUAGE.md "Signedness of operations").
         if (aug == AUGOP_DIV or aug == AUGOP_MOD) and ps_float_width(nd_a[s]) == 0 and ps_float_width(nd_b[s]) == 0:

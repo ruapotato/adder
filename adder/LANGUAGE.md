@@ -331,7 +331,11 @@ The operations then are:
   `int32`).
 * `t /= v`, `t %= v`, `t >>= n` are `t = t / v`, `t = t % v`,
   `t = t >> n`: the common type of `t` and `v`, the promoted type of `t`;
-  the result is stored (cut) into `t`.
+  the result is stored (cut) into `t`. So `i32 /= u32` is a `uint32`
+  division of the converted `i32`, as in C (-9 by 7 is 613566755). One
+  limit: when that conversion is needed and `t` contains a call
+  (`a[f()] /= u` with an `int32` element and a `uint32` u), the statement
+  is refused (reason 31): write `x = x / u` on a temporary.
 * `cast[float64](x)` (or an integer operand of a float operation):
   unsigned if `x`'s type is unsigned.
 

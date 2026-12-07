@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# `t /= v` whose operands must be converted to a 32-bit type (an int32
+# element divided by a uint32: C converts the int32 to unsigned) is written
+# out by the compiler as `t = t / v`; when t contains a call that cannot be
+# done (the call would run twice), and dividing the two words as they are
+# would not be C's answer, so the statement is refused.
+# rules: current
+# expect-error: evaluated twice
+arr: Array[4, int32]
+
+def idx() -> uint32:
+    return 1
+
+def main() -> int32:
+    w: uint32 = 7
+    arr[1] = -9
+    arr[idx()] /= w
+    return 0

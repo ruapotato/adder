@@ -42,6 +42,7 @@ def b(c: bool):
 
 
 tab: Array[4, uint8] = [11, 22, 33, 44]
+arr32: Array[4, int32]
 
 def diff64(x: uint8, y: uint8) -> int64:
     return x - y
@@ -129,4 +130,18 @@ def main() -> int32:
     g: uint8 = 255
     g >>= 4
     pr(g)                            # 15
+    q32: int32 = -9
+    w7: uint32 = 7
+    q32 /= w7                        # as q32 = q32 / w7: a uint32 division
+    pi(q32)                          # 613566755
+    r32: int32 = -9
+    r32 %= w7
+    pi(r32)                          # 2
+    arr32[1] = -9
+    arr32[1] /= w7
+    pi(arr32[1])                     # 613566755
+    u100: uint32 = 100
+    s7: int8 = -7
+    u100 /= s7                       # -7 is 4294967289 as a uint32
+    pr(u100)                         # 0
     return 0
