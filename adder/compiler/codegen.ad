@@ -12212,7 +12212,7 @@ def asm_parse_dec(s: uint32, e: uint32) -> uint64:
         c: uint32 = cast[uint32](strbuf[p])
         if c < 48 or c > 57:
             return v
-        v = v * 10 + cast[uint64](c - 48)
+        v = v * 10 + (cast[uint64](c) - 48)
         p = p + 1
     return v
 
@@ -17916,8 +17916,8 @@ def enum_extract_expr(ev0: uint32, i: uint32, toff: uint32, tlen: uint32) -> uin
     ft: uint32 = ef_type_node[fs + i]
     word: uint32 = mk_ident(toff, tlen)
     if type_signedness(ft) == 2:
-        shl: uint32 = mk_binary(BINOP_SHL, word, mk_int_lit(cast[uint64](64 - off - w)))
-        return mk_binary(BINOP_SHR, mk_cast_i64(shl), mk_int_lit(cast[uint64](64 - w)))
+        shl: uint32 = mk_binary(BINOP_SHL, word, mk_int_lit(64 - cast[uint64](off) - cast[uint64](w)))
+        return mk_binary(BINOP_SHR, mk_cast_i64(shl), mk_int_lit(64 - cast[uint64](w)))
     mask: uint64 = (cast[uint64](1) << w) - cast[uint64](1)
     shifted: uint32 = mk_binary(BINOP_SHR, word, mk_int_lit(cast[uint64](off)))
     return mk_binary(BINOP_BIT_AND, shifted, mk_int_lit(mask))
@@ -19560,19 +19560,24 @@ def ps_scaled(intnode: uint32, size: uint32, line: uint32) -> uint32:
 
 
 # ---------------------------------------------------------------------------
-# Signedness of operations (LANGUAGE.md "Signedness of operations"): C's usual
-# arithmetic conversions, on Adder's explicit widths and without C's integer
-# promotion.  The integer CLASS of an expression is 0 (not an integer, or not
+# Signedness of operations (LANGUAGE.md "Signedness of operations"): C's
+# integer promotion and usual arithmetic conversions, on Adder's explicit
+# widths.  The integer CLASS of an expression is 0 (not an integer, or not
 # known here), PS_LIT (an integer literal, or an expression of literals only:
 # it takes the other operand's type) or sgn | (bytes << 4), sgn 1 = unsigned,
 # 2 = signed:
 #   * a variable, field, element, call, cast or `*p` has its declared type;
 #     bool and char are 1-byte unsigned, a Ptr (or an array, which decays to
 #     its address) an 8-byte unsigned;
-#   * `-x` and `~x` have x's type; `x << n` and `x >> n` have x's type;
+#   * an operand of a type narrower than 32 bits (int8, uint8, int16, uint16,
+#     bool, char) is PROMOTED to int32 before any arithmetic, shift,
+#     comparison, unary - or ~ (ps_prom; David, 2026-12-07: C's integer
+#     promotion.  Until then the narrow type was kept);
+#   * `-x` and `~x` have x's promoted type; `x << n` and `x >> n` too;
 #   * `a op b` (+ - * / // % & | ^) and `c ? a : b` have the COMMON type of the
-#     two: one class if both are the same sign (the wider); if they differ, the
-#     signed type if it is wider than the unsigned one, else the unsigned one;
+#     two promoted types: one class if both are the same sign (the wider); if
+#     they differ, the signed type if it is wider than the unsigned one, else
+#     the unsigned one;
 #   * a comparison, `and`, `or`, `not` is a bool.
 # `/ // % < <= > >=` use the common type of their operands, `>>` its left
 # operand's type, an int -> float conversion its operand's; a class that is
@@ -19618,7 +19623,7 @@ def ps_rep_n(v0: uint32):
         i = i - 1
         d[i] = cast[uint8](48 + v % 10)
         v = v / 10
-    __syscall3(1, 2, cast[uint64](&d[i]), cast[uint64](11 - i))
+    __syscall3(1, 2, cast[uint64](&d[i]), 11 - cast[uint64](i))
 
 
 # 1 when `e` is an arithmetic result whose 64-bit word can lie outside its
@@ -19675,7 +19680,25 @@ def ps_ity_of_type(t: uint32) -> uint32:
     return sg | (prim_type_size(t) << 4)
 
 
-def ps_ity_common(a: uint32, b: uint32) -> uint32:
+# C's integer promotion: a type narrower than 32 bits becomes int32 (which
+# holds every value of it).
+def ps_prom(c: uint32) -> uint32:
+    if c == 0 or c == PS_LIT or cg_llvm_lane == 0:
+        return c                        # (the x86 backend: the frozen rules)
+    if (c >> 4) < 4:
+        return 2 | (4 << 4)
+    return c
+
+
+def ps_ity_common(a0: uint32, b0: uint32) -> uint32:
+    if a0 == 0 or b0 == 0:
+        return 0
+    return ps_ity_common_o(ps_prom(a0), ps_prom(b0))
+
+
+# The common type of two classes as they are (no promotion: the rule before
+# 2026-12-07, kept for --promote-audit; on promoted classes, the rule).
+def ps_ity_common_o(a: uint32, b: uint32) -> uint32:
     if a == 0 or b == 0:
         return 0
     if a == PS_LIT:
@@ -19715,7 +19738,7 @@ def ps_ity(e: uint32) -> uint32:
     if k == ND_UNARY:
         uop: uint32 = nd_aux[e]
         if uop == UNOP_NEG or uop == UNOP_BIT_NOT:
-            return ps_ity(nd_a[e])
+            return ps_prom(ps_ity(nd_a[e]))
         if uop == UNOP_NOT:
             return 1 | (1 << 4)
         if uop == UNOP_ADDR:
@@ -19724,7 +19747,7 @@ def ps_ity(e: uint32) -> uint32:
     if k == ND_BINARY:
         op: uint32 = nd_aux[e]
         if op == BINOP_SHL or op == BINOP_SHR:
-            return ps_ity(nd_a[e])
+            return ps_prom(ps_ity(nd_a[e]))
         if op == BINOP_ADD or op == BINOP_SUB or op == BINOP_MUL or op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD or op == BINOP_BIT_AND or op == BINOP_BIT_OR or op == BINOP_BIT_XOR:
             if ps_float_width(e) != 0:
                 return 0
@@ -19738,6 +19761,36 @@ def ps_ity(e: uint32) -> uint32:
     if k == ND_CONDITIONAL:
         return ps_ity_common(ps_ity(nd_b[e]), ps_ity(nd_c[e]))
     return ps_ity_of_type(ps_expr_type(e))
+
+
+# The class `e` had before integer promotion (the rule until 2026-12-07), for
+# --promote-audit: ps_ity without ps_prom, looking through the casts the
+# 32-bit rewrite (ps_c32) has put around the operations below `e`.
+def ps_ity_o(e0: uint32) -> uint32:
+    e: uint32 = ps_rw_inner(e0)
+    if e == 0:
+        return 0
+    k: uint32 = nd_kind[e]
+    if k == ND_UNARY:
+        uop: uint32 = nd_aux[e]
+        if uop == UNOP_NEG or uop == UNOP_BIT_NOT:
+            return ps_ity_o(nd_a[e])
+        return ps_ity(e)
+    if k == ND_BINARY:
+        op: uint32 = nd_aux[e]
+        if op == BINOP_SHL or op == BINOP_SHR:
+            return ps_ity_o(nd_a[e])
+        if op == BINOP_ADD or op == BINOP_SUB or op == BINOP_MUL or op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD or op == BINOP_BIT_AND or op == BINOP_BIT_OR or op == BINOP_BIT_XOR:
+            if ps_float_width(e) != 0:
+                return 0
+            pt: uint32 = ps_expr_type(e)
+            if pt != 0 and nd_kind[pt] == ND_PTR_TYPE:
+                return 1 | (8 << 4)
+            return ps_ity_common_o(ps_ity_o(nd_a[e]), ps_ity_o(nd_b[e]))
+        return ps_ity(e)
+    if k == ND_CONDITIONAL:
+        return ps_ity_common_o(ps_ity_o(nd_b[e]), ps_ity_o(nd_c[e]))
+    return ps_ity(e)
 
 
 # The signedness (1/2) an operation of integer class `c` is done with; 0 if
@@ -19760,7 +19813,8 @@ def ps_note_ctx(e: uint32, sg: uint32):
 def ps_note_sgn(e: uint32):
     op: uint32 = nd_aux[e]
     if op == BINOP_SHR:
-        ps_note_ctx(nd_a[e], ps_ity_sgn(ps_ity(nd_a[e])))
+        ps_note_ctx(nd_a[e], ps_ity_sgn(ps_prom(ps_ity(nd_a[e]))))
+        ps_pa_sign(nd_a[e], 0, 4, e)
         return
     rel: uint32 = 0
     if op == BINOP_LT or op == BINOP_LTE or op == BINOP_GT or op == BINOP_GTE or op == BINOP_EQ or op == BINOP_NEQ:
@@ -19771,9 +19825,13 @@ def ps_note_sgn(e: uint32):
         while chain_is(cur) != 0:
             lk: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_b[nd_a[cur]]), ps_ity(nd_b[cur])))
             nd_sgn[cur] = (nd_sgn[cur] & 3) | (lk << 2)
+            if nd_aux[cur] != BINOP_EQ and nd_aux[cur] != BINOP_NEQ:
+                ps_pa_sign(nd_b[nd_a[cur]], nd_b[cur], 1, cur)
             cur = nd_a[cur]
         lk0: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_a[cur]), ps_ity(nd_b[cur])))
         nd_sgn[cur] = (nd_sgn[cur] & 3) | (lk0 << 2)
+        if nd_aux[cur] != BINOP_EQ and nd_aux[cur] != BINOP_NEQ:
+            ps_pa_sign(nd_a[cur], nd_b[cur], 1, cur)
         return
     if op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD or op == BINOP_LT or op == BINOP_LTE or op == BINOP_GT or op == BINOP_GTE:
         if ps_float_width(nd_a[e]) != 0 or ps_float_width(nd_b[e]) != 0:
@@ -19781,6 +19839,12 @@ def ps_note_sgn(e: uint32):
         sg: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_a[e]), ps_ity(nd_b[e])))
         ps_note_ctx(nd_a[e], sg)
         ps_note_ctx(nd_b[e], sg)
+        if op == BINOP_MOD:
+            ps_pa_sign(nd_a[e], nd_b[e], 3, e)
+        elif op == BINOP_DIV or op == BINOP_IDIV:
+            ps_pa_sign(nd_a[e], nd_b[e], 2, e)
+        else:
+            ps_pa_sign(nd_a[e], nd_b[e], 1, e)
 
 
 # The Fn type of a call through a non-identifier callee (ps_expr), 0 if none.
@@ -19834,10 +19898,14 @@ def ps_fn_field_call(e: uint32) -> uint32:
 # arithmetic conversions: an int32 -1 compared with a uint32 is 0xFFFFFFFF).
 # Done here, once, as an AST rewrite every backend already compiles: the
 # operation `e` becomes `cast[T](e')` in place (e' a copy of it), an operand
-# x becomes `cast[T](x)`.  8- and 16-bit types are not promoted (as before:
-# LANGUAGE.md "Where this differs from C"), 64-bit types wrap at 64 bits.
+# x becomes `cast[T](x)`.  An operation on 8- and 16-bit operands is an int32
+# one (C's integer promotion, ps_prom), so it is cut the same way; 64-bit
+# types wrap at 64 bits.
 # ---------------------------------------------------------------------------
 PS_C32_MARK: uint32 = 3122          # nd_name2_len of a cast this rewrite made
+PS_PROM_MARK: uint32 = 3123         # ... around an operation that is int32 by
+                                    # promotion (its type was a narrow one)
+PS_PROMV_MARK: uint32 = 3124        # ... and whose value may leave int32
 PS_AUDIT_MAX: uint32 = 4096
 ps_audit_line: Array[4096, uint32]
 ps_audit_kind: Array[4096, uint32]
@@ -19871,13 +19939,252 @@ def ps_is_c32_cast(x: uint32) -> uint32:
     return 0
 
 
+# 1 when x is a cast the rewrite made (of any of the three marks).
+def ps_is_rw_cast(x: uint32) -> uint32:
+    if x != 0 and nd_kind[x] == ND_CAST and nd_name2_len[x] >= PS_C32_MARK and nd_name2_len[x] <= PS_PROMV_MARK:
+        return 1
+    return 0
+
+
+# x without the casts the rewrite put around it.
+def ps_rw_inner(x: uint32) -> uint32:
+    while ps_is_rw_cast(x) != 0:
+        x = nd_b[x]
+    return x
+
+
+# ---------------------------------------------------------------------------
+# --promote-audit: where C's integer promotion (2026-12-07) changes what a
+# program written for the rule before it does.  Before, an operation on
+# int8/uint8/int16/uint16 (bool, char) operands kept the narrow type's
+# signedness and its value was the uncut 64-bit word; now it is an int32
+# operation.  The words are the same while the value fits an int32, so the
+# places that can differ are:
+#   1-5  a `<` `<=` `>` `>=`, `/`, `%`, `>>` or integer -> float conversion
+#        whose signedness changed, with an operand that can be negative
+#        (`c - 48 < 10` with a uint8 c: unsigned before, signed now);
+#   6    an operation whose value may not fit an int32 (`u8 << 24`,
+#        `u16 * u16`: cut and sign-extended now) used where the bits above
+#        count: a comparison, `/`, `%`, `>>`, a float, a 64-bit operation,
+#        variable, argument, result or cast, an index;
+#   7    a narrow unsigned operation that can be negative, converted to
+#        uint32 for a comparison, `/` or `%` with a uint32 (before, the
+#        64-bit word was used: -1 was 2^64 - 1, now it is 2^32 - 1);
+#   8    a comparison, `/`, `%` or `>>` whose operand types the prepass does
+#        not know: the backend's own rule decides it, without promotion.
+# ---------------------------------------------------------------------------
+PS_PA_MAX: uint32 = 16384
+ps_pa_line: Array[16384, uint32]
+ps_pa_kind: Array[16384, uint32]
+ps_pa_n: uint32 = 0
+ps_pa_on: uint32 = 0                 # --promote-audit given
+ps_proms: uint32 = 0                 # operations that are int32 by promotion
+
+
+def ps_pa(kind: uint32, at: uint32):
+    if ps_pa_on == 0 or ps_pa_n >= PS_PA_MAX:
+        return
+    if ps_pa_n != 0 and ps_pa_line[ps_pa_n - 1] == nd_line[at] and ps_pa_kind[ps_pa_n - 1] == kind:
+        return                          # once a line and kind
+    ps_pa_line[ps_pa_n] = nd_line[at]
+    ps_pa_kind[ps_pa_n] = kind
+    ps_pa_n = ps_pa_n + 1
+
+
+def ps_bitlen(v: uint64) -> uint32:
+    n: uint32 = 0
+    while v != 0:
+        n = n + 1
+        v = v >> 1
+    return n
+
+
+# An upper bound on the bits of e's magnitude (64 = not known): an operation
+# by promotion whose bound reaches 32 may leave int32.
+def ps_bits(e0: uint32) -> uint32:
+    e: uint32 = ps_rw_inner(e0)
+    if e == 0:
+        return 64
+    k: uint32 = nd_kind[e]
+    r: uint32 = 64
+    if k == ND_INT_LIT:
+        r = ps_bitlen(nd_num[e])
+    elif k == ND_CHAR_LIT:
+        r = 8
+    elif k == ND_BOOL_LIT:
+        r = 1
+    elif k == ND_UNARY and (nd_aux[e] == UNOP_NEG or nd_aux[e] == UNOP_BIT_NOT):
+        r = ps_bits(nd_a[e]) + 1
+    elif k == ND_UNARY and nd_aux[e] == UNOP_NOT:
+        r = 1
+    elif k == ND_BINARY:
+        op: uint32 = nd_aux[e]
+        ba: uint32 = ps_bits(nd_a[e])
+        bb: uint32 = ps_bits(nd_b[e])
+        mx: uint32 = ba
+        mn: uint32 = bb
+        if bb > ba:
+            mx = bb
+            mn = ba
+        if op == BINOP_ADD or op == BINOP_SUB:
+            r = mx + 1
+        elif op == BINOP_MUL:
+            r = ba + bb
+        elif op == BINOP_BIT_AND:
+            r = mx
+            if nd_kind[nd_a[e]] == ND_INT_LIT or nd_kind[nd_b[e]] == ND_INT_LIT:
+                r = mn
+        elif op == BINOP_BIT_OR or op == BINOP_BIT_XOR:
+            r = mx
+        elif op == BINOP_SHL:
+            r = ba + 31
+            if nd_kind[nd_b[e]] == ND_INT_LIT and nd_num[nd_b[e]] < 64:
+                r = ba + cast[uint32](nd_num[nd_b[e]])
+        elif op == BINOP_SHR or op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD:
+            r = ba
+        elif (op >= BINOP_EQ and op <= BINOP_GTE) or op == BINOP_AND or op == BINOP_OR:
+            r = 1
+    elif k == ND_CONDITIONAL:
+        r = ps_bits(nd_b[e])
+        if ps_bits(nd_c[e]) > r:
+            r = ps_bits(nd_c[e])
+    else:
+        c: uint32 = ps_ity(e)
+        if c != 0 and c != PS_LIT:
+            r = (c >> 4) * 8
+    if r > 64:
+        r = 64
+    return r
+
+
+# 1 when e's value cannot be negative (as the int32 or wider signed value it
+# is now): then a signed and an unsigned operation on it agree.
+def ps_nonneg(e: uint32) -> uint32:
+    if e == 0:
+        return 0
+    k: uint32 = nd_kind[e]
+    if k == ND_INT_LIT:
+        if nd_num[e] < cast[uint64](0x8000000000000000):
+            return 1
+        return 0
+    if k == ND_CHAR_LIT or k == ND_BOOL_LIT:
+        return 1
+    if k == ND_CAST and nd_name2_len[e] == PS_PROMV_MARK:
+        return 0
+    if (k == ND_CAST and nd_name2_len[e] == PS_PROM_MARK) or k == ND_UNARY or k == ND_BINARY:
+        b: uint32 = e
+        if k == ND_CAST:
+            b = nd_b[e]
+        if nd_kind[b] == ND_UNARY:
+            if nd_aux[b] == UNOP_NOT:
+                return 1
+            if nd_aux[b] == UNOP_NEG or nd_aux[b] == UNOP_BIT_NOT:
+                return 0
+        if nd_kind[b] == ND_BINARY:
+            op: uint32 = nd_aux[b]
+            if (op >= BINOP_EQ and op <= BINOP_GTE) or op == BINOP_AND or op == BINOP_OR:
+                return 1
+            if op == BINOP_SUB:
+                return 0
+            if op == BINOP_BIT_AND:
+                if ps_nonneg(nd_a[b]) != 0 or ps_nonneg(nd_b[b]) != 0:
+                    return 1
+                return 0
+            if op == BINOP_SHL or op == BINOP_SHR:
+                return ps_nonneg(nd_a[b])
+            if ps_nonneg(nd_a[b]) != 0 and ps_nonneg(nd_b[b]) != 0:
+                return 1
+            return 0
+    if k == ND_CONDITIONAL:
+        if ps_nonneg(nd_b[e]) != 0 and ps_nonneg(nd_c[e]) != 0:
+            return 1
+        return 0
+    c: uint32 = ps_ity(e)
+    if c != 0 and c != PS_LIT and (c & 3) == 1 and (c >> 4) < 8:
+        return 1                        # a uint8/16/32 value (zero-extended)
+    return 0
+
+
+def ps_is_promv(x: uint32) -> uint32:
+    if x != 0 and nd_kind[x] == ND_CAST and nd_name2_len[x] == PS_PROMV_MARK:
+        return 1
+    return 0
+
+
+# The operands a (and b, or 0) of an operation whose signedness is that of
+# their common type: audited (kind) when the rule before promotion gave the
+# other signedness and an operand can be negative; kind 6 when an operand
+# may have left int32; kind 8 when the types are not known here.
+def ps_pa_sign(a: uint32, b: uint32, kind: uint32, at: uint32):
+    if ps_pa_on == 0:
+        return
+    nc: uint32 = ps_prom(ps_ity(a))
+    oc: uint32 = ps_ity_o(a)
+    if b != 0:
+        nc = ps_ity_common(ps_ity(a), ps_ity(b))
+        oc = ps_ity_common_o(ps_ity_o(a), ps_ity_o(b))
+    if nc == 0:
+        if ps_float_width(a) == 0 and (b == 0 or ps_float_width(b) == 0):
+            ps_pa(8, at)
+        return
+    if ps_ity_sgn(oc) != ps_ity_sgn(nc) and oc != 0:
+        if ps_nonneg(a) == 0 or (b != 0 and ps_nonneg(b) == 0):
+            ps_pa(kind, at)
+            return
+    if ps_is_promv(a) != 0 or ps_is_promv(b) != 0:
+        ps_pa(6, at)
+
+
+# The integer x converted to a float (by its own type's sign): kind 5 when
+# that sign changed and x can be negative, 6 when x may have left int32.
+def ps_pa_float(x: uint32, at: uint32):
+    if ps_pa_on == 0:
+        return
+    nc: uint32 = ps_ity(x)
+    oc: uint32 = ps_ity_o(x)
+    if nc != 0 and oc != 0 and ps_ity_sgn(oc) != ps_ity_sgn(nc) and ps_nonneg(x) == 0:
+        ps_pa(5, at)
+    elif ps_is_promv(x) != 0:
+        ps_pa(6, at)
+
+
 # A place where a value cut to 32 bits now meets a 64-bit context (before
 # 2026-12-07 it carried the bits above): recorded for --wrap-audit.
 def ps_audit(x: uint32, kind: uint32, at: uint32):
+    if ps_is_promv(x) != 0:
+        ps_pa(6, at)
     if ps_is_c32_cast(x) == 0 or ps_audit_n >= PS_AUDIT_MAX:
         return
     ps_audit_line[ps_audit_n] = nd_line[at]
     ps_audit_kind[ps_audit_n] = kind
+    ps_audit_n = ps_audit_n + 1
+
+
+# 1 when x is a 32-bit operation the rewrite cut that can pass below zero or
+# has every bit above set: a difference, a negation, a complement (or a sum
+# or product of one).  Its uncut word (the rules before 2026-12-07, which the
+# frozen seed and x86 backend keep) differs from the cut one whenever that
+# happens, and a `>>`, `/` or `%` of it gives another answer then.
+def ps_c32_below(x: uint32) -> uint32:
+    if ps_is_c32_cast(x) == 0:
+        return 0
+    b: uint32 = nd_b[x]
+    if nd_kind[b] == ND_UNARY:
+        return 1
+    if nd_kind[b] == ND_BINARY:
+        if nd_aux[b] == BINOP_SUB:
+            return 1
+        if nd_aux[b] == BINOP_ADD or nd_aux[b] == BINOP_MUL:
+            if ps_c32_below(nd_a[b]) != 0 or ps_c32_below(nd_b[b]) != 0:
+                return 1
+    return 0
+
+
+def ps_audit_below(x: uint32, at: uint32):
+    if ps_c32_below(x) == 0 or ps_audit_n >= PS_AUDIT_MAX:
+        return
+    ps_audit_line[ps_audit_n] = nd_line[at]
+    ps_audit_kind[ps_audit_n] = 6
     ps_audit_n = ps_audit_n + 1
 
 
@@ -19888,8 +20195,14 @@ def ps_audit_64(x: uint32, t: uint32, kind: uint32, at: uint32):
         ps_audit(x, kind, at)
 
 
-# The operation `e` in place becomes cast[T](copy of e).
-def ps_c32_wrap(e: uint32, sg: uint32):
+# The operation `e` in place becomes cast[T](copy of e).  `mark` says why:
+# PS_C32_MARK (its type is a 32-bit one) or PS_PROM_MARK (it is int32 by
+# promotion).
+def ps_c32_wrap(e: uint32, sg: uint32, mark: uint32):
+    if mark == PS_PROM_MARK:
+        ps_proms = ps_proms + 1
+        if ps_pa_on != 0 and ps_bits(e) >= 32:
+            mark = PS_PROMV_MARK
     t: uint32 = ps_c32_type(sg)
     b: uint32 = node_new(nd_kind[e])
     if t == 0 or b == 0:
@@ -19913,7 +20226,7 @@ def ps_c32_wrap(e: uint32, sg: uint32):
     nd_name_off[e] = 0
     nd_name_len[e] = 0
     nd_name2_off[e] = 0
-    nd_name2_len[e] = PS_C32_MARK
+    nd_name2_len[e] = mark
     nd_a[e] = t
     nd_b[e] = b
     nd_c[e] = 0
@@ -19921,6 +20234,34 @@ def ps_c32_wrap(e: uint32, sg: uint32):
     nd_tvol[e] = 0
     nd_sgn[e] = nd_sgn[e] & 3           # (its signedness as an operand stays)
     ps_wraps = ps_wraps + 1
+
+
+# The int64 value of an expression of integer literals (+ - * and unary -);
+# ok[0] is cleared when x is not one or a step may leave int64.
+def ps_lit_val(x: uint32, ok: Ptr[uint32]) -> int64:
+    k: uint32 = nd_kind[x]
+    if k == ND_INT_LIT:
+        if nd_num[x] > cast[uint64](0x7FFFFFFFFFFF):
+            ok[0] = 0
+            return 0
+        return cast[int64](nd_num[x])
+    if k == ND_UNARY and nd_aux[x] == UNOP_NEG:
+        return 0 - ps_lit_val(nd_a[x], ok)
+    if k == ND_BINARY and (nd_aux[x] == BINOP_ADD or nd_aux[x] == BINOP_SUB or nd_aux[x] == BINOP_MUL):
+        a: int64 = ps_lit_val(nd_a[x], ok)
+        b: int64 = ps_lit_val(nd_b[x], ok)
+        if ok[0] == 0:
+            return 0
+        if nd_aux[x] == BINOP_ADD:
+            return a + b
+        if nd_aux[x] == BINOP_SUB:
+            return a - b
+        if a > 0x7FFFFF or a < -0x7FFFFF or b > 0x7FFFFF or b < -0x7FFFFF:
+            ok[0] = 0
+            return 0
+        return a * b
+    ok[0] = 0
+    return 0
 
 
 # Operand x of a comparison, `/` or `%` done in the 32-bit class c: x as a
@@ -19933,10 +20274,23 @@ def ps_c32_conv(x: uint32, c: uint32) -> uint32:
         return x
     if nd_kind[x] == ND_INT_LIT and nd_num[x] <= 0x7FFFFFFF:
         return x                        # the same value in either type
+    if xc == PS_LIT:
+        # an expression of literals whose int64 value is one of the type's
+        # (`-128`, `0xFFFFFFFF` for a uint32, `4096 - 1`): the same word
+        lok: uint32 = 1
+        lv: int64 = ps_lit_val(x, &lok)
+        if lok != 0 and (c & 3) == 2 and lv >= -2147483648 and lv <= 2147483647:
+            return x
+        if lok != 0 and (c & 3) == 1 and lv >= 0 and lv <= 4294967295:
+            return x
     if xc != PS_LIT and (xc & 3) == 1 and (c & 3) == 2 and (xc >> 4) < 4:
         return x                        # uint8/uint16 in int32: the same value
     if xc != PS_LIT and (xc & 3) == (c & 3) and (xc >> 4) < 4:
         return x                        # a narrower one of the same kind
+    if ps_pa_on != 0 and (c & 3) == 1 and nd_kind[x] == ND_CAST and (nd_name2_len[x] == PS_PROM_MARK or nd_name2_len[x] == PS_PROMV_MARK) and ps_nonneg(x) == 0:
+        xo: uint32 = ps_ity_o(x)
+        if xo != 0 and xo != PS_LIT and (xo & 3) == 1 and (xo >> 4) < 4:
+            ps_pa(7, x)
     t: uint32 = ps_c32_type(c & 3)
     n: uint32 = node_new(ND_CAST)
     if t == 0 or n == 0:
@@ -19947,21 +20301,43 @@ def ps_c32_conv(x: uint32, c: uint32) -> uint32:
     nd_name2_len[n] = PS_C32_MARK
     nd_sgn[n] = nd_sgn[x] & 3
     ps_convs = ps_convs + 1
+    if ps_audit_n < PS_AUDIT_MAX:
+        # (the operand's own word was used before: a negative int32 with a
+        # uint32, a literal that does not fit)
+        ps_audit_line[ps_audit_n] = nd_line[x]
+        ps_audit_kind[ps_audit_n] = 7
+        ps_audit_n = ps_audit_n + 1
     return n
 
 
+# Why the operation e, of a 32-bit class, is one: PS_C32_MARK when its type
+# was a 32-bit one before promotion too, PS_PROM_MARK when it is int32 only by
+# promotion (its operands are narrower than 32 bits, or literals).
+def ps_c32_why(e: uint32) -> uint32:
+    if ps_is_c32(ps_ity_o(e)) != 0:
+        return PS_C32_MARK
+    return PS_PROM_MARK
+
+
 def ps_c32(e: uint32):
+    # The hand-written x86 backend is frozen with the Python seed (David,
+    # 2026-12-07): the two keep the rules before the 32-bit wrap and the
+    # promotion (every result the 64-bit word, a narrow type's signedness
+    # kept), so that they agree with each other; only the LLVM lane, which
+    # every shipped binary is built with, follows the language as it is now.
+    if cg_llvm_lane == 0:
+        return
     k: uint32 = nd_kind[e]
     if k == ND_UNARY:
         uop: uint32 = nd_aux[e]
         if uop == UNOP_NEG or uop == UNOP_BIT_NOT:
             uc: uint32 = ps_ity(e)
             if ps_is_c32(uc) != 0:
-                ps_c32_wrap(e, uc & 3)
+                ps_c32_wrap(e, uc & 3, ps_c32_why(e))
         return
     if k == ND_CAST:
         # a cut value widened again: the result no longer has the bits above
-        if type_float_width(nd_a[e]) == 0 and ps_is_c32_cast(nd_b[e]) != 0:
+        if type_float_width(nd_a[e]) == 0 and ps_is_rw_cast(nd_b[e]) != 0:
             ct: uint32 = nd_a[e]
             if nd_kind[ct] == ND_PTR_TYPE:
                 ps_audit(nd_b[e], 1, e)
@@ -19973,6 +20349,9 @@ def ps_c32(e: uint32):
     op: uint32 = nd_aux[e]
     if ps_float_width(nd_a[e]) != 0 or ps_float_width(nd_b[e]) != 0:
         return
+    if op == BINOP_SHR:
+        ps_audit_below(nd_a[e], e)
+        return
     cmp: uint32 = 0
     if op >= BINOP_EQ and op <= BINOP_GTE:
         cmp = 1
@@ -19981,6 +20360,9 @@ def ps_c32(e: uint32):
         arith = 1
     if cmp == 0 and arith == 0:
         return
+    if op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD:
+        ps_audit_below(nd_a[e], e)
+        ps_audit_below(nd_b[e], e)
     if op != BINOP_SHL and op != BINOP_SHR:
         cc: uint32 = ps_ity_common(ps_ity(nd_a[e]), ps_ity(nd_b[e]))
         if cc != 0 and cc != PS_LIT and (cc >> 4) == 8:
@@ -19992,7 +20374,7 @@ def ps_c32(e: uint32):
     if arith != 0:
         rc: uint32 = ps_ity(e)
         if ps_is_c32(rc) != 0:
-            ps_c32_wrap(e, rc & 3)
+            ps_c32_wrap(e, rc & 3, ps_c32_why(e))
 
 
 def ps_expr(e: uint32):
@@ -20019,6 +20401,7 @@ def ps_expr0(e: uint32):
             if dfw0 != 0 and sfw0 == 0:
                 # an integer converted to a float: by its own type's sign
                 ps_note_ctx(nd_b[e], ps_ity_sgn(ps_ity(nd_b[e])))
+                ps_pa_float(nd_b[e], e)
         return
     if k == ND_METHOD_CALL:
         # `obj.f(args)` where f is a Fn[...] FIELD of obj's class (and not a
@@ -20080,6 +20463,8 @@ def ps_expr0(e: uint32):
     if k == ND_INDEX or k == ND_BINARY:
         ps_expr(nd_a[e])
         ps_expr(nd_b[e])
+        if k == ND_INDEX and ps_is_promv(nd_b[e]) != 0:
+            ps_pa(6, e)
         if k == ND_BINARY:
             # a uint64 operand of a float operation is converted unsigned:
             # make that conversion an explicit marked cast
@@ -20089,6 +20474,10 @@ def ps_expr0(e: uint32):
             bop2: uint32 = nd_aux[e]
             # (not a chained comparison: its left operand is a link)
             if bfw != 0 and chain_is(e) == 0 and (bop2 == BINOP_ADD or bop2 == BINOP_SUB or bop2 == BINOP_MUL or bop2 == BINOP_DIV or bop2 == BINOP_IDIV or (bop2 >= BINOP_EQ and bop2 <= BINOP_GTE)):
+                if ps_float_width(nd_a[e]) == 0:
+                    ps_pa_float(nd_a[e], e)
+                if ps_float_width(nd_b[e]) == 0:
+                    ps_pa_float(nd_b[e], e)
                 if ps_float_width(nd_a[e]) == 0 and (ps_is_u64(ps_expr_type(nd_a[e])) != 0 or ps_ity_sgn(ps_ity(nd_a[e])) == 1):
                     nd_a[e] = ps_u64_to_float(nd_a[e], bfw)
                 if ps_float_width(nd_b[e]) == 0 and (ps_is_u64(ps_expr_type(nd_b[e])) != 0 or ps_ity_sgn(ps_ity(nd_b[e])) == 1):
@@ -20394,8 +20783,12 @@ def ps_stmt(s: uint32):
             asg: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_a[s]), ps_ity(nd_b[s])))
             ps_note_ctx(nd_a[s], asg)
             ps_note_ctx(nd_b[s], asg)
+            if aug == AUGOP_MOD:
+                ps_pa_sign(nd_a[s], nd_b[s], 3, s)
+            else:
+                ps_pa_sign(nd_a[s], nd_b[s], 2, s)
         elif aug == AUGOP_SHR:
-            ps_note_ctx(nd_a[s], ps_ity_sgn(ps_ity(nd_a[s])))
+            ps_note_ctx(nd_a[s], ps_ity_sgn(ps_prom(ps_ity(nd_a[s]))))
         if aug == AUGOP_ADD or aug == AUGOP_SUB:
             # `p += n` / `p -= n` on any Ptr[T] place (a variable, a field, an
             # element) moves by n * sizeof(T), as `p = p + n` does

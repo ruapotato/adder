@@ -11,9 +11,10 @@
 # Since 2026-12-07 an operation in a 32-bit type wraps at 32 bits, as in C:
 # `(u1 - u2) >> 60` and `(-u1) >> 60` are 0 (they were 15: the 64-bit word),
 # and an int32 divided by a uint32 is divided as uint32 (C's conversion of
-# -6 to 4294967290).  The Python seed (bootstrap only) keeps the 64-bit
-# words, so it is not a lane here (c32_wrap.ad).
-# lanes: llvm thumb ad adopt
+# -6 to 4294967290); and C's integer promotion: `b8 - 201 < 0` with a uint8
+# b8 is a signed comparison (true for 200; it was unsigned, never true).
+# (c32_wrap.ad, int_promotion.ad.)
+# rules: current
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 _digs: Array[32, uint8]
@@ -80,7 +81,7 @@ def main() -> int32:
     b8: uint8 = idu8(200)
     pr(lt(s16 < b8))
     pr(cast[uint64]((s16 - b8) / 2))
-    pr(lt(b8 - 201 < 0))
+    pr(lt(b8 - 201 < 0))             # 1: an int32 comparison (promotion)
     pr(cast[uint64]((-7) / 2))
     pr(cast[uint64]((0 - 16) >> 2))
     pr(cast[uint64](l / 2))

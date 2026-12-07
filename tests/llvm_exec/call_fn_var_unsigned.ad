@@ -10,9 +10,8 @@
 # the clock read went below its start (the USB console's writer hung).
 # A call through a Fn global was as wrong: its type was looked for in a
 # table kept for arrays only.
-# (shift_local: since 2026-12-07 uint32 arithmetic wraps at 32 bits, as in C;
-# the Python seed keeps the 64-bit words and is not a lane here)
-# lanes: llvm thumb ad adopt
+# (shift_local: since 2026-12-07 uint32 arithmetic wraps at 32 bits, as in C)
+# rules: current
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 _digs: Array[32, uint8]

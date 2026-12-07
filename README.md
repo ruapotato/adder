@@ -73,18 +73,44 @@ design is in [`docs/adder_memory_safety.md`](docs/adder_memory_safety.md);
 
 ## Three compilers, one language
 
-Adder is self-hosted, which means there are three ways to compile a program and
-they must all agree byte-for-byte.
+Adder is self-hosted, which means there are three ways to compile a program.
 
 | | What it is | When it runs |
 |--|--|--|
-| **Seed** | `compiler/*.py` — the frozen Python bootstrap compiler | The trust root and differential oracle. Compiles the compiler; not used for normal builds. |
-| **Native** | `compiler/*.ad` — the self-hosted compiler, written in Adder | Bootstrapped once by the seed into `build/cutover/host_ac.elf`, then ~300× faster per compile (126 ms → 0.4 ms). Its remaining jobs are **bootstrap** and **differential oracle**, not shipping code. |
-| **LLVM** | `compiler/ssa_llvm.ad` — emits textual LLVM IR, which clang optimises and links | **The primary backend** (`--backend=llvm`). What shipped binaries are built with, and the only lane that retargets to AArch64. |
+| **Seed** | `compiler/*.py` — the Python bootstrap compiler. **Frozen.** | Compiles the compiler from source (`compiler/*.ad` → `host_ac`). Not used for normal builds, and no longer the reference for the language. |
+| **Native** | `compiler/*.ad` — the self-hosted compiler, written in Adder, with its hand-written x86_64 backend. The backend is **frozen** with the seed. | Bootstrapped once by the seed into `build/cutover/host_ac.elf`, then ~300× faster per compile (126 ms → 0.4 ms). Its job is the **bootstrap** (and, against the seed, the differential check of the two frozen compilers). |
+| **LLVM** | `compiler/ssa_llvm.ad` — emits textual LLVM IR, which clang optimises and links | **The primary backend** (`--backend=llvm`), and **the language**: what shipped binaries are built with, the only lane that retargets to AArch64 and Cortex-M, and the only one that follows [`LANGUAGE.md`](LANGUAGE.md) as it is now. |
 
 Select with `ADDER_CC=adder` (default) or `ADDER_CC=python` (seed) via
-`scripts/_adder_cc.sh`. The seed is the authority: when the native compiler and
-the seed disagree, the native compiler is wrong.
+`scripts/_adder_cc.sh`.
+
+**What frozen means** (David Hamner, 2026-12-07: "We can freeze them"). The
+seed and the x86 backend keep the language of before that day and get no new
+rule: not the 32-bit wrap (arithmetic in a 32-bit type wrapping at 32 bits, as
+in C), not C's integer promotion, nothing later. In them every integer result
+is still the 64-bit word and an `int8`/`uint8`/`int16`/`uint16` operand keeps
+its type. The two still agree with each other, and the seed still builds
+`host_ac` from source; that is all they are for. The seed is no longer "the
+authority": when a lane and `LANGUAGE.md` disagree, the LLVM lane is the one
+that must follow the document, and for the integer rules above the frozen
+lanes are known not to.
+
+Three checks keep that arrangement sound:
+
+- `scripts/test_compiler_frozen_subset.sh` — the compiler's own sources stay
+  where the frozen and the current rules give the same result: `host_ac`'s
+  `--wrap-audit` and `--promote-audit` list the places where the two can
+  differ, and the test fails on any place they list in the compiler (with
+  each of its `main`s). Such a place is written with an explicit cast.
+- `scripts/test_selfhost_fixpoint_host.sh` — the bootstrap's fixed point, on
+  the host: the compiler the seed builds, the one that builds of itself with
+  the x86 backend, and the one built through the LLVM lane (current rules)
+  all write the same image and the same LLVM IR for the compiler's source.
+- `scripts/test_llvm_exec.sh` — a fixture whose answers depend on a rule the
+  frozen lanes do not have says `# rules: current` and runs on the LLVM
+  lanes only (today: `c32_wrap`, `int_promotion`, `signedness_ops`,
+  `call_fn_var_unsigned`); every other fixture still runs on the seed and
+  the x86 backend too.
 
 > **Why the seed cannot be dropped.** The LLVM emitter is written *in Adder*
 > and lives inside `host_ac`, so the LLVM lane cannot build itself from cold —

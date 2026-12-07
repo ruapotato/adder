@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# C's integer promotion (David, 2026-12-07: "if it should promote, promote";
+# LANGUAGE.md "Signedness of operations"): an int8/uint8/int16/uint16, bool or
+# char operand becomes an int32 before arithmetic, a comparison, a shift,
+# unary - and ~, and C's usual arithmetic conversions follow.  Before, the
+# narrow type's signedness was kept (`u8a - u8b < 0` was an unsigned
+# comparison, never true; `int8 + uint8` was a uint8) and the result was the
+# uncut 64-bit word.  The expected output is that of the same program in C
+# (gcc -fwrapv; tests/llvm_exec/int_promotion.c.txt).
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def pi(v: int64):
+    if v < 0:
+        sys_write(1, "-", 1)
+        pr(cast[uint64](0 - v))
+    else:
+        pr(cast[uint64](v))
+
+def b(c: bool):
+    if c:
+        pr(1)
+    else:
+        pr(0)
+
+
+tab: Array[4, uint8] = [11, 22, 33, 44]
+
+def diff64(x: uint8, y: uint8) -> int64:
+    return x - y
+
+def is_digit_c(c: uint8) -> bool:
+    return cast[uint32](c - 48) < 10
+
+def main() -> int32:
+    a: uint8 = 1
+    c: uint8 = 2
+    b(a - c < 0)                     # 1: a signed comparison of -1
+    pi(a - c)                        # -1
+    pr(cast[uint64](a - c))          # 18446744073709551615
+    pr(cast[uint32](a - c))          # 4294967295
+    b(a - c == -1)                   # 1
+    pi(diff64(a, c))                 # -1
+    s: int8 = -1
+    u: uint8 = 200
+    pi(s + u)                        # 199: int8 + uint8 is an int32
+    b(s < u)                         # 1 (it was an unsigned comparison)
+    pi(s * u)                        # -200
+    z: uint8 = 0
+    pi(~z)                           # -1: ~ of a uint8 is an int32
+    b(~z < 0)                        # 1
+    pi(~z >> 1)                      # -1: an arithmetic shift
+    f: uint8 = 5
+    pi(-f)                           # -5
+    pi((-f) / 2)                     # -2
+    pi((-f) % 3)                     # -2
+    h: uint8 = 0x80
+    pi(h << 24)                      # -2147483648: an int32 (C: undefined)
+    pr(cast[uint32](h << 24))        # 2147483648
+    w: uint64 = h << 24              # the int32, sign-extended
+    pr(w)                            # 18446744071562067968
+    m: uint16 = 65535
+    pi(m * m)                        # -131071: wraps in int32 (C: undefined)
+    pi(m + m)                        # 131070
+    pi(u + u)                        # 400
+    t8: uint8 = u + u
+    pr(t8)                           # 144: a store cuts, as before
+    q: uint16 = 0x8000
+    pi(q >> 15)                      # 1
+    n: int16 = -32768
+    pi(n >> 15)                      # -1
+    pi((a - c) >> 1)                 # -1
+    pi((a - c) / 2)                  # 0
+    pi((a - c) % 2)                  # -1
+    x: uint32 = 10
+    b(a - c < x)                     # 0: int32 with uint32 is uint32
+    two: uint32 = 2
+    pr((a - c) / two)                # 2147483647
+    full: uint32 = 0xFFFFFFFF
+    b(a - c == full)                 # 1
+    l: int64 = 5
+    b(a - c < l)                     # 1
+    pi(a - c + l)                    # 4
+    wl: uint64 = 5
+    b(a - c < wl)                    # 0: converted to uint64
+    d: uint8 = 40
+    b(d - 48 < 10)                   # 1: -8 < 10 (unsigned before: 0)
+    b(cast[uint32](d - 48) < 10)     # 0: the digit test, as written in C
+    b(is_digit_c(d))                 # 0
+    b(is_digit_c(53))                # 1
+    fl: float64 = cast[float64](a - c)
+    pi(cast[int64](fl * 2.0))        # -2
+    pi(cast[int64]((a - c) * 1.5 - 0.5))   # -2
+    t: bool = True
+    pi(t - 2)                        # -1
+    b(-t < 0)                        # 1
+    ch: char = 'a'
+    b(ch - 'b' < 0)                  # 1
+    b(-2 < a - c < 0)                # 1: each link signed
+    pr(tab[a - c + 1])               # 11
+    k: uint8 = 200
+    j: int8 = -3
+    k /= j                           # 200 / -3 = -66, stored: 190
+    pr(k)
+    r: uint8 = 201
+    r2: int8 = -7
+    r %= r2                          # 201 % -7 = 5
+    pr(r)
+    v: int8 = -128
+    v >>= 1
+    pi(v)                            # -64
+    g: uint8 = 255
+    g >>= 4
+    pr(g)                            # 15
+    return 0

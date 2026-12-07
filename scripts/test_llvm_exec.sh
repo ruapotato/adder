@@ -16,6 +16,16 @@
 #   ad     the self-hosted native backend (codegen.ad), through the host dump
 #          harness tests/fuzz/ad_codegen_host.py; `adopt` the same with --opt
 #
+# The Python seed and the hand-written x86 backend are frozen (David,
+# 2026-12-07; README "Three compilers, one language"): they keep the integer
+# rules before that day and do not get the later ones (arithmetic in a
+# 32-bit type wrapping at 32 bits, C's integer promotion, whatever follows).
+# A fixture whose answers depend on a rule they do not have says
+#   # rules: current
+# in place of a `# lanes:` line and runs on the LLVM lanes only (llvm, thumb,
+# thumbz).  Today: c32_wrap, int_promotion, signedness_ops,
+# call_fn_var_unsigned.
+#
 # The fixtures are the reduced cases of bugs found by the differential
 # fuzzer (tests/fuzz/difftest).  Exit 0 = all pass, 1 = a failure.
 set -uo pipefail
@@ -94,6 +104,7 @@ for src in "${srcs[@]}"; do
     exp="${src%.ad}.expected"
     lanes="$(sed -n 's/^# lanes: *//p' "$src" | head -1)"
     [ -n "$lanes" ] || lanes="seed llvm thumb"
+    if grep -q '^# rules: current' "$src"; then lanes="llvm thumb"; fi
     lanes="$(echo " $lanes " | sed 's/ thumb / thumb thumbz /')"
     # `# expect-error: RE`: every lane must refuse the program with a message
     # matching RE (a construct that used to be miscompiled silently).

@@ -34,9 +34,15 @@ far: locals are not zero-initialised (as no C compiler does); unary `-`/`~`
 and `?:` keep their operand's signedness; C's usual arithmetic conversions
 decide signed/unsigned and unsigned results compare unsigned; narrow return
 values are cut to the declared type; local array initialisers exist;
-`Ptr += n` is scaled by `sizeof(T)` everywhere (all 2026-12-02); and
-**arithmetic on 32-bit types wraps at 32 bits, as in C** (2026-12-07; see
-*Signedness of operations*).
+`Ptr += n` is scaled by `sizeof(T)` everywhere (all 2026-12-02);
+**arithmetic on 32-bit types wraps at 32 bits, as in C** (2026-12-07);
+**operands narrower than 32 bits are promoted to `int32`, as in C**
+(2026-12-07: "the goal is a solid non-surprising language, if it should
+promote, promote"; see *Signedness of operations*); and **the Python seed
+and the hand-written x86 backend are frozen** (2026-12-07: "We can freeze
+them"): they keep the integer rules of before that day and get no later
+one, so the rules in this document are those of the LLVM lane, which every
+shipped binary is built with (see *The frozen bootstrap* below).
 
 This document is a **reference for what the compiler actually
 implements**, not a wishlist. If a section is here, you can rely on
@@ -242,9 +248,9 @@ zero-extend or sign-extend per the type's signedness.
 
 ### Signedness of operations
 
-Adder follows C's *usual arithmetic conversions*, adjusted for its
-explicit widths. Every integer value is held in a 64-bit word (a load
-sign- or zero-extends by the declared type; a store or `cast[T]`
+Adder follows C's *integer promotion* and *usual arithmetic conversions*,
+on its explicit widths. Every integer value is held in a 64-bit word (a
+load sign- or zero-extends by the declared type; a store or `cast[T]`
 truncates). The type of an expression (below) decides two things:
 
 * **Its width.** An operation whose type is `uint32` or `int32` gives a
@@ -265,6 +271,18 @@ in a 32-bit type are **converted to that type** first, as C converts
 them: an `int32` -1 compared with a `uint32` is `0xFFFFFFFF`, and a
 literal -1 compared with a `uint32` too.
 
+**Integer promotion** (David, 2026-12-07; C's rule): an operand whose type
+is narrower than 32 bits (`int8`, `uint8`, `int16`, `uint16`, `bool`,
+`char`) is converted to `int32` before any arithmetic, comparison, shift,
+unary `-` or `~`. An `int32` holds every value of those types, so the
+conversion never changes a value; what it changes is the type the
+operation is done in: `u8a - u8b` is an `int32` (-1 for 1 - 2, and
+`u8a - u8b < 0` is a signed comparison), `int8 + uint8` is an `int32`,
+`~u8` is an `int32` (negative). A variable keeps its declared type:
+storing into a narrow variable, field or element truncates, as before.
+(Until 2026-12-07 a narrow operand kept its type, so `u8a - u8b < 0` was
+an unsigned comparison and `int8 + uint8` a `uint8`.)
+
 The type of an integer expression:
 
 | Expression | Type |
@@ -272,30 +290,33 @@ The type of an integer expression:
 | variable, field, element, call, `cast[T](x)`, `p[0]` / `*p` | its declared type |
 | `bool`, `char` | 1-byte unsigned |
 | a `Ptr[T]` (and an array, which stands for its address), `p + n`, `&x` | 8-byte unsigned |
-| integer literal (`5`, `-1`, `0xFF`, `'a'`) | *untyped*: it takes the type of the other operand |
-| `-x`, `~x` | the type of `x` (as in C) |
-| `x << n`, `x >> n` | the type of `x`; the type of `n` does not matter |
+| integer literal (`5`, `-1`, `0xFF`, `'a'`) | *untyped*: it takes the type of the other operand, after that operand's promotion |
+| `-x`, `~x` | the promoted type of `x` (as in C) |
+| `x << n`, `x >> n` | the promoted type of `x`; the type of `n` does not matter |
 | `a + b`, `a - b`, `a * b`, `a / b`, `a // b`, `a % b`, `a & b`, `a \| b`, `a ^ b` | the **common type** of `a` and `b` (below) |
 | `a if c else b` | the common type of `a` and `b` |
 | `a < b`, `a == b`, `a and b`, `not a` | `bool` |
 
-The **common type** of two integer types:
+The **common type** of two integer types, after promotion (so of `int32`,
+`uint32`, `int64`, `uint64`; C's usual arithmetic conversions):
 
 * both signed, or both unsigned: the wider one;
 * one signed and one unsigned: the signed one if it is **wider** than the
   unsigned one, else the unsigned one (C's rule: a wider signed type can
   hold every value of the narrower unsigned one).
 
-| | `uint8` | `uint16` | `uint32` | `uint64` |
-|---|---|---|---|---|
-| `int8`  | `uint8` | `uint16` | `uint32` | `uint64` |
-| `int16` | `int16` | `uint16` | `uint32` | `uint64` |
-| `int32` | `int32` | `int32`  | `uint32` | `uint64` |
-| `int64` | `int64` | `int64`  | `int64`  | `uint64` |
+| | `int8` `uint8` `int16` `uint16` `bool` `char` | `int32` | `uint32` | `int64` | `uint64` |
+|---|---|---|---|---|---|
+| **`int8` `uint8` `int16` `uint16` `bool` `char`** | `int32` | `int32` | `uint32` | `int64` | `uint64` |
+| **`int32`**  | `int32`  | `int32`  | `uint32` | `int64` | `uint64` |
+| **`uint32`** | `uint32` | `uint32` | `uint32` | `int64` | `uint64` |
+| **`int64`**  | `int64`  | `int64`  | `int64`  | `int64` | `uint64` |
+| **`uint64`** | `uint64` | `uint64` | `uint64` | `uint64` | `uint64` |
 
-An untyped literal takes the type of the other operand; an expression of
-literals only (`-7 / 2`, `1 << 40`) is `int64`, like C's `int`; a literal
-of 2^63 or more is `uint64`.
+An untyped literal takes the type of the other operand (`u8 - 48` is an
+`int32`, `u32 - 1` a `uint32`); an expression of literals only (`-7 / 2`,
+`1 << 40`) is `int64`, like C's `int`; a literal of 2^63 or more is
+`uint64`.
 
 The operations then are:
 
@@ -304,10 +325,13 @@ The operations then are:
   `a < b < c` each link (`a < b`, `b < c`) is decided on its own pair.
 * `a / b`, `a // b`, `a % b`: likewise in the common type. Division
   truncates toward zero; `%` takes the sign of the dividend.
-* `a >> n`: arithmetic (sign-filling) if `a`'s type is signed, else
-  logical.
+* `a >> n`: arithmetic (sign-filling) if `a`'s promoted type is signed,
+  else logical (a `uint8` or `uint16` is never negative, so its shift is
+  the same either way; `~u8 >> 1` is an arithmetic shift of a negative
+  `int32`).
 * `t /= v`, `t %= v`, `t >>= n` are `t = t / v`, `t = t % v`,
-  `t = t >> n`: the common type of `t` and `v`, the type of `t`.
+  `t = t >> n`: the common type of `t` and `v`, the promoted type of `t`;
+  the result is stored (cut) into `t`.
 * `cast[float64](x)` (or an integer operand of a float operation):
   unsigned if `x`'s type is unsigned.
 
@@ -332,20 +356,24 @@ i / w              # 1431655763: int32 is not wider than uint32, so i is
                    # converted to uint32 (4294967290), as in C
 i == 4294967290    # True: the literal takes int32's type (it is -6 there);
                    # in C the literal is a long and the answer is false
+c: uint8 = 40
+d: uint8 = 41
+c - d              # -1: an int32 (promotion)
+c - d < 0          # True: a signed comparison
+c - 48 < 10        # True (-8 < 10): NOT a digit test; write, as in C,
+cast[uint32](c - 48) < 10      # False: the digit test
+s: int8 = -1
+s < c              # True: both are int32
+~c >> 1            # -21: ~40 is the int32 -41, shifted arithmetically
+h: uint8 = 0x80
+h << 24            # -2147483648: an int32 (C: undefined; Adder wraps)
+w64: uint64 = h << 24          # 0xFFFFFFFF80000000, as C's sign extension;
+                               # write cast[uint32](h) << 24 for 0x80000000
+t: uint8 = c + 250             # 34: the int32 290, cut by the store
 ```
 
 Where this differs from C, on purpose:
 
-* **No integer promotion.** C first turns `int8`/`uint8`/`int16`/`uint16`
-  (and `char`, `bool`) into `int`; Adder keeps the declared type, and an
-  operation in an 8- or 16-bit type is **not** cut to its width: its value
-  is C's (`u8 + u8` is 400 for 200 + 200, as C's `int` is), only its
-  signedness is the narrow type's. So `u8a - u8b < 0` is an unsigned
-  comparison (always false) in Adder and a signed one in C, and
-  `c - 48 < 10` is a digit test for a `uint8` c in Adder (a C programmer
-  writes `(unsigned)(c - '0') < 10`); `int8 + uint8` is `uint8`. Write
-  `cast[int32](u8a) - cast[int32](u8b)` for C's signed result. (Promoting
-  as C does would turn every such unsigned byte test signed.)
 * **Literals have no type of their own** (C's are `int`, or wider when
   the value needs it): a literal takes the type of the other operand, so
   `u32 - 1` is a `uint32` operation, and a literal that does not fit a
@@ -356,13 +384,44 @@ Where this differs from C, on purpose:
   an expression of literals only is `int64` (C: `int`), so `1 << 40` is
   2^40, not undefined.
 * **Signed overflow wraps** (C: undefined), at 32 bits for `int32` and 64
-  for `int64`.
+  for `int64`. That includes an `int32` made by promotion: `u16 * u16` and
+  `u8 << 24` wrap into a negative `int32` where C says undefined.
+* **`char` is unsigned** (C leaves it to the platform), and `bool` is a
+  1-byte unsigned integer; both promote to `int32`.
 * **A conversion between 32 and 64 bits happens only through the type of
   an operation**: an operation in a 64-bit type (an `int64` or `uint64`
   operand) is done on the 64-bit values, as C converts the 32-bit operand
   to the 64-bit type first. Comparing an `int32` with a `uint64` compares
   the `int32`'s sign-extended word with the `uint64`, as C's conversion of
   the `int32` to `uint64` does.
+
+`host_ac --backend=llvm --promote-audit` lists the places where promotion
+changes what a program written for the rule before it does (a comparison,
+`/`, `%`, `>>` or conversion to float that was unsigned and is signed now
+on an operand that can be negative; a value that may not fit an `int32`
+used where the bits above count); `--wrap-audit` does the same for the
+32-bit wrap.
+
+#### The frozen bootstrap
+
+The Python seed (`compiler/*.py`) and the hand-written x86_64 backend
+(`codegen.ad`'s own code generator, the default `host_ac` output) are
+**frozen** (David, 2026-12-07): they implement the integer rules of before
+that day, in which every result is the 64-bit word (`1 - 2` in `uint32` is
+`2^64 - 1`) and a narrow operand keeps its type (`u8a - u8b < 0` is an
+unsigned comparison), and they will not get the 32-bit wrap, the promotion
+or any later rule. They exist to build the compiler from source (the seed
+compiles `compiler/*.ad` into `host_ac`); programs are built with the LLVM
+lane (`--backend=llvm`), which follows this document.
+
+So the compiler's own sources must stay in the subset where both rule sets
+give the same result. `scripts/test_compiler_frozen_subset.sh` checks it:
+it runs the two audits over the compiler (with each of its `main`s) and
+fails on any place they list; such a place is written with an explicit
+cast so that both agree. `scripts/test_selfhost_fixpoint_host.sh` checks
+the bootstrap itself: the compiler built by the seed, the one it builds of
+itself with the x86 backend, and the one built through the LLVM lane all
+write the same output for the compiler's source.
 
 ### Compound Types
 

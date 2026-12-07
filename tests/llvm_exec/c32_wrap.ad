@@ -3,10 +3,10 @@
 # Arithmetic in a 32-bit type wraps at 32 bits, as in C (David, 2026-12-07;
 # LANGUAGE.md "Signedness of operations"): uint32 - uint32 is a uint32, the
 # operands of a comparison, `/` or `%` done in a 32-bit type are converted to
-# it first; 8- and 16-bit types are not promoted (as before), 64-bit types
-# wrap at 64 bits.  Before, every result was the 64-bit word: 1 - 2 in uint32
+# it first; 64-bit types wrap at 64 bits (8- and 16-bit operands are promoted
+# to int32: int_promotion.ad).  Before, every result was the 64-bit word: 1 - 2 in uint32
 # was 2^64 - 1, so `cast[uint64](a - b)` and `(a - b) / 2` were not C's.
-# lanes: llvm thumb thumbz ad adopt
+# rules: current
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 _digs: Array[32, uint8]

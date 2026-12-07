@@ -1,0 +1,50 @@
+/* tests/llvm_exec/int_promotion.ad in C: gcc -fwrapv -w int_promotion.c
+   (the two places C leaves undefined are written with the wrap spelled out) */
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+static void pr(uint64_t v) { printf("%llu\n", (unsigned long long)v); }
+static void pi(int64_t v) { printf("%lld\n", (long long)v); }
+static void b(bool c) { pr(c ? 1 : 0); }
+static uint8_t tab[4] = {11, 22, 33, 44};
+static int64_t diff64(uint8_t x, uint8_t y) { return x - y; }
+static bool is_digit_c(uint8_t c) { return (uint32_t)(c - 48) < 10; }
+int main(void) {
+    uint8_t a = 1, c = 2;
+    b(a - c < 0); pi(a - c); pr((uint64_t)(a - c)); pr((uint32_t)(a - c));
+    b(a - c == -1); pi(diff64(a, c));
+    int8_t s = -1; uint8_t u = 200;
+    pi(s + u); b(s < u); pi(s * u);
+    uint8_t z = 0;
+    pi(~z); b(~z < 0); pi(~z >> 1);
+    uint8_t f = 5;
+    pi(-f); pi((-f) / 2); pi((-f) % 3);
+    uint8_t h = 0x80;
+    pi((int32_t)((uint32_t)h << 24)); pr((uint32_t)((uint32_t)h << 24));
+    uint64_t w = (int32_t)((uint32_t)h << 24); pr(w);
+    uint16_t m = 65535;
+    pi((int32_t)((uint32_t)m * m)); pi(m + m); pi(u + u);
+    uint8_t t8 = u + u; pr(t8);
+    uint16_t q = 0x8000; pi(q >> 15);
+    int16_t n = -32768; pi(n >> 15);
+    pi((a - c) >> 1); pi((a - c) / 2); pi((a - c) % 2);
+    uint32_t x = 10; b(a - c < x);
+    uint32_t two = 2; pr((a - c) / two);
+    uint32_t full = 0xFFFFFFFF; b(a - c == full);
+    int64_t l = 5; b(a - c < l); pi(a - c + l);
+    uint64_t wl = 5; b(a - c < wl);
+    uint8_t d = 40;
+    b(d - 48 < 10); b((uint32_t)(d - 48) < 10); b(is_digit_c(d)); b(is_digit_c(53));
+    double fl = (double)(a - c);
+    pi((int64_t)(fl * 2.0)); pi((int64_t)((a - c) * 1.5 - 0.5));
+    bool t = true;
+    pi(t - 2); b(-t < 0);
+    char ch = 'a'; b(ch - 'b' < 0);
+    b(-2 < a - c && a - c < 0);
+    pr(tab[a - c + 1]);
+    uint8_t k = 200; int8_t j = -3; k /= j; pr(k);
+    uint8_t r = 201; int8_t r2 = -7; r %= r2; pr(r);
+    int8_t v = -128; v >>= 1; pi(v);
+    uint8_t g = 255; g >>= 4; pr(g);
+    return 0;
+}

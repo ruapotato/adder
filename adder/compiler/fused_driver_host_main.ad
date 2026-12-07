@@ -660,7 +660,7 @@ def drv_read_file_to_scratch() -> uint32:
         n: int64 = __syscall3(0,
                               cast[uint64](fd),
                               cast[uint64](&drv_file[0]) + cast[uint64](total),
-                              cast[uint64](DRV_FILE_CAP - total))
+                              cast[uint64](DRV_FILE_CAP) - cast[uint64](total))
         if n <= 0:
             break
         total = total + cast[uint32](n)
@@ -1183,6 +1183,10 @@ def drv_wrap_audit():
             drv_err("64-bit variable")
         elif k == 4:
             drv_err("64-bit argument")
+        elif k == 6:
+            drv_err("shift or division of a difference")
+        elif k == 7:
+            drv_err("operand converted to the 32-bit type")
         else:
             drv_err("64-bit result")
         drv_err(" line=")
@@ -1196,6 +1200,63 @@ def drv_wrap_audit():
     drv_err_u32(ps_wraps)
     drv_err(", operands converted: ")
     drv_err_u32(ps_convs)
+    drv_err("\n")
+
+
+# --promote-audit: one line a place (codegen.ad ps_pa), then the totals.
+def drv_promote_audit():
+    i: uint32 = 0
+    cnt: Array[9, uint32]
+    while i < 9:
+        cnt[i] = 0
+        i = i + 1
+    i = 0
+    while i < ps_pa_n:
+        drv_err("[promote-audit] ")
+        k: uint32 = ps_pa_kind[i]
+        if k < 9:
+            cnt[k] = cnt[k] + 1
+        if k == 1:
+            drv_err("comparison signed now")
+        elif k == 2:
+            drv_err("division signed now")
+        elif k == 3:
+            drv_err("modulo signed now")
+        elif k == 4:
+            drv_err("right shift arithmetic now")
+        elif k == 5:
+            drv_err("conversion to float signed now")
+        elif k == 6:
+            drv_err("value may not fit int32")
+        elif k == 7:
+            drv_err("negative value converted to uint32")
+        else:
+            drv_err("operand types not known")
+        drv_err(" line=")
+        drv_err_u32(ps_pa_line[i])
+        drv_err_where(ps_pa_line[i])
+        drv_err("\n")
+        i = i + 1
+    drv_err("[promote-audit] ")
+    drv_err_u32(ps_pa_n)
+    drv_err(" places (comparison ")
+    drv_err_u32(cnt[1])
+    drv_err(", division ")
+    drv_err_u32(cnt[2])
+    drv_err(", modulo ")
+    drv_err_u32(cnt[3])
+    drv_err(", right shift ")
+    drv_err_u32(cnt[4])
+    drv_err(", float ")
+    drv_err_u32(cnt[5])
+    drv_err(", value ")
+    drv_err_u32(cnt[6])
+    drv_err(", to uint32 ")
+    drv_err_u32(cnt[7])
+    drv_err(", unknown types ")
+    drv_err_u32(cnt[8])
+    drv_err("); operations promoted to int32: ")
+    drv_err_u32(ps_proms)
     drv_err("\n")
 
 
@@ -1232,7 +1293,7 @@ def drv_write_elf(path: uint64) -> uint32:
         n: int64 = __syscall3(1,
                               cast[uint64](fd),
                               cast[uint64](&elf_buf[0]) + cast[uint64](written),
-                              cast[uint64](elf_len - written))
+                              cast[uint64](elf_len) - cast[uint64](written))
         if n <= 0:
             __syscall1(3, cast[uint64](fd))
             return 0
@@ -1253,7 +1314,7 @@ def drv_write_ll(path: uint64) -> uint32:
         n: int64 = __syscall3(1,
                               cast[uint64](fd),
                               cast[uint64](&llvm_out[0]) + cast[uint64](written),
-                              cast[uint64](llvm_out_len - written))
+                              cast[uint64](llvm_out_len) - cast[uint64](written))
         if n <= 0:
             __syscall1(3, cast[uint64](fd))
             return 0
@@ -1539,9 +1600,20 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 # is cut to 32 bits since 2026-12-07 (C's wrap; before, the
                 # 64-bit word carried the bits above), meets a 64-bit context:
                 # a cast or an operation in a 64-bit type, a 64-bit variable,
-                # argument or result.  What code that counted on the old
+                # argument or result; and a `>>`, `/` or `%` of a 32-bit
+                # difference, negation or complement (another answer when it
+                # passes below zero).  What code that counted on the old
                 # widening has to be checked for.
                 want_wrap_audit = 1
+            elif drv_arg_eq(astr, "--promote-audit") != 0:
+                # Lists where C's integer promotion (2026-12-07: an operand
+                # narrower than 32 bits becomes an int32) changes what code
+                # written for the rule before it does: a comparison, `/`, `%`,
+                # `>>` or conversion to float that was unsigned and is signed
+                # now, on an operand that can be negative; a value that may
+                # not fit an int32 used where the bits above count (codegen.ad
+                # ps_pa has the list of kinds).
+                ps_pa_on = 1
             elif drv_arg_starts(astr, "--check-arith-warn") != 0:
                 # Report-and-continue variant. MUST be tested before the
                 # `--check-arith` arm: drv_arg_starts is a PREFIX test and
@@ -1725,7 +1797,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             while dw < n:
                 wn: int64 = __syscall3(1, cast[uint64](dfd),
                                        cast[uint64](&drv_src[0]) + cast[uint64](dw),
-                                       cast[uint64](n - dw))
+                                       cast[uint64](n) - cast[uint64](dw))
                 if wn <= 0:
                     dw = n
                 else:
@@ -1804,6 +1876,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
             return 8
         if want_wrap_audit != 0:
             drv_wrap_audit()
+        if ps_pa_on != 0:
+            drv_promote_audit()
         return 0
 
     # --opt: route through the SSA pipeline. opt1 (the AST optimizer opt.ad +
