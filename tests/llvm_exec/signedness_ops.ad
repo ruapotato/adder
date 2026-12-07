@@ -8,7 +8,12 @@
 # operand wider than the unsigned one makes the operation signed (an int64
 # and a uint32 compared and divided unsigned); a literal takes the other
 # operand's type, literals alone are int64.
-# lanes: seed llvm thumb ad adopt
+# Since 2026-12-07 an operation in a 32-bit type wraps at 32 bits, as in C:
+# `(u1 - u2) >> 60` and `(-u1) >> 60` are 0 (they were 15: the 64-bit word),
+# and an int32 divided by a uint32 is divided as uint32 (C's conversion of
+# -6 to 4294967290).  The Python seed (bootstrap only) keeps the 64-bit
+# words, so it is not a lane here (c32_wrap.ad).
+# lanes: llvm thumb ad adopt
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 
 _digs: Array[32, uint8]

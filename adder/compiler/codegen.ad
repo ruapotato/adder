@@ -19824,7 +19824,185 @@ def ps_fn_field_call(e: uint32) -> uint32:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# 32-bit arithmetic wraps at 32 bits, as in C (David, 2026-12-07; LANGUAGE.md
+# "Signedness of operations").  Every integer value is a 64-bit word, as
+# before; what changes is that the result of an operation whose type is
+# uint32 or int32 is that type's value: cut to 32 bits and zero-extended
+# (uint32) or sign-extended (int32), and that the operands of a comparison,
+# `/` or `%` done in a 32-bit type are first converted to it (C's usual
+# arithmetic conversions: an int32 -1 compared with a uint32 is 0xFFFFFFFF).
+# Done here, once, as an AST rewrite every backend already compiles: the
+# operation `e` becomes `cast[T](e')` in place (e' a copy of it), an operand
+# x becomes `cast[T](x)`.  8- and 16-bit types are not promoted (as before:
+# LANGUAGE.md "Where this differs from C"), 64-bit types wrap at 64 bits.
+# ---------------------------------------------------------------------------
+PS_C32_MARK: uint32 = 3122          # nd_name2_len of a cast this rewrite made
+PS_AUDIT_MAX: uint32 = 4096
+ps_audit_line: Array[4096, uint32]
+ps_audit_kind: Array[4096, uint32]
+ps_audit_n: uint32 = 0
+ps_wraps: uint32 = 0                 # results cut to 32 bits (statistics)
+ps_convs: uint32 = 0                 # operands converted
+
+
+def ps_c32_type(sg: uint32) -> uint32:
+    t: uint32 = node_new(ND_TYPE)
+    if t == 0:
+        return 0
+    if sg == 2:
+        nd_aux[t] = 4                   # int32
+    else:
+        nd_aux[t] = 8                   # uint32
+    return t
+
+
+def ps_is_c32(c: uint32) -> uint32:
+    if c == 0 or c == PS_LIT:
+        return 0
+    if (c >> 4) == 4:
+        return 1
+    return 0
+
+
+def ps_is_c32_cast(x: uint32) -> uint32:
+    if x != 0 and nd_kind[x] == ND_CAST and nd_name2_len[x] == PS_C32_MARK:
+        return 1
+    return 0
+
+
+# A place where a value cut to 32 bits now meets a 64-bit context (before
+# 2026-12-07 it carried the bits above): recorded for --wrap-audit.
+def ps_audit(x: uint32, kind: uint32, at: uint32):
+    if ps_is_c32_cast(x) == 0 or ps_audit_n >= PS_AUDIT_MAX:
+        return
+    ps_audit_line[ps_audit_n] = nd_line[at]
+    ps_audit_kind[ps_audit_n] = kind
+    ps_audit_n = ps_audit_n + 1
+
+
+def ps_audit_64(x: uint32, t: uint32, kind: uint32, at: uint32):
+    # x flows into a value of type t: audited when t is 64 bits wide
+    c: uint32 = ps_ity_of_type(t)
+    if c != 0 and (c >> 4) == 8:
+        ps_audit(x, kind, at)
+
+
+# The operation `e` in place becomes cast[T](copy of e).
+def ps_c32_wrap(e: uint32, sg: uint32):
+    t: uint32 = ps_c32_type(sg)
+    b: uint32 = node_new(nd_kind[e])
+    if t == 0 or b == 0:
+        return
+    nd_aux[b] = nd_aux[e]
+    nd_num[b] = nd_num[e]
+    nd_name_off[b] = nd_name_off[e]
+    nd_name_len[b] = nd_name_len[e]
+    nd_name2_off[b] = nd_name2_off[e]
+    nd_name2_len[b] = nd_name2_len[e]
+    nd_a[b] = nd_a[e]
+    nd_b[b] = nd_b[e]
+    nd_c[b] = nd_c[e]
+    nd_d[b] = nd_d[e]
+    nd_line[b] = nd_line[e]
+    nd_tvol[b] = nd_tvol[e]
+    nd_sgn[b] = nd_sgn[e]
+    nd_kind[e] = ND_CAST
+    nd_aux[e] = 0
+    nd_num[e] = 0
+    nd_name_off[e] = 0
+    nd_name_len[e] = 0
+    nd_name2_off[e] = 0
+    nd_name2_len[e] = PS_C32_MARK
+    nd_a[e] = t
+    nd_b[e] = b
+    nd_c[e] = 0
+    nd_d[e] = 0
+    nd_tvol[e] = 0
+    nd_sgn[e] = nd_sgn[e] & 3           # (its signedness as an operand stays)
+    ps_wraps = ps_wraps + 1
+
+
+# Operand x of a comparison, `/` or `%` done in the 32-bit class c: x as a
+# value of that type (a new cast node), or x itself when it is one already.
+def ps_c32_conv(x: uint32, c: uint32) -> uint32:
+    if x == 0:
+        return x
+    xc: uint32 = ps_ity(x)
+    if xc == c:
+        return x
+    if nd_kind[x] == ND_INT_LIT and nd_num[x] <= 0x7FFFFFFF:
+        return x                        # the same value in either type
+    if xc != PS_LIT and (xc & 3) == 1 and (c & 3) == 2 and (xc >> 4) < 4:
+        return x                        # uint8/uint16 in int32: the same value
+    if xc != PS_LIT and (xc & 3) == (c & 3) and (xc >> 4) < 4:
+        return x                        # a narrower one of the same kind
+    t: uint32 = ps_c32_type(c & 3)
+    n: uint32 = node_new(ND_CAST)
+    if t == 0 or n == 0:
+        return x
+    nd_a[n] = t
+    nd_b[n] = x
+    nd_line[n] = nd_line[x]
+    nd_name2_len[n] = PS_C32_MARK
+    nd_sgn[n] = nd_sgn[x] & 3
+    ps_convs = ps_convs + 1
+    return n
+
+
+def ps_c32(e: uint32):
+    k: uint32 = nd_kind[e]
+    if k == ND_UNARY:
+        uop: uint32 = nd_aux[e]
+        if uop == UNOP_NEG or uop == UNOP_BIT_NOT:
+            uc: uint32 = ps_ity(e)
+            if ps_is_c32(uc) != 0:
+                ps_c32_wrap(e, uc & 3)
+        return
+    if k == ND_CAST:
+        # a cut value widened again: the result no longer has the bits above
+        if type_float_width(nd_a[e]) == 0 and ps_is_c32_cast(nd_b[e]) != 0:
+            ct: uint32 = nd_a[e]
+            if nd_kind[ct] == ND_PTR_TYPE:
+                ps_audit(nd_b[e], 1, e)
+            else:
+                ps_audit_64(nd_b[e], ct, 1, e)
+        return
+    if k != ND_BINARY or chain_is(e) != 0:
+        return
+    op: uint32 = nd_aux[e]
+    if ps_float_width(nd_a[e]) != 0 or ps_float_width(nd_b[e]) != 0:
+        return
+    cmp: uint32 = 0
+    if op >= BINOP_EQ and op <= BINOP_GTE:
+        cmp = 1
+    arith: uint32 = 0
+    if op == BINOP_ADD or op == BINOP_SUB or op == BINOP_MUL or op == BINOP_SHL or op == BINOP_BIT_AND or op == BINOP_BIT_OR or op == BINOP_BIT_XOR or op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD:
+        arith = 1
+    if cmp == 0 and arith == 0:
+        return
+    if op != BINOP_SHL and op != BINOP_SHR:
+        cc: uint32 = ps_ity_common(ps_ity(nd_a[e]), ps_ity(nd_b[e]))
+        if cc != 0 and cc != PS_LIT and (cc >> 4) == 8:
+            ps_audit(nd_a[e], 2, e)     # a 64-bit operation of a cut value
+            ps_audit(nd_b[e], 2, e)
+        if ps_is_c32(cc) != 0 and (cmp != 0 or op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD):
+            nd_a[e] = ps_c32_conv(nd_a[e], cc)
+            nd_b[e] = ps_c32_conv(nd_b[e], cc)
+    if arith != 0:
+        rc: uint32 = ps_ity(e)
+        if ps_is_c32(rc) != 0:
+            ps_c32_wrap(e, rc & 3)
+
+
 def ps_expr(e: uint32):
+    if e == 0:
+        return
+    ps_expr0(e)
+    ps_c32(e)
+
+
+def ps_expr0(e: uint32):
     if e == 0:
         return
     k: uint32 = nd_kind[e]
@@ -19865,6 +20043,13 @@ def ps_expr(e: uint32):
             # a float argument for a float parameter of the other width is
             # converted (the seed's gen_call / _float_coerced)
             cd: uint32 = ps_callee_decl(e)
+            if cd != 0:
+                ap: uint32 = nd_a[cd]
+                aa: uint32 = nd_b[e]
+                while aa != 0 and ap != 0:
+                    ps_audit_64(aa, nd_a[ap], 4, e)
+                    aa = nd_next[aa]
+                    ap = nd_next[ap]
             if cd != 0 and nd_aux[cd] == nd_aux[e]:
                 prm: uint32 = nd_a[cd]
                 prev: uint32 = 0
@@ -20152,6 +20337,7 @@ def ps_stmt(s: uint32):
         ps_ai_decl(s)                 # the stores follow; they are visited next
     if k == ND_VAR_DECL:
         ps_expr(nd_b[s])
+        ps_audit_64(nd_b[s], nd_a[s], 3, s)
         if nd_b[s] != 0 and nd_a[s] != 0:
             nd_b[s] = ps_float_coerced(nd_b[s], nd_a[s])
         ps_local_add(nd_name_off[s], nd_name_len[s], nd_a[s])
@@ -20159,6 +20345,7 @@ def ps_stmt(s: uint32):
     if k == ND_ASSIGN:
         ps_expr(nd_a[s])
         ps_expr(nd_b[s])
+        ps_audit_64(nd_b[s], ps_expr_type(nd_a[s]), 3, s)
         if nd_aux[s] == AUGOP_NONE:
             nd_b[s] = ps_float_coerced(nd_b[s], ps_expr_type(nd_a[s]))
         elif nd_kind[nd_a[s]] == ND_IDENT and nd_aux[s] <= AUGOP_DIV:
@@ -20220,6 +20407,8 @@ def ps_stmt(s: uint32):
         return
     if k == ND_EXPR_STMT or k == ND_RETURN or k == ND_YIELD or k == ND_RAISE:
         ps_expr(nd_a[s])
+        if k == ND_RETURN and ps_cur_fn != 0:
+            ps_audit_64(nd_a[s], nd_b[ps_cur_fn], 5, s)
         if k == ND_RETURN and nd_a[s] != 0 and ps_cur_fn != 0:
             # A value that already lies in a narrow result type's range (a
             # call returning that type, a variable of it, a literal: it is

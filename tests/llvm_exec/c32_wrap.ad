@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# Arithmetic in a 32-bit type wraps at 32 bits, as in C (David, 2026-12-07;
+# LANGUAGE.md "Signedness of operations"): uint32 - uint32 is a uint32, the
+# operands of a comparison, `/` or `%` done in a 32-bit type are converted to
+# it first; 8- and 16-bit types are not promoted (as before), 64-bit types
+# wrap at 64 bits.  Before, every result was the 64-bit word: 1 - 2 in uint32
+# was 2^64 - 1, so `cast[uint64](a - b)` and `(a - b) / 2` were not C's.
+# lanes: llvm thumb thumbz ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def pi(v: int64):
+    if v < 0:
+        sys_write(1, "-", 1)
+        pr(cast[uint64](0 - v))
+    else:
+        pr(cast[uint64](v))
+
+def b(c: bool):
+    if c:
+        pr(1)
+    else:
+        pr(0)
+
+def w64(v: uint64) -> uint64:
+    return v
+
+def ret64(a: uint32, c: uint32) -> uint64:
+    return a - c
+
+def main() -> int32:
+    a: uint32 = 1
+    c: uint32 = 2
+    pr(cast[uint64](a - c))          # 4294967295
+    pr((a - c) / 2)                  # 2147483647
+    b(a - c < 0xFFFFFFF0)            # 0
+    big: uint32 = 0x20
+    b(a - big < 0xFFFFFFF0)          # 1
+    pr((a - c) % 10)                 # 5
+    x: uint32 = 0x80000000
+    b(x * 2 == 0)                    # 1
+    b((x << 1) == 0)                 # 1
+    pr((x + x) >> 1)                 # 0
+    u64: uint64 = a - c              # a 64-bit variable gets the uint32 value
+    pr(u64)                          # 4294967295
+    pr(w64(a - c))                   # 4294967295
+    pr(ret64(a, c))                  # 4294967295
+    m: int32 = 0x7FFFFFFF
+    pi(cast[int64](m + 1))           # -2147483648
+    n1: int32 = -1
+    b(n1 == cast[uint32](0xFFFFFFFF))   # 1 (int32 -1 converted to uint32)
+    one: uint32 = 1
+    b(n1 < one)                      # 0 (as C: -1 becomes 0xFFFFFFFF)
+    b(x == -1)                       # 0
+    allf: uint32 = 0xFFFFFFFF
+    b(allf == -1)                    # 1 (the literal in uint32)
+    pr(cast[uint64](-one))           # 4294967295
+    zero: uint32 = 0
+    pr(cast[uint64](~zero))          # 4294967295
+    pr(cast[uint64](zero - 1))       # 4294967295
+    # 8 and 16 bits: not promoted, not cut (as before)
+    c8: uint8 = 200
+    pr(cast[uint64](c8 + c8))        # 400
+    # with 64-bit types: 64-bit arithmetic
+    g: uint32 = 4000000000
+    h: uint64 = 1000000000
+    pr(g + h)                        # 5000000000
+    i64: int64 = -1
+    pi(g + i64)                      # 3999999999
+    # int32 arithmetic: sign-extended
+    s: int32 = -5
+    t: int32 = 3
+    pi(cast[int64](s * t))           # -15
+    pi(cast[int64](s / t))           # -1
+    pi(cast[int64](s % t))           # -2
+    return 0

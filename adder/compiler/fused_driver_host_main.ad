@@ -1169,6 +1169,36 @@ def drv_err(msg: Ptr[uint8]):
     __syscall3(1, 2, cast[uint64](msg), drv_strlen(msg))
 
 
+# --wrap-audit: one line a place (codegen.ad ps_audit), then the totals.
+def drv_wrap_audit():
+    i: uint32 = 0
+    while i < ps_audit_n:
+        drv_err("[wrap-audit] ")
+        k: uint32 = ps_audit_kind[i]
+        if k == 1:
+            drv_err("cast to 64 bits")
+        elif k == 2:
+            drv_err("64-bit operation")
+        elif k == 3:
+            drv_err("64-bit variable")
+        elif k == 4:
+            drv_err("64-bit argument")
+        else:
+            drv_err("64-bit result")
+        drv_err(" line=")
+        drv_err_u32(ps_audit_line[i])
+        drv_err_where(ps_audit_line[i])
+        drv_err("\n")
+        i = i + 1
+    drv_err("[wrap-audit] ")
+    drv_err_u32(ps_audit_n)
+    drv_err(" places; results cut to 32 bits: ")
+    drv_err_u32(ps_wraps)
+    drv_err(", operands converted: ")
+    drv_err_u32(ps_convs)
+    drv_err("\n")
+
+
 def drv_err_u32(v: uint32):
     if v == 0:
         __syscall3(1, 2, cast[uint64]("0"), 1)
@@ -1449,6 +1479,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     want_bounds: uint32 = 0                 # --check-bounds (opt-in; userspace)
     want_arith: uint32 = 0                  # --check-arith  (opt-in; user AND kernel)
     want_arith_warn: uint32 = 0             # --check-arith-warn (report + continue)
+    want_wrap_audit: uint32 = 0             # --wrap-audit (codegen.ad ps_audit)
     want_opt: uint32 = 0                    # --opt (opt-in; now routes through the SSA pipeline)
     want_llvm: uint32 = 0                   # --backend=llvm / --emit-llvm (opt-in; OPTIONAL LLVM backend)
     bad_target: uint64 = 0                  # first unrecognised --target=... arg (hard error)
@@ -1503,6 +1534,14 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
                 # increment 1b, docs/adder_memory_safety.md). Honoured ONLY for
                 # a userspace target below — never the kernel.
                 want_bounds = 1
+            elif drv_arg_eq(astr, "--wrap-audit") != 0:
+                # Lists where an operation done in a 32-bit type, whose result
+                # is cut to 32 bits since 2026-12-07 (C's wrap; before, the
+                # 64-bit word carried the bits above), meets a 64-bit context:
+                # a cast or an operation in a 64-bit type, a 64-bit variable,
+                # argument or result.  What code that counted on the old
+                # widening has to be checked for.
+                want_wrap_audit = 1
             elif drv_arg_starts(astr, "--check-arith-warn") != 0:
                 # Report-and-continue variant. MUST be tested before the
                 # `--check-arith` arm: drv_arg_starts is a PREFIX test and
@@ -1763,6 +1802,8 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         if drv_write_ll(out_path) == 0:
             drv_err("[host_ac] FAIL: cannot write output .ll\n")
             return 8
+        if want_wrap_audit != 0:
+            drv_wrap_audit()
         return 0
 
     # --opt: route through the SSA pipeline. opt1 (the AST optimizer opt.ad +

@@ -27,6 +27,17 @@ Adder uses Python's surface syntax to keep code readable, but is a
   reasonably predict, which is why dispatch tables use `Fn[R, A...]`
   (one `call *%r11`) rather than virtual methods or duck typing.
 
+**Where the semantics are in question, Adder does what C does** (David
+Hamner, 2026-12-02: the language must be unsurprising to a human and to an
+AI; doing something no other language does is a defect). His rulings so
+far: locals are not zero-initialised (as no C compiler does); unary `-`/`~`
+and `?:` keep their operand's signedness; C's usual arithmetic conversions
+decide signed/unsigned and unsigned results compare unsigned; narrow return
+values are cut to the declared type; local array initialisers exist;
+`Ptr += n` is scaled by `sizeof(T)` everywhere (all 2026-12-02); and
+**arithmetic on 32-bit types wraps at 32 bits, as in C** (2026-12-07; see
+*Signedness of operations*).
+
 This document is a **reference for what the compiler actually
 implements**, not a wishlist. If a section is here, you can rely on
 it; if a Python feature you'd expect is missing, it's deliberate (see
@@ -231,15 +242,28 @@ zero-extend or sign-extend per the type's signedness.
 
 ### Signedness of operations
 
-Adder follows C's *usual arithmetic conversions* for the signedness of
-a result, adjusted for its explicit widths. Every integer value is a
-64-bit word (a load sign- or zero-extends by the declared type; a store
-or `cast[T]` truncates); arithmetic is done on those words and wraps at
-64 bits. What the type of an expression decides is whether
-`<` `<=` `>` `>=`, `>>`, `/` `//` `%` (and `/=` `%=` `>>=`) and an
-integer -> float conversion are **signed** or **unsigned**.
-`==`, `!=`, `+`, `-`, `*`, `&`, `|`, `^`, `<<` give the same bits
-either way.
+Adder follows C's *usual arithmetic conversions*, adjusted for its
+explicit widths. Every integer value is held in a 64-bit word (a load
+sign- or zero-extends by the declared type; a store or `cast[T]`
+truncates). The type of an expression (below) decides two things:
+
+* **Its width.** An operation whose type is `uint32` or `int32` gives a
+  value of that type, as in C: the result is cut to 32 bits and
+  zero-extended (`uint32`) or sign-extended (`int32`). `1 - 2` in
+  `uint32` is `0xFFFFFFFF`, and stays that when it is later used as a
+  `uint64`; `0x7FFFFFFF + 1` in `int32` is `-2147483648` (C leaves signed
+  overflow undefined; Adder wraps, as `gcc -fwrapv` does). This holds for
+  `+` `-` `*` `<<` `&` `|` `^` `/` `//` `%`, unary `-` and `~`. An
+  operation in a 64-bit type wraps at 64 bits. (Until 2026-12-07 every
+  result was the 64-bit word: `1 - 2` in `uint32` was `2^64 - 1`.)
+* **Its signedness**: whether `<` `<=` `>` `>=`, `>>`, `/` `//` `%` (and
+  `/=` `%=` `>>=`) and an integer -> float conversion are **signed** or
+  **unsigned**.
+
+The operands of a comparison (`==` `!=` included), of `/` `//` `%`, done
+in a 32-bit type are **converted to that type** first, as C converts
+them: an `int32` -1 compared with a `uint32` is `0xFFFFFFFF`, and a
+literal -1 compared with a `uint32` too.
 
 The type of an integer expression:
 
@@ -294,30 +318,51 @@ b: int32 = 2
 (-a) / (-b)        # 3: a signed divide
 u1: uint32 = 1
 u2: uint32 = 2
-(u1 - u2) < 4      # False: uint32 - uint32 is uint32, compared unsigned
-                   # (u1 - u2 is the word 2^64 - 1)
+(u1 - u2) < 4      # False: uint32 - uint32 is uint32 (0xFFFFFFFF), compared unsigned
+cast[uint64](u1 - u2)   # 4294967295, as in C
+(u1 - u2) >> 28    # 15: the uint32 value shifted
+x: uint32 = 0x80000000
+x * 2              # 0
 l: int64 = -5
 w: uint32 = 3
 l < w              # True: int64 is wider than uint32, so signed
+l + w              # -2: done in int64, 64-bit arithmetic
 i: int32 = -6
-i / w              # unsigned: int32 is not wider than uint32 (as in C)
+i / w              # 1431655763: int32 is not wider than uint32, so i is
+                   # converted to uint32 (4294967290), as in C
+i == 4294967290    # True: the literal takes int32's type (it is -6 there);
+                   # in C the literal is a long and the answer is false
 ```
 
 Where this differs from C, on purpose:
 
 * **No integer promotion.** C first turns `int8`/`uint8`/`int16`/`uint16`
-  (and `char`, `bool`) into `int`; Adder keeps the declared type. So
-  `u8a - u8b < 0` is an unsigned comparison (always false) in Adder and a
-  signed one in C; `int8 + uint8` is `uint8`. Write
-  `cast[int32](u8a) - cast[int32](u8b)` for C's result.
-* **No conversion to the common width.** C converts both operands to the
-  common type before it computes, so `-1 == 0xFFFFFFFF` is true for an
-  `int32` and a `uint32` in C. Adder compares the 64-bit words
-  (`0xFFFF_FFFF_FFFF_FFFF` and `0x0000_0000_FFFF_FFFF`), which differ, and
-  `int32 / uint32` divides the 64-bit words. The ordering of `<` is the
-  same as C's for every pair of values; cast an operand to say which width
-  you mean.
-* Integer literals have no type of their own (C's are `int`).
+  (and `char`, `bool`) into `int`; Adder keeps the declared type, and an
+  operation in an 8- or 16-bit type is **not** cut to its width: its value
+  is C's (`u8 + u8` is 400 for 200 + 200, as C's `int` is), only its
+  signedness is the narrow type's. So `u8a - u8b < 0` is an unsigned
+  comparison (always false) in Adder and a signed one in C, and
+  `c - 48 < 10` is a digit test for a `uint8` c in Adder (a C programmer
+  writes `(unsigned)(c - '0') < 10`); `int8 + uint8` is `uint8`. Write
+  `cast[int32](u8a) - cast[int32](u8b)` for C's signed result. (Promoting
+  as C does would turn every such unsigned byte test signed.)
+* **Literals have no type of their own** (C's are `int`, or wider when
+  the value needs it): a literal takes the type of the other operand, so
+  `u32 - 1` is a `uint32` operation, and a literal that does not fit a
+  32-bit operand's type is converted to it (`i32 == 0xFFFFFFFF` is
+  `i32 == -1`; in C the literal is an `unsigned int` and the comparison
+  is done in that type, with the same answer, but `i32 == 4294967290`
+  compares as `long` there);
+  an expression of literals only is `int64` (C: `int`), so `1 << 40` is
+  2^40, not undefined.
+* **Signed overflow wraps** (C: undefined), at 32 bits for `int32` and 64
+  for `int64`.
+* **A conversion between 32 and 64 bits happens only through the type of
+  an operation**: an operation in a 64-bit type (an `int64` or `uint64`
+  operand) is done on the 64-bit values, as C converts the 32-bit operand
+  to the 64-bit type first. Comparing an `int32` with a `uint64` compares
+  the `int32`'s sign-extended word with the `uint64`, as C's conversion of
+  the `int32` to `uint64` does.
 
 ### Compound Types
 

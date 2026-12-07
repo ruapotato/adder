@@ -426,8 +426,9 @@ done
 # an arithmetic result is cut.
 if "$HOST_AC" --backend=llvm --target=$TRIPLE tests/thumbv7em/narrow_tail.ad "$T/nt.ll" 2>"$T/err" \
         && "$CLANG" $CF -O2 -c "$T/nt.ll" -o "$T/nt.o" 2>>"$T/err"; then
-    # (one trunc is the int32 parameter's own, on entry)
-    expect_eq "return leaf(x + 1) is not cut (one trunc: the parameter's)" "$(awk '/^define .*@tail\(/,/^}/' "$T/nt.ll" | grep -c trunc)" 1
+    # (the int32 parameter's own trunc on entry, and x + 1's: an int32
+    # operation wraps at 32 bits, as in C, since 2026-12-07)
+    expect_eq "return leaf(x + 1) is not cut again (two truncs: the parameter's, x + 1's)" "$(awk '/^define .*@tail\(/,/^}/' "$T/nt.ll" | grep -c trunc)" 2
     expect_eq "return x * 3 is cut to int32 (two truncs)" "$(awk '/^define .*@arith\(/,/^}/' "$T/nt.ll" | grep -c 'trunc i64 .* to i32')" 2
     expect_eq "tail() makes no call of its own (a tail branch)" "$("$OBJDUMP" -d --no-show-raw-insn "$T/nt.o" 2>/dev/null | awk '/<tail>:/,/^$/' | grep -cE '\sbl\s')" 0
 else

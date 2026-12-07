@@ -2639,4 +2639,6 @@ def llvm_emit_program(prog: uint32):
     ll_put_u32(llvm_stat_emitted)
     ll_puts(" bailed=")
     ll_put_u32(llvm_stat_bailed)
+    ll_puts(" nodes=")
+    ll_put_u32(nd_count)                  # of MAX_NODES (parser.ad)
     ll_putc(10)
