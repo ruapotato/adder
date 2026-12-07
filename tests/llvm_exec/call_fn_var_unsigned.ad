@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A call through a Fn[R, ...] parameter or local has the type R (LANGUAGE.md:
+# "call: its declared type"), so `r() - t0 < n` with r: Fn[uint32] compares
+# UNSIGNED.  The prepass that decides the signedness of an operation asked
+# about the function being emitted, not the one it was looking at, so it
+# found no such variable: the result was taken as unknown and compared
+# SIGNED.  Hamnix Micro's delay loop (`while r() - t0 < us + 1` over a timer
+# that wraps) then waited for the timer to come round again -- 171 s -- when
+# the clock read went below its start (the USB console's writer hung).
+# A call through a Fn global was as wrong: its type was looked for in a
+# table kept for arrays only.
+# lanes: seed llvm thumb ad adopt
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+clk: uint32 = 100
+
+def tick() -> uint32:
+    clk = clk - 10          # a clock that went back (wrapped)
+    return clk
+
+ref: Fn[uint32]
+
+# 1 while fewer than n have passed: an unsigned difference
+def within_param(r: Fn[uint32], t0: uint32, n: uint32) -> uint32:
+    if r() - t0 < n + 1:
+        return 1
+    return 0
+
+def within_local(t0: uint32, n: uint32) -> uint32:
+    r: Fn[uint32] = ref
+    if r() - t0 < n + 1:
+        return 1
+    return 0
+
+def within_global(t0: uint32, n: uint32) -> uint32:
+    if ref() - t0 < n + 1:
+        return 1
+    return 0
+
+def shift_local() -> uint32:
+    r: Fn[uint32] = ref
+    return cast[uint32](cast[uint64](r() - 200) >> 60)
+
+def main() -> int32:
+    ref = tick
+    pr(cast[uint64](within_param(tick, 100, 50)))
+    pr(cast[uint64](within_local(100, 50)))
+    pr(cast[uint64](within_global(100, 50)))
+    clk = 100
+    pr(cast[uint64](within_param(tick, 80, 50)))
+    pr(cast[uint64](shift_local()))
+    return 0

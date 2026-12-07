@@ -13915,7 +13915,11 @@ def fn_var_type(off: uint32, len_: uint32) -> uint32:
             return lt
     gi: uint32 = glob_lookup(off, len_)
     if gi != 0:
-        gt: uint32 = glob_type_node[gi - 1]
+        # the declared type (glob_type_node is kept for arrays only, so a
+        # Fn[uint32] global's call was of unknown type: compared signed)
+        gt: uint32 = glob_decl_type[gi - 1]
+        if gt == 0:
+            gt = glob_type_node[gi - 1]
         if gt != 0 and nd_kind[gt] == ND_FN_TYPE:
             return gt
     return 0
@@ -19344,6 +19348,17 @@ def ps_ident_type(node: uint32) -> uint32:
     return 0
 
 
+# Declared type node of a local / parameter of that name seen so far in the
+# function (not a global); 0 if none.
+def ps_local_type(node: uint32) -> uint32:
+    i: uint32 = ps_l_count
+    while i > 0:
+        i = i - 1
+        if name_match(ps_l_off[i], ps_l_len[i], nd_name_off[node], nd_name_len[node]) != 0:
+            return ps_l_ty[i]
+    return 0
+
+
 # Static type node of `e` as the seed's get_expr_type sees it (only the cases
 # that can produce a pointer type); 0 = unknown.
 def ps_expr_type(e: uint32) -> uint32:
@@ -19355,6 +19370,15 @@ def ps_expr_type(e: uint32) -> uint32:
     if k == ND_CAST:
         return nd_a[e]
     if k == ND_CALL:
+        # a call through a Fn[R, ...] parameter or local returns R: the
+        # prepass's own table (call_return_type's fn_var_type looks in the
+        # function being emitted, which during this pass is not this one, so
+        # `r() - t0 < n` with r: Fn[uint32] was compared signed)
+        ce: uint32 = nd_a[e]
+        if ce != 0 and nd_kind[ce] == ND_IDENT:
+            lt0: uint32 = ps_local_type(ce)
+            if lt0 != 0 and nd_kind[lt0] == ND_FN_TYPE:
+                return nd_a[lt0]
         return call_return_type(e)
     if k == ND_INDEX:
         t: uint32 = ps_expr_type(nd_a[e])

@@ -701,6 +701,10 @@ the block-device vtable, netfilter hooks, and timer callbacks. Reach
 for `Fn[R, A...]` whenever you want a callback — do NOT introduce a
 global mode-flag enum to dispatch on.
 
+A call through a `Fn[R, ...]` parameter, local or global has the type
+`R`, like a direct call: `r() - t0 < n` with `r: Fn[uint32]` compares
+unsigned (tests/llvm_exec/call_fn_var_unsigned.ad).
+
 Regression fixture: `tests/test_compiler_fnptr.ad` +
 `scripts/test_compiler_fnptr.sh`.
 
