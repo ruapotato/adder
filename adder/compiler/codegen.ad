@@ -921,6 +921,8 @@ def cg_err_text() -> Ptr[char]:
         return "duplicate top-level definition (a function, global or class name is defined twice)"
     if cg_err_reason == 30:
         return "a global array's initializer must be a list of constants that fits the array (or a string, for a byte array)"
+    if cg_err_reason == 32:
+        return cg_err_lit_text()
     if cg_err_reason == 31:
         return "`t /= v` or `t %= v` whose operands are converted to a 32-bit type (a signed with an unsigned one), with a call in t: write `x = x / v` on a temporary (t would be evaluated twice)"
     return "unknown"
@@ -19829,11 +19831,15 @@ def ps_note_sgn(e: uint32):
             nd_sgn[cur] = (nd_sgn[cur] & 3) | (lk << 2)
             if nd_aux[cur] != BINOP_EQ and nd_aux[cur] != BINOP_NEQ:
                 ps_pa_sign(nd_b[nd_a[cur]], nd_b[cur], 1, cur)
+            ps_lit_fit(nd_b[nd_a[cur]], nd_b[cur], 0, cur)
+            ps_lit_fit(nd_b[cur], nd_b[nd_a[cur]], 0, cur)
             cur = nd_a[cur]
         lk0: uint32 = ps_ity_sgn(ps_ity_common(ps_ity(nd_a[cur]), ps_ity(nd_b[cur])))
         nd_sgn[cur] = (nd_sgn[cur] & 3) | (lk0 << 2)
         if nd_aux[cur] != BINOP_EQ and nd_aux[cur] != BINOP_NEQ:
             ps_pa_sign(nd_a[cur], nd_b[cur], 1, cur)
+        ps_lit_fit(nd_a[cur], nd_b[cur], 0, cur)
+        ps_lit_fit(nd_b[cur], nd_a[cur], 0, cur)
         return
     if op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD or op == BINOP_LT or op == BINOP_LTE or op == BINOP_GT or op == BINOP_GTE:
         if ps_float_width(nd_a[e]) != 0 or ps_float_width(nd_b[e]) != 0:
@@ -20239,32 +20245,141 @@ def ps_c32_wrap(e: uint32, sg: uint32, mark: uint32):
     ps_wraps = ps_wraps + 1
 
 
-# The int64 value of an expression of integer literals (+ - * and unary -);
-# ok[0] is cleared when x is not one or a step may leave int64.
+# The int64 value of an expression of integer literals (+ - * & | ^, << by a
+# literal, unary - and ~); ok[0] is cleared when x is not one or a step may
+# leave int64.
 def ps_lit_val(x: uint32, ok: Ptr[uint32]) -> int64:
     k: uint32 = nd_kind[x]
+    lim: int64 = 0x2000000000000000         # 2^61: a sum of two stays an int64
     if k == ND_INT_LIT:
-        if nd_num[x] > cast[uint64](0x7FFFFFFFFFFF):
+        if nd_num[x] > cast[uint64](0x2000000000000000):
             ok[0] = 0
             return 0
         return cast[int64](nd_num[x])
     if k == ND_UNARY and nd_aux[x] == UNOP_NEG:
         return 0 - ps_lit_val(nd_a[x], ok)
-    if k == ND_BINARY and (nd_aux[x] == BINOP_ADD or nd_aux[x] == BINOP_SUB or nd_aux[x] == BINOP_MUL):
+    if k == ND_UNARY and nd_aux[x] == UNOP_BIT_NOT:
+        return -1 - ps_lit_val(nd_a[x], ok)
+    if k == ND_BINARY and chain_is(x) == 0:
+        op: uint32 = nd_aux[x]
+        if op != BINOP_ADD and op != BINOP_SUB and op != BINOP_MUL and op != BINOP_BIT_AND and op != BINOP_BIT_OR and op != BINOP_BIT_XOR and op != BINOP_SHL:
+            ok[0] = 0
+            return 0
         a: int64 = ps_lit_val(nd_a[x], ok)
         b: int64 = ps_lit_val(nd_b[x], ok)
-        if ok[0] == 0:
+        if ok[0] == 0 or a > lim or a < 0 - lim or b > lim or b < 0 - lim:
+            ok[0] = 0
             return 0
-        if nd_aux[x] == BINOP_ADD:
+        if op == BINOP_ADD:
             return a + b
-        if nd_aux[x] == BINOP_SUB:
+        if op == BINOP_SUB:
             return a - b
-        if a > 0x7FFFFF or a < -0x7FFFFF or b > 0x7FFFFF or b < -0x7FFFFF:
+        if op == BINOP_BIT_AND:
+            return a & b
+        if op == BINOP_BIT_OR:
+            return a | b
+        if op == BINOP_BIT_XOR:
+            return a ^ b
+        if op == BINOP_SHL:
+            if b < 0 or b > 40 or a > 0x1FFFFF or a < -0x1FFFFF:
+                ok[0] = 0
+                return 0
+            return a << cast[uint64](b)
+        if a > 0x7FFFFFFF or a < -0x7FFFFFFF or b > 0x3FFFFFFF or b < -0x3FFFFFFF:
             ok[0] = 0
             return 0
         return a * b
     ok[0] = 0
     return 0
+
+
+# ---------------------------------------------------------------------------
+# A literal that has no representation in the type it takes is an error
+# (David, 2026-12-08; LANGUAGE.md "Signedness of operations"; as Go's untyped
+# constants).  An untyped integer literal (or expression of literals) takes
+# the type of the other operand of an arithmetic, bitwise or comparison
+# operator, of a conditional expression, of `t op= lit` (after promotion, so
+# int32 for a uint8).  Before, it was converted to that type without a word:
+# `i32 == 4294967290` was `i32 == -6`, `u32 < 0x100000000` was `u32 < 0`.
+# What is representable (N the type's width; only N = 32 can fail, a literal
+# that is not an int64 is a uint64 of its own):
+#   * an unsigned type: [-2^(N-1), 2^N - 1], the set the seed's lit-range
+#     check accepts for an initialiser: a negative literal names a bit
+#     pattern (`u32 == -1`, `u32 & ~0xFF`), as every C programmer writes;
+#   * a signed type, for `&` `|` `^`: the same set: a mask is a bit pattern
+#     (`i32 & 0x80000000`, `i32 | 0xFF000000`: the result has the bits C's
+#     has, and the masks are what C programmers write);
+#   * a signed type, for arithmetic, a comparison, a conditional: the type's
+#     values, [-2^(N-1), 2^(N-1) - 1]: there the literal's VALUE matters
+#     (`i32 == 0xFFFFFFFF`, `i32 + 4294967290`, `i32 / 0x80000000` are
+#     refused; C would do them in unsigned or long).
+# A shift count is not subject to it.  LLVM lane only (the frozen lanes keep
+# the rules of before).
+# ---------------------------------------------------------------------------
+cg_err_lit: int64 = 0                # reason 32: the literal's value
+cg_err_lit_cls: uint32 = 0           # ... and the class it does not fit
+cg_err_buf: Array[320, uint8]        # ... and its message
+
+
+def ps_lit_fit(lit: uint32, other: uint32, bitwise: uint32, at: uint32):
+    if cg_llvm_lane == 0 or lit == 0 or other == 0 or cg_err != 0:
+        return
+    if ps_ity(lit) != PS_LIT:
+        return
+    oc: uint32 = ps_prom(ps_ity(other))
+    if ps_is_c32(oc) == 0:
+        return
+    ok: uint32 = 1
+    v: int64 = ps_lit_val(lit, &ok)
+    if ok == 0:
+        return                          # (`1 << n`: not a constant)
+    hi: int64 = 4294967295
+    if (oc & 3) == 2 and bitwise == 0:
+        hi = 2147483647
+    if v >= -2147483648 and v <= hi:
+        return
+    cg_err_lit = v
+    cg_err_lit_cls = oc
+    cg_fail(32, at)
+
+
+def cg_err_app(at: uint32, t: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while t[i] != 0 and at < 318:
+        cg_err_buf[at] = t[i]
+        at = at + 1
+        i = i + 1
+    cg_err_buf[at] = 0
+    return at
+
+
+def cg_err_lit_text() -> Ptr[char]:
+    d: Array[24, uint8]
+    n: uint32 = 23
+    d[23] = 0
+    neg: uint32 = 0
+    m: uint64 = cast[uint64](cg_err_lit)
+    if cg_err_lit < 0:
+        neg = 1
+        m = cast[uint64](0 - cg_err_lit)
+    if m == 0:
+        n = n - 1
+        d[n] = 48
+    while m != 0:
+        n = n - 1
+        d[n] = cast[uint8](48 + m % 10)
+        m = m / 10
+    if neg != 0:
+        n = n - 1
+        d[n] = 45
+    at: uint32 = cg_err_app(0, "integer literal ")
+    at = cg_err_app(at, &d[n])
+    if (cg_err_lit_cls & 3) == 2:
+        at = cg_err_app(at, " is not representable in 'int32'")
+    else:
+        at = cg_err_app(at, " is not representable in 'uint32'")
+    at = cg_err_app(at, ", the type it takes from the other operand (a literal has no type of its own; a narrower operand is an int32). Cast the other operand to the type the operation is meant in: cast[int64](x) for the literal's value, cast[uint32](x) for its bit pattern")
+    return cast[Ptr[char]](&cg_err_buf[0])
 
 
 # Operand x of a comparison, `/` or `%` done in the 32-bit class c: x as a
@@ -20422,6 +20537,12 @@ def ps_c32(e: uint32):
         arith = 1
     if cmp == 0 and arith == 0:
         return
+    if op != BINOP_SHL:
+        bw: uint32 = 0
+        if op == BINOP_BIT_AND or op == BINOP_BIT_OR or op == BINOP_BIT_XOR:
+            bw = 1
+        ps_lit_fit(nd_a[e], nd_b[e], bw, e)
+        ps_lit_fit(nd_b[e], nd_a[e], bw, e)
     if op == BINOP_DIV or op == BINOP_IDIV or op == BINOP_MOD:
         ps_audit_below(nd_a[e], e)
         ps_audit_below(nd_b[e], e)
@@ -20570,6 +20691,9 @@ def ps_expr0(e: uint32):
         ps_expr(nd_a[e])
         ps_expr(nd_b[e])
         ps_expr(nd_c[e])
+        if k == ND_CONDITIONAL and ps_float_width(nd_b[e]) == 0 and ps_float_width(nd_c[e]) == 0:
+            ps_lit_fit(nd_b[e], nd_c[e], 0, e)
+            ps_lit_fit(nd_c[e], nd_b[e], 0, e)
         if k == ND_SLICE:
             ps_expr(nd_d[e])
         return
@@ -20833,6 +20957,14 @@ def ps_stmt(s: uint32):
                         ps_expr(bn)          # an integer v: its conversion
                     nd_b[s] = ps_float_coerced(bn, at)
         aug: uint32 = nd_aux[s]
+        if aug != AUGOP_NONE and aug != AUGOP_SHL and aug != AUGOP_SHR and ps_float_width(nd_a[s]) == 0 and ps_float_width(nd_b[s]) == 0:
+            # `t op= literal`: the literal takes t's promoted type
+            abw: uint32 = 0
+            if aug == AUGOP_BIT_AND or aug == AUGOP_BIT_OR or aug == AUGOP_BIT_XOR:
+                abw = 1
+            apt: uint32 = ps_expr_type(nd_a[s])
+            if apt == 0 or nd_kind[apt] != ND_PTR_TYPE:
+                ps_lit_fit(nd_b[s], nd_a[s], abw, s)
         # `a[i] op= v` / `s.f op= v` on a float place: an integer v is
         # converted to the place's float type (a float v of either width is
         # combined in the wider type, as `x = x op v` is; the backends do it)

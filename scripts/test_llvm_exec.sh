@@ -23,8 +23,8 @@
 # A fixture whose answers depend on a rule they do not have says
 #   # rules: current
 # in place of a `# lanes:` line and runs on the LLVM lanes only (llvm, thumb,
-# thumbz).  Today: c32_wrap, int_promotion, signedness_ops,
-# call_fn_var_unsigned.
+# thumbz).  Today: c32_wrap, int_promotion, augdiv_call_target, literal_fit*,
+# signedness_ops, call_fn_var_unsigned.
 #
 # The fixtures are the reduced cases of bugs found by the differential
 # fuzzer (tests/fuzz/difftest).  Exit 0 = all pass, 1 = a failure.

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# `t op= literal`: the literal takes t's type (literal_fit.ad).
+# rules: current
+# expect-error: integer literal 4294967290 is not representable in 'int32'
+def main() -> int32:
+    i: int32 = 5
+    i += 4294967290
+    return i

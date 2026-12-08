@@ -43,6 +43,13 @@ and the hand-written x86 backend are frozen** (2026-12-07: "We can freeze
 them"): they keep the integer rules of before that day and get no later
 one, so the rules in this document are those of the LLVM lane, which every
 shipped binary is built with (see *The frozen bootstrap* below).
+On 2026-12-08 ("I'll take your recommended") three more: **the frozen x86
+backend stays without the 32-bit wrap** (it agrees with the seed, not with
+this document); **`u16 * u16` and `u8 << 24` wrap into a negative `int32`**
+(C: undefined; as documented below); and **literals stay untyped, and a
+literal that has no representation in the type it takes from the other
+operand is a compile error** (as in Go) instead of being converted without
+a word.
 
 This document is a **reference for what the compiler actually
 implements**, not a wishlist. If a section is here, you can rely on
@@ -269,7 +276,8 @@ truncates). The type of an expression (below) decides two things:
 The operands of a comparison (`==` `!=` included), of `/` `//` `%`, done
 in a 32-bit type are **converted to that type** first, as C converts
 them: an `int32` -1 compared with a `uint32` is `0xFFFFFFFF`, and a
-literal -1 compared with a `uint32` too.
+literal -1 compared with a `uint32` too (a literal the type cannot
+represent at all is an error: below).
 
 **Integer promotion** (David, 2026-12-07; C's rule): an operand whose type
 is narrower than 32 bits (`int8`, `uint8`, `int16`, `uint16`, `bool`,
@@ -318,6 +326,43 @@ An untyped literal takes the type of the other operand (`u8 - 48` is an
 `1 << 40`) is `int64`, like C's `int`; a literal of 2^63 or more is
 `uint64`.
 
+**A literal must be representable in the type it takes** (David,
+2026-12-08; as Go's untyped constants): where a literal, or an expression
+of literals, takes the type of the other operand (of `+ - * / // %`,
+`& | ^`, a comparison, a conditional expression, `t op= literal`) and has
+no representation in that type, the program is refused (reason 32; the
+message names the literal, the type and the cast to write). Before, it was
+converted without a word: `i32 == 4294967290` was `i32 == -6`, and
+`u32 < 0x100000000` was `u32 < 0`. Representable means, for a 32-bit type
+(a narrower operand is an `int32`; a 64-bit type takes every literal):
+
+| the other operand | operation | the literal may be |
+|---|---|---|
+| `uint32` | any | -2^31 .. 2^32 - 1 |
+| `int32` (and `int8` `uint8` `int16` `uint16` `bool` `char`) | `&` `\|` `^` | -2^31 .. 2^32 - 1 |
+| `int32` (and the narrower types) | arithmetic, comparison, conditional | -2^31 .. 2^31 - 1 |
+
+* An unsigned type takes a negative literal as a bit pattern: `u32 == -1`,
+  `u32 & ~0xFF`, `u32 + -1` are what every C programmer writes, and mean
+  what they mean in C. This is the set the `lit-range` check accepts for
+  an initialiser (`x: uint32 = -1`), so the two agree.
+* A signed type takes a mask as a bit pattern in `&` `|` `^`:
+  `i32 & 0x80000000`, `i32 | 0xFF000000`. The result has the bits C's has
+  (C's is an `unsigned int`, Adder's an `int32`); refusing the masks C
+  programmers write would be the surprise.
+* A signed type does not take a value it cannot hold in arithmetic or a
+  comparison: `i32 == 0xFFFFFFFF`, `i32 == 0x80000000`,
+  `i32 + 4294967290`, `u8 == 0xFFFFFFFF` are refused, because there the
+  literal's value is what the reader sees and C would do the operation in
+  `unsigned` or `long`. Write `i32 == -1` or `-2147483648`, or say the type:
+  `cast[uint32](i32) == 0xFFFFFFFF`, `cast[int64](i32) + 4294967290`.
+  (An initialiser `x: int32 = 0xFFFFFFFF` is still accepted by
+  `lit-range`: it names the bits to store.)
+* A shift count is not subject to it (`u32 << 31`), nor is an expression
+  the compiler does not fold (`1 << n`).
+
+The rule is the LLVM lane's (the frozen lanes convert as before).
+
 The operations then are:
 
 * `a < b`, `a <= b`, `a > b`, `a >= b`: signed if the common type of
@@ -358,8 +403,14 @@ l + w              # -2: done in int64, 64-bit arithmetic
 i: int32 = -6
 i / w              # 1431655763: int32 is not wider than uint32, so i is
                    # converted to uint32 (4294967290), as in C
-i == 4294967290    # True: the literal takes int32's type (it is -6 there);
-                   # in C the literal is a long and the answer is false
+i == 4294967290    # ERROR: the literal takes int32's type and is no int32
+                   # (in C it is a long and the answer is false). Write
+cast[int64](i) == 4294967290   # False: C's meaning, or
+cast[uint32](i) == 4294967290  # True: the bit pattern
+i == 0xFFFFFFFF    # ERROR too: write i == -1, or cast[uint32](i) == 0xFFFFFFFF
+i & 0x80000000     # legal: a mask is a bit pattern (the int32 -2147483648)
+u1 == -1           # legal: -1 names the pattern 0xFFFFFFFF, as in C (False)
+u1 & ~0xFF         # legal: 0
 c: uint8 = 40
 d: uint8 = 41
 c - d              # -1: an int32 (promotion)
@@ -380,13 +431,14 @@ Where this differs from C, on purpose:
 
 * **Literals have no type of their own** (C's are `int`, or wider when
   the value needs it): a literal takes the type of the other operand, so
-  `u32 - 1` is a `uint32` operation, and a literal that does not fit a
-  32-bit operand's type is converted to it (`i32 == 0xFFFFFFFF` is
-  `i32 == -1`; in C the literal is an `unsigned int` and the comparison
-  is done in that type, with the same answer, but `i32 == 4294967290`
-  compares as `long` there);
-  an expression of literals only is `int64` (C: `int`), so `1 << 40` is
-  2^40, not undefined.
+  `u32 - 1` is a `uint32` operation. A literal with no representation in
+  that type is an **error** (above), where C would silently do the
+  operation in the literal's wider type: `i32 == 4294967290` compiles in C
+  (as `long`, false) and is refused here; `i32 == 0xFFFFFFFF` compiles in
+  C (as `unsigned`) and is refused here; `i32 & 0x80000000` is an `int32`
+  here and an `unsigned` in C, with the same bits. An expression of
+  literals only is `int64` (C: `int`), so `1 << 40` is 2^40, not
+  undefined.
 * **Signed overflow wraps** (C: undefined), at 32 bits for `int32` and 64
   for `int64`. That includes an `int32` made by promotion: `u16 * u16` and
   `u8 << 24` wrap into a negative `int32` where C says undefined.

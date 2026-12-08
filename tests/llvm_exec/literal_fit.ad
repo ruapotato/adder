@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A literal has no type of its own: it takes the other operand's type (after
+# promotion), and one that has no representation in that type is an error
+# (David, 2026-12-08; LANGUAGE.md "Signedness of operations").  These are the
+# literals that stay legal, with C's answers (literal_fit.c.txt): a negative
+# literal or a complement with an unsigned operand is a bit pattern
+# (`u32 == -1`, `u32 & ~0xFF`), a hex mask with a signed operand too
+# (`i32 & 0x80000000`), a shift count is not subject to it, and literals
+# alone are int64.  literal_fit_*.ad are the ones refused.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+def pi(v: int64):
+    if v < 0:
+        sys_write(1, "-", 1)
+        pr(cast[uint64](0 - v))
+    else:
+        pr(cast[uint64](v))
+
+def b(c: bool):
+    if c:
+        pr(1)
+    else:
+        pr(0)
+
+
+def main() -> int32:
+    u: uint32 = 0xFFFFFFFF
+    b(u == -1)                       # 1: -1 is the pattern 0xFFFFFFFF
+    b(u == 0xFFFFFFFF)               # 1
+    b(u == 4294967295)               # 1
+    pr(u & ~0xFF)                    # 4294967040
+    pr(u & 0xFFFFFF00)               # 4294967040
+    pr(u + -1)                       # 4294967294
+    pr(u / -1)                       # 1: divided by 0xFFFFFFFF
+    u &= ~0xF
+    pr(u)                            # 4294967280
+    u -= 4294967280
+    pr(u)                            # 0
+    i: int32 = -6
+    b((i & 0x80000000) != 0)         # 1: a mask is a bit pattern
+    pi(i | 0xFF000000)               # -6
+    pi(i ^ 0xFFFFFFFF)               # 5
+    pi(i & ~0xFF)                    # -256
+    i |= 0x80000000
+    pi(i)                            # -6
+    b(i == -6)                       # 1
+    b(i > -2147483648)               # 1
+    b(i < 2147483647)                # 1
+    b(i == 4096 - 4102)              # 1: an expression of literals
+    b(cast[int64](i) == 4294967290)  # 0: C's meaning of i == 4294967290
+    b(cast[uint32](i) == 4294967290) # 1: the bit pattern
+    b(cast[uint32](i) == 0xFFFFFFFA) # 1
+    c: uint8 = 200
+    b(c == 200)                      # 1
+    b(c < 256)                       # 1: a uint8 operand is an int32
+    b(c != -1)                       # 1
+    pi(c - 300)                      # -100
+    pr(c & 0xF0)                     # 192
+    pi(c | 0x80000000)               # -2147483448: int32 by promotion
+    s: int16 = -2
+    b(s < 70000)                     # 1
+    pi(s * 100000)                   # -200000
+    one: uint32 = 1
+    pr(one << 31)                    # 2147483648: a count is not checked
+    w: uint64 = one
+    pr(w << 40)                      # 1099511627776
+    pr(w + 0x100000000)              # 4294967297: a uint64 takes it
+    l: int64 = -6
+    b(l == 4294967290)               # 0: an int64 takes it
+    pr(1 << 40)                      # 1099511627776: literals alone are int64
+    pi(-7 / 2)                       # -3
+    b(-2 < i + 5 < 4294967295 - 4294967290)    # 1: -2 < -1 < 5
+    return 0

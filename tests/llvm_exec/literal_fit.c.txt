@@ -1,0 +1,38 @@
+/* tests/llvm_exec/literal_fit.ad in C (gcc -fwrapv -w).  Where Adder's
+   literal takes the other operand's type and C's has its own, the C line
+   spells Adder's meaning out with a cast (marked). */
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+static void pr(uint64_t v) { printf("%llu\n", (unsigned long long)v); }
+static void pi(int64_t v) { printf("%lld\n", (long long)v); }
+static void b(bool c) { pr(c ? 1 : 0); }
+int main(void) {
+    uint32_t u = 0xFFFFFFFF;
+    b(u == -1); b(u == 0xFFFFFFFF); b(u == 4294967295);
+    pr(u & ~0xFF); pr(u & 0xFFFFFF00); pr(u + -1); pr(u / -1);
+    u &= ~0xF; pr(u);
+    u -= 4294967280; pr(u);
+    int32_t i = -6;
+    b((i & 0x80000000) != 0);
+    pi((int32_t)(i | 0xFF000000));       /* marked: C's result is unsigned */
+    pi((int32_t)(i ^ 0xFFFFFFFF));       /* marked */
+    pi(i & ~0xFF);
+    i |= 0x80000000; pi(i);
+    b(i == -6); b(i > -2147483648LL); b(i < 2147483647); b(i == 4096 - 4102);
+    b((int64_t)i == 4294967290); b((uint32_t)i == 4294967290); b((uint32_t)i == 0xFFFFFFFA);
+    uint8_t c = 200;
+    b(c == 200); b(c < 256); b(c != -1); pi(c - 300); pr(c & 0xF0);
+    pi((int32_t)(c | 0x80000000));       /* marked */
+    int16_t s = -2;
+    b(s < 70000); pi(s * 100000);
+    uint32_t one = 1;
+    pr(one << 31);
+    uint64_t w = one;
+    pr(w << 40); pr(w + 0x100000000);
+    int64_t l = -6;
+    b(l == 4294967290);
+    pr(1LL << 40); pi(-7 / 2);
+    b(-2 < i + 5 && i + 5 < 4294967295 - 4294967290);
+    return 0;
+}

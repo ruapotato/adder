@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A literal with no representation in the type it takes from the other
+# operand is refused (literal_fit.ad has the rule and the legal ones).
+# rules: current
+# expect-error: integer literal 4294967290 is not representable in 'int32'
+def main() -> int32:
+    i: int32 = -6
+    if i == 4294967290:
+        return 1
+    return 0

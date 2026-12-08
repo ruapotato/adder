@@ -108,7 +108,7 @@ Three checks keep that arrangement sound:
   all write the same image and the same LLVM IR for the compiler's source.
 - `scripts/test_llvm_exec.sh` — a fixture whose answers depend on a rule the
   frozen lanes do not have says `# rules: current` and runs on the LLVM
-  lanes only (today: `c32_wrap`, `int_promotion`, `signedness_ops`,
+  lanes only (today: `c32_wrap`, `int_promotion`, `augdiv_call_target`, `literal_fit*`, `signedness_ops`,
   `call_fn_var_unsigned`); every other fixture still runs on the seed and
   the x86 backend too.
 
