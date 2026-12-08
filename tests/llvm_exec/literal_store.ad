@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A literal that is stored (an initialiser, a plain assignment) must be one
+# the type can hold (David, 2026-12-08; LANGUAGE.md "Signedness of
+# operations"): a signed type takes its own values, an unsigned one a
+# negative literal as a bit pattern too (`u32 = -1`), a 64-bit type every
+# literal, and a cast names a bit pattern.  These are the legal ones;
+# literal_store_*.ad are the ones refused.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+g_min: int32 = -2147483648
+g_max: int32 = 2147483647
+g_all: uint32 = -1
+g_top: uint32 = 0xFFFFFFFF
+g_b: Array[4, int8] = [-128, 127, -1, 0]
+g_w: uint16 = 0xFFFF
+g_q: int64 = 0xFFFFFFFF
+
+def main() -> int32:
+    bad: uint32 = 0
+    a: int32 = -1
+    b: int32 = ~0
+    c: int32 = cast[int32](0xFFFFFFFF)
+    d: int8 = -128
+    e: uint8 = -1
+    f: uint8 = 255
+    h: int16 = 32767
+    i: uint32 = ~0xFF
+    j: int64 = 0x80000000
+    k: uint64 = 0xFFFFFFFFFFFFFFFF
+    m: Array[2, int16] = [-32768, 32767]
+    n: int32 = 1 << 30
+    if a != b or a != c or d != -128 or e != 255 or f != e:
+        bad = 1
+    if h != 32767 or i != 0xFFFFFF00 or j != 2147483648 or k != cast[uint64](-1):
+        bad = 2
+    if m[0] != -32768 or m[1] != 32767 or n != 1073741824:
+        bad = 3
+    a = -2147483648
+    d = 127
+    e = -128
+    i = -2147483648
+    m[1] = -1
+    g_b[3] = 127
+    if a != g_min or d != 127 or e != 128 or i != 0x80000000 or m[1] != -1:
+        bad = 4
+    if g_max != 2147483647 or g_all != g_top or g_b[0] != -128 or g_b[3] != 127 or g_w != 65535 or g_q != 4294967295:
+        bad = 5
+    if bad != 0:
+        sys_write(1, "bad\n", 4)
+        return cast[int32](bad)
+    sys_write(1, "ok\n", 3)
+    return 0

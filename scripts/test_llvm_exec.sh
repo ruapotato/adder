@@ -23,7 +23,7 @@
 # A fixture whose answers depend on a rule they do not have says
 #   # rules: current
 # in place of a `# lanes:` line and runs on the LLVM lanes only (llvm, thumb,
-# thumbz).  Today: c32_wrap, int_promotion, augdiv_call_target, literal_fit*,
+# thumbz).  Today: c32_wrap, int_promotion, augdiv_call_target, literal_fit*, literal_store*,
 # signedness_ops, call_fn_var_unsigned.
 #
 # The fixtures are the reduced cases of bugs found by the differential

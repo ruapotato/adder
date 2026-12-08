@@ -356,12 +356,35 @@ converted without a word: `i32 == 4294967290` was `i32 == -6`, and
   literal's value is what the reader sees and C would do the operation in
   `unsigned` or `long`. Write `i32 == -1` or `-2147483648`, or say the type:
   `cast[uint32](i32) == 0xFFFFFFFF`, `cast[int64](i32) + 4294967290`.
-  (An initialiser `x: int32 = 0xFFFFFFFF` is still accepted by
-  `lit-range`: it names the bits to store.)
+  An initialiser or assignment follows the same rule (next paragraph).
 * A shift count is not subject to it (`u32 << 31`), nor is an expression
   the compiler does not fold (`1 << n`).
 
-The rule is the LLVM lane's (the frozen lanes convert as before).
+**A stored literal follows the same rule** (David, 2026-12-08: "yes,
+`x: int32 = 0xFFFFFFFF` becomes an error", to match the comparison rule):
+an initialiser (`x: T = literal`: a local, a global, the elements of an
+array's list) or a plain assignment (`x = literal`, `a[i] = literal`,
+`s.f = literal`) of a literal, or an expression of literals, to an integer
+type narrower than 64 bits takes only what the type can hold (reason 32;
+the message names the literal and the type). Here the type is the declared
+one, not its promotion: an `int8` takes -128 .. 127.
+
+| the type stored into | the literal may be |
+|---|---|
+| `int8` `int16` `int32` | the type's own values: -2^(N-1) .. 2^(N-1) - 1 |
+| `uint8` `uint16` `uint32` (`bool`, `char`) | -2^(N-1) .. 2^N - 1 (`u32 = -1`, `u8 = -1` stay: all ones) |
+| `int64` `uint64` | any |
+
+So `x: int32 = 0xFFFFFFFF`, `x = 0x80000000`, `b: int8 = 200`,
+`h: int16 = 0xFFFF`, `x: int32 = 1 << 31`, `c: uint8 = 300` and
+`u: uint32 = 0x100000000` are refused. Write the value the type holds
+(`-1`, `-2147483648`, `~0`), or name the bit pattern with a cast:
+`x: int32 = cast[int32](0xFFFFFFFF)`. (Until 2026-12-08 the self-hosted
+compiler stored the low bits of any literal without a word; the seed's
+`lit-range` check took the unsigned set for signed types too.) An argument
+and a `return` value are not checked by this rule.
+
+Both rules are the LLVM lane's (the frozen lanes convert as before).
 
 The operations then are:
 
@@ -408,6 +431,9 @@ i == 4294967290    # ERROR: the literal takes int32's type and is no int32
 cast[int64](i) == 4294967290   # False: C's meaning, or
 cast[uint32](i) == 4294967290  # True: the bit pattern
 i == 0xFFFFFFFF    # ERROR too: write i == -1, or cast[uint32](i) == 0xFFFFFFFF
+i = 0xFFFFFFFF     # ERROR: an int32 holds no 4294967295; write i = -1, or
+i = cast[int32](0xFFFFFFFF)    # the bit pattern, said
+u1 = -1            # legal: all ones in a uint32
 i & 0x80000000     # legal: a mask is a bit pattern (the int32 -2147483648)
 u1 == -1           # legal: -1 names the pattern 0xFFFFFFFF, as in C (False)
 u1 & ~0xFF         # legal: 0

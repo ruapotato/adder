@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A stored literal the type cannot hold is refused (literal_store.ad has
+# the rule and the legal ones).
+# rules: current
+# expect-error: integer literal 65535 is not representable in 'int16'
+def main() -> int32:
+    a: Array[2, int16]
+    a[1] = 0xFFFF
+    return a[1]

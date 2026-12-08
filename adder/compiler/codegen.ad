@@ -20343,6 +20343,48 @@ def ps_lit_fit(lit: uint32, other: uint32, bitwise: uint32, at: uint32):
     cg_fail(32, at)
 
 
+# The same for a literal that is STORED: an initialiser (`x: T = literal`, a
+# local, a global, the elements of an array's list) or a plain assignment
+# (`x = literal`, `a[i] = literal`, `s.f = literal`) of a literal, or an
+# expression of literals, to an integer type narrower than 64 bits (David,
+# 2026-12-08: "yes, x: int32 = 0xFFFFFFFF becomes an error", to match the
+# comparison rule).  A signed type takes its own values only,
+# [-2^(N-1), 2^(N-1) - 1]; an unsigned one [-2^(N-1), 2^N - 1], the set the
+# seed's lit-range check accepts (`u32 = -1`, `u8 = -1`: the all-ones idiom).
+# The 64-bit types take every literal.  LLVM lane only.
+cg_err_lit_store: uint32 = 0         # reason 32 for a stored literal: 1
+
+
+def ps_lit_store_fit(lit: uint32, ty: uint32, at: uint32):
+    if cg_llvm_lane == 0 or lit == 0 or ty == 0 or cg_err != 0:
+        return
+    if nd_kind[ty] == ND_VOLATILE_TYPE:
+        ty = nd_a[ty]
+    if nd_kind[ty] != ND_TYPE:
+        return
+    tc: uint32 = ps_ity_of_type(ty)
+    if tc == 0 or (tc >> 4) >= 8:
+        return
+    if ps_ity(lit) != PS_LIT:
+        return
+    ok: uint32 = 1
+    v: int64 = ps_lit_val(lit, &ok)
+    if ok == 0:
+        return
+    bits: uint64 = cast[uint64](tc >> 4) * 8
+    one: int64 = 1
+    lo: int64 = 0 - (one << (bits - 1))
+    hi: int64 = (one << bits) - 1
+    if (tc & 3) == 2:
+        hi = (one << (bits - 1)) - 1
+    if v >= lo and v <= hi:
+        return
+    cg_err_lit = v
+    cg_err_lit_cls = tc
+    cg_err_lit_store = 1
+    cg_fail(32, at)
+
+
 def cg_err_app(at: uint32, t: Ptr[uint8]) -> uint32:
     i: uint32 = 0
     while t[i] != 0 and at < 318:
@@ -20374,6 +20416,19 @@ def cg_err_lit_text() -> Ptr[char]:
         d[n] = 45
     at: uint32 = cg_err_app(0, "integer literal ")
     at = cg_err_app(at, &d[n])
+    if cg_err_lit_store != 0:
+        if (cg_err_lit_cls & 3) == 2:
+            at = cg_err_app(at, " is not representable in 'int")
+        else:
+            at = cg_err_app(at, " is not representable in 'uint")
+        if (cg_err_lit_cls >> 4) == 1:
+            at = cg_err_app(at, "8")
+        elif (cg_err_lit_cls >> 4) == 2:
+            at = cg_err_app(at, "16")
+        else:
+            at = cg_err_app(at, "32")
+        at = cg_err_app(at, "', the type it is stored in (an initialiser or assignment takes a literal the type can hold: a signed type its own values, an unsigned one a negative literal as a bit pattern too). Write the value the type holds (-1, not 0xFFFFFFFF, in an int32), or cast the literal: cast[int32](0xFFFFFFFF) for its bit pattern")
+        return cast[Ptr[char]](&cg_err_buf[0])
     if (cg_err_lit_cls & 3) == 2:
         at = cg_err_app(at, " is not representable in 'int32'")
     else:
@@ -20912,6 +20967,7 @@ def ps_stmt(s: uint32):
             and nd_b[s] != 0 and nd_kind[nd_b[s]] == ND_LIST_LIT:
         ps_ai_decl(s)                 # the stores follow; they are visited next
     if k == ND_VAR_DECL:
+        ps_lit_store_fit(nd_b[s], nd_a[s], s)
         ps_expr(nd_b[s])
         ps_audit_64(nd_b[s], nd_a[s], 3, s)
         if nd_b[s] != 0 and nd_a[s] != 0:
@@ -20920,6 +20976,8 @@ def ps_stmt(s: uint32):
         return
     if k == ND_ASSIGN:
         ps_expr(nd_a[s])
+        if nd_aux[s] == AUGOP_NONE:
+            ps_lit_store_fit(nd_b[s], ps_expr_type(nd_a[s]), s)
         ps_expr(nd_b[s])
         ps_audit_64(nd_b[s], ps_expr_type(nd_a[s]), 3, s)
         if nd_aux[s] == AUGOP_NONE:
@@ -21125,8 +21183,19 @@ def ptr_scale_program(prog: uint32):
     if prog == 0 or ps_done_prog == prog:
         return
     ps_done_prog = prog
+    ps_l_count = 0
     cur: uint32 = nd_b[prog]
     while cur != 0:
+        if nd_kind[cur] == ND_VAR_DECL and nd_a[cur] != 0 and nd_b[cur] != 0:
+            # a global's initialiser: the literal must fit (ps_lit_store_fit)
+            gty: uint32 = nd_a[cur]
+            if nd_kind[gty] == ND_ARRAY_TYPE and nd_kind[nd_b[cur]] == ND_LIST_LIT:
+                gel: uint32 = nd_a[nd_b[cur]]
+                while gel != 0:
+                    ps_lit_store_fit(gel, nd_a[gty], gel)
+                    gel = nd_next[gel]
+            else:
+                ps_lit_store_fit(nd_b[cur], gty, cur)
         if nd_kind[cur] == ND_FUNCTION:
             ps_function(cur, 0)
         elif nd_kind[cur] == ND_CLASS:
