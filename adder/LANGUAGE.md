@@ -369,6 +369,14 @@ type narrower than 64 bits takes only what the type can hold (reason 32;
 the message names the literal and the type). Here the type is the declared
 one, not its promotion: an `int8` takes -128 .. 127.
 
+**So does a literal passed as an argument and a literal returned** (David,
+2026-12-08): `f(0xFFFFFFFF)` for a parameter `x: int32`, `return 300` from
+a function `-> uint8` are refused with the same ranges, the type being the
+parameter's (of a function, of a method, of a call through a `Fn[...]`
+value) or the function's result type; the message says which. A literal
+takes a declared type in these four places (initialiser, assignment,
+argument, return) and is checked the same way in each.
+
 | the type stored into | the literal may be |
 |---|---|
 | `int8` `int16` `int32` | the type's own values: -2^(N-1) .. 2^(N-1) - 1 |
@@ -381,8 +389,9 @@ So `x: int32 = 0xFFFFFFFF`, `x = 0x80000000`, `b: int8 = 200`,
 (`-1`, `-2147483648`, `~0`), or name the bit pattern with a cast:
 `x: int32 = cast[int32](0xFFFFFFFF)`. (Until 2026-12-08 the self-hosted
 compiler stored the low bits of any literal without a word; the seed's
-`lit-range` check took the unsigned set for signed types too.) An argument
-and a `return` value are not checked by this rule.
+`lit-range` check took the unsigned set for signed types too.) For an
+argument or a return value: `f(-1)`, `return -1`, `return ~0`, or
+`f(cast[int32](0xFFFFFFFF))`.
 
 Both rules are the LLVM lane's (the frozen lanes convert as before).
 
@@ -770,6 +779,33 @@ A top-level `name: type = value` declares a global. With an initialiser
 that's a literal, it lands in `.data`; without one (or with `0`), it
 lands in `.bss`. String-literal initialisers populate
 `Array[N, uint8]` globals via `.ascii` + `.zero` padding.
+
+**An integer global's initialiser may be a constant expression, as in C**
+(David, 2026-12-08; the LLVM lane, the frozen lanes take a literal as
+before): literals and the names of integer constants declared earlier in
+the merged source (a top-level `NAME: <integer type> = ...` whose own
+initialiser is a literal or such an expression: the names an array length
+may use), with `+ - * / // % & | ^ ~ << >>`, unary `-` and parentheses.
+It is folded at compile time to the literal it stands for, in 64-bit
+arithmetic, and that value is then checked against the declared type like
+a literal written out (the rule above):
+
+```python
+COLS: uint32 = 80
+ROWS: uint32 = 24
+TERM_SIZE: uint32 = COLS | (ROWS << 16)   # 0x180050, in .data
+MASK: uint32 = (1 << 5) - 1
+LOWEST: int32 = -(1 << 31)
+cells: Array[COLS * ROWS, uint8]
+masks: Array[MASK + 1, uint32]            # a folded constant is a length too
+```
+
+The name stands for the constant's initial value (as for an array
+length): a global that the program later assigns is still that value in
+a later initialiser. `/ // % >>` are folded for operands that are not
+below zero. What is not a constant expression (a call, a cast, a name
+that is not such a constant, a division by zero, a float) is refused as
+before ("unsupported expression", at the declaration's line).
 
 ```python
 counter: int64 = 0                   # .bss

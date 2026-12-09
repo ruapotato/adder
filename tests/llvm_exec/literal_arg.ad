@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A literal passed as an argument, or returned, must be one the parameter's
+# or the result's type can hold, as a stored literal (David, 2026-12-08;
+# LANGUAGE.md "Signedness of operations"; literal_store.ad): a signed type
+# takes its own values, an unsigned one a negative literal as a bit pattern
+# too, a 64-bit type every literal, a cast names a bit pattern.  A function
+# and a call through a Fn-typed value (a method's arguments are checked too:
+# literal_arg_method.ad; method calls are outside this lane otherwise).
+# These are the legal ones;
+# literal_arg_*.ad and literal_return_*.ad are the ones refused.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+def i32(x: int32) -> int32:
+    return x
+
+def u32(x: uint32) -> uint32:
+    return x
+
+def u8(x: uint8, y: int8) -> int32:
+    return cast[int32](x) + y
+
+def q(x: int64, y: uint64) -> uint64:
+    return cast[uint64](x) ^ y
+
+def all_ones() -> uint32:
+    return -1
+
+def lowest() -> int32:
+    return -2147483648
+
+def top8() -> uint8:
+    return 255
+
+def wide() -> int64:
+    return 0xFFFFFFFF
+
+def pattern() -> int32:
+    return cast[int32](0xFFFFFFFF)
+
+gf: Fn[int32, int32]
+
+def main() -> int32:
+    bad: uint32 = 0
+    gf = i32
+    f: Fn[int32, int32] = gf
+    if i32(-2147483648) != lowest() or i32(2147483647) != 2147483647 or i32(~0) != -1:
+        bad = 1
+    if u32(-1) != 0xFFFFFFFF or u32(0xFFFFFFFF) != all_ones() or u32(~0xFF) != 0xFFFFFF00 or u32(1 << 31) != 0x80000000:
+        bad = 2
+    if u8(255, -128) != 127 or u8(-1, 127) != 382 or top8() != 255:
+        bad = 3
+    if q(0x80000000, 0xFFFFFFFFFFFFFFFF) != 0xFFFFFFFF7FFFFFFF or wide() != 4294967295:
+        bad = 4
+    if f(-1) != -1 or gf(-2147483648) != lowest() or i32(cast[int32](0xFFFFFFFF)) != pattern():
+        bad = 6
+    if bad != 0:
+        sys_write(1, "bad\n", 4)
+        return cast[int32](bad)
+    sys_write(1, "ok\n", 3)
+    return 0

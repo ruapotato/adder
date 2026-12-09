@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# global_const_expr.ad has the rule and the legal ones.
+# The folded value must fit the type, as a literal written out.
+# rules: current
+# expect-error: integer literal 1572944 is not representable in 'uint16'
+COLS: uint32 = 80
+SIZE: uint16 = COLS | (24 << 16)
+
+def main() -> int32:
+    return SIZE

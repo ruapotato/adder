@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A global's initialiser may be an integer constant expression, as in C
+# (David, 2026-12-08; LANGUAGE.md "Globals"): literals and the names of
+# integer constants declared earlier, folded at compile time.  A folded
+# constant is itself a name for later ones and for an array's length.
+# global_const_expr_*.ad are the ones refused.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+COLS: uint32 = 80
+ROWS: uint32 = 24
+SIZE: uint32 = COLS | (ROWS << 16)
+BITS: uint32 = 5
+MASK: uint32 = (1 << BITS) - 1
+CELLS: uint32 = COLS * ROWS
+HALF: uint32 = CELLS / 2 + CELLS % 7
+NEG: int32 = -(3 + 4) * 2
+NEG2: int16 = NEG - 1
+INV: uint32 = ~0xFF
+ALL: uint64 = ~0
+TOP: uint64 = 1 << 63
+LOW: int64 = -(1 << 62) * 2
+BYTE: uint8 = 0x1FF & 0xFF ^ 1
+SHR: uint32 = 0x12345678 >> 8
+COPY: uint32 = COLS
+buf: Array[HALF, uint8]
+
+def main() -> int32:
+    bad: uint32 = 0
+    if SIZE != 0x180050 or MASK != 31 or CELLS != 1920 or HALF != 962:
+        bad = 1
+    if NEG != -14 or NEG2 != -15 or INV != 0xFFFFFF00 or BYTE != 254:
+        bad = 2
+    if ALL != 0xFFFFFFFFFFFFFFFF or TOP != 0x8000000000000000 or LOW != cast[int64](0x8000000000000000):
+        bad = 3
+    if SHR != 0x123456 or COPY != 80 or sizeof(Array[HALF, uint8]) != 962 or buf[961] != 0:
+        bad = 4
+    if bad != 0:
+        sys_write(1, "bad\n", 4)
+        return cast[int32](bad)
+    sys_write(1, "ok\n", 3)
+    return 0

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# global_const_expr.ad has the rule and the legal ones.
+# A division by zero is not folded.
+# rules: current
+# expect-error: unsupported expression
+Z: uint32 = 0
+N: uint32 = 10 / Z
+
+def main() -> int32:
+    return cast[int32](N)

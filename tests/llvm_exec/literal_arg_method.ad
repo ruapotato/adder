@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A literal the parameter's or the result's type cannot hold is refused
+# (literal_arg.ad has the rule and the legal ones).
+# rules: current
+# expect-error: integer literal 200 is not representable in 'int8', the type of the parameter
+class C:
+    v: int32
+
+    def add8(self, d: int8) -> int32:
+        return self.v + d
+
+def main() -> int32:
+    c: C
+    c.v = 1
+    return c.add8(200)

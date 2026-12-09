@@ -35,10 +35,13 @@ mkdir -p "$W/m"
 python3 - "$W" <<'PY'
 import sys, os
 w = sys.argv[1]
+# (a global's initialiser that is no constant expression: a call.  Until
+# 2026-12-08 a name was one such, `Y: uint32 = X`; now that is folded.)
+KF = "\n\ndef kf() -> uint32:\n    return 4\n"
 open(os.path.join(w, "m/consts.ad"), "w").write("".join("# line %d\n" % i for i in range(1, 50)) + "K: uint32 = 4\n")
-open(os.path.join(w, "a.ad"), "w").write("from m.consts import K\n\n\nX: uint32 = K\n\n\ndef main() -> int32:\n    return cast[int32](X)\n")
-open(os.path.join(w, "b.ad"), "w").write("\n\n\nX: uint32 = 4\nY: uint32 = X\n\n\ndef main() -> int32:\n    return cast[int32](Y)\n")
-open(os.path.join(w, "c.ad"), "w").write("from m.consts import K\n\n\ndef f() -> int32:\n    return 1\n\nfrom m.consts import K\n\nX: uint32 = 4\nY: uint32 = X\n\n\ndef main() -> int32:\n    return cast[int32](Y)\n")
+open(os.path.join(w, "a.ad"), "w").write("from m.consts import K\n\n\nX: uint32 = kf()\n\n\ndef main() -> int32:\n    return cast[int32](X)\n" + KF)
+open(os.path.join(w, "b.ad"), "w").write("\n\n\nX: uint32 = 4\nY: uint32 = kf()\n\n\ndef main() -> int32:\n    return cast[int32](Y)\n" + KF)
+open(os.path.join(w, "c.ad"), "w").write("from m.consts import K\n\n\ndef f() -> int32:\n    return 1\n\nfrom m.consts import K\n\nX: uint32 = 4\nY: uint32 = kf()\n\n\ndef main() -> int32:\n    return cast[int32](Y)\n" + KF)
 open(os.path.join(w, "d.ad"), "w").write("from m.consts import K\n\n\ndef main() -> int32:\n    x: int32 = (\n    return 0\n")
 PY
 fails=0

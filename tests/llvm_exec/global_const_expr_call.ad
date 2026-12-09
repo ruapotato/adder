@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# global_const_expr.ad has the rule and the legal ones.
+# A call is not a constant expression.
+# rules: current
+# expect-error: unsupported expression
+def f() -> uint32:
+    return 3
+
+N: uint32 = f() + 1
+
+def main() -> int32:
+    return cast[int32](N)

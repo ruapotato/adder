@@ -20318,7 +20318,8 @@ def ps_lit_val(x: uint32, ok: Ptr[uint32]) -> int64:
 # ---------------------------------------------------------------------------
 cg_err_lit: int64 = 0                # reason 32: the literal's value
 cg_err_lit_cls: uint32 = 0           # ... and the class it does not fit
-cg_err_buf: Array[320, uint8]        # ... and its message
+cg_err_buf: Array[480, uint8]        # ... and its message
+cg_err_lit_big: uint32 = 0           # ... 1: the value is the uint64 of those bits (a literal above 2^61)
 
 
 def ps_lit_fit(lit: uint32, other: uint32, bitwise: uint32, at: uint32):
@@ -20332,6 +20333,13 @@ def ps_lit_fit(lit: uint32, other: uint32, bitwise: uint32, at: uint32):
     ok: uint32 = 1
     v: int64 = ps_lit_val(lit, &ok)
     if ok == 0:
+        if nd_kind[lit] == ND_INT_LIT:
+            # a literal above 2^61 (ps_lit_val folds below that): no 32-bit
+            # type has it
+            cg_err_lit = cast[int64](nd_num[lit])
+            cg_err_lit_big = 1
+            cg_err_lit_cls = oc
+            cg_fail(32, at)
         return                          # (`1 << n`: not a constant)
     hi: int64 = 4294967295
     if (oc & 3) == 2 and bitwise == 0:
@@ -20353,6 +20361,8 @@ def ps_lit_fit(lit: uint32, other: uint32, bitwise: uint32, at: uint32):
 # seed's lit-range check accepts (`u32 = -1`, `u8 = -1`: the all-ones idiom).
 # The 64-bit types take every literal.  LLVM lane only.
 cg_err_lit_store: uint32 = 0         # reason 32 for a stored literal: 1
+cg_err_lit_ctx: uint32 = 0           # ... 1: it is an argument, 2: a return value
+cg_err_lit_was: uint32 = 0           # ... the context of the one refused
 
 
 def ps_lit_store_fit(lit: uint32, ty: uint32, at: uint32):
@@ -20370,6 +20380,14 @@ def ps_lit_store_fit(lit: uint32, ty: uint32, at: uint32):
     ok: uint32 = 1
     v: int64 = ps_lit_val(lit, &ok)
     if ok == 0:
+        if nd_kind[lit] == ND_INT_LIT:
+            # a literal above 2^61: no type narrower than 64 bits has it
+            cg_err_lit = cast[int64](nd_num[lit])
+            cg_err_lit_big = 1
+            cg_err_lit_cls = tc
+            cg_err_lit_store = 1
+            cg_err_lit_was = cg_err_lit_ctx
+            cg_fail(32, at)
         return
     bits: uint64 = cast[uint64](tc >> 4) * 8
     one: int64 = 1
@@ -20382,12 +20400,82 @@ def ps_lit_store_fit(lit: uint32, ty: uint32, at: uint32):
     cg_err_lit = v
     cg_err_lit_cls = tc
     cg_err_lit_store = 1
+    cg_err_lit_was = cg_err_lit_ctx
     cg_fail(32, at)
+
+
+# The same for a literal passed as an ARGUMENT (the parameter's type: of a
+# function, a method, a call through a Fn-typed value) and for `return
+# literal` (the function's result type): David, 2026-12-08, "if it should
+# promote, promote": a literal is checked wherever it takes a declared type.
+# Before the arguments are rewritten (ps_expr).
+def ps_lit_args_fit(e: uint32, k: uint32):
+    if cg_llvm_lane == 0 or cg_err != 0:
+        return
+    pt: uint32 = 0                      # the first parameter's node
+    fnty: uint32 = 0                    # 1: `pt` is a chain of types (a Fn type's)
+    if k == ND_CALL and nd_kind[nd_a[e]] == ND_IDENT:
+        cd: uint32 = ps_callee_decl(e)
+        if cd != 0:
+            pt = nd_a[cd]
+        else:
+            # a variable of a Fn type
+            vft: uint32 = ps_expr_type(nd_a[e])
+            if vft != 0 and nd_kind[vft] == ND_FN_TYPE:
+                pt = nd_b[vft]
+                fnty = 1
+    elif k == ND_CALL:
+        cft: uint32 = call_fn_type(e)
+        if cft != 0 and nd_kind[cft] == ND_FN_TYPE:
+            pt = nd_b[cft]
+            fnty = 1
+    else:
+        ot: uint32 = ps_expr_type(nd_a[e])
+        if ot != 0 and nd_kind[ot] == ND_PTR_TYPE:
+            ot = nd_a[ot]
+        si: uint32 = 0
+        if ot != 0:
+            si = struct_lookup_by_node(ot)
+        if si != 0 and st_decl[si - 1] != 0:
+            ow: uint32 = method_owner(st_decl[si - 1], nd_name_off[e], nd_name_len[e])
+            m: uint32 = 0
+            if ow != 0:
+                m = nd_b[ow]
+            while m != 0:
+                if nd_kind[m] == ND_FUNCTION and name_match(nd_name_off[m], nd_name_len[m], nd_name_off[e], nd_name_len[e]) != 0:
+                    break
+                m = nd_next[m]
+            if m != 0:
+                pt = nd_a[m]
+                np: uint32 = 0
+                q: uint32 = pt
+                while q != 0:
+                    np = np + 1
+                    q = nd_next[q]
+                na: uint32 = 0
+                q = nd_b[e]
+                while q != 0:
+                    na = na + 1
+                    q = nd_next[q]
+                if np == na + 1:
+                    pt = nd_next[pt]    # self
+                elif np != na:
+                    pt = 0
+    a: uint32 = nd_b[e]
+    cg_err_lit_ctx = 1
+    while a != 0 and pt != 0:
+        if fnty != 0:
+            ps_lit_store_fit(a, pt, a)
+        elif nd_kind[pt] == ND_PARAM:
+            ps_lit_store_fit(a, nd_a[pt], a)
+        a = nd_next[a]
+        pt = nd_next[pt]
+    cg_err_lit_ctx = 0
 
 
 def cg_err_app(at: uint32, t: Ptr[uint8]) -> uint32:
     i: uint32 = 0
-    while t[i] != 0 and at < 318:
+    while t[i] != 0 and at < 478:
         cg_err_buf[at] = t[i]
         at = at + 1
         i = i + 1
@@ -20401,7 +20489,7 @@ def cg_err_lit_text() -> Ptr[char]:
     d[23] = 0
     neg: uint32 = 0
     m: uint64 = cast[uint64](cg_err_lit)
-    if cg_err_lit < 0:
+    if cg_err_lit < 0 and cg_err_lit_big == 0:
         neg = 1
         m = cast[uint64](0 - cg_err_lit)
     if m == 0:
@@ -20427,7 +20515,13 @@ def cg_err_lit_text() -> Ptr[char]:
             at = cg_err_app(at, "16")
         else:
             at = cg_err_app(at, "32")
-        at = cg_err_app(at, "', the type it is stored in (an initialiser or assignment takes a literal the type can hold: a signed type its own values, an unsigned one a negative literal as a bit pattern too). Write the value the type holds (-1, not 0xFFFFFFFF, in an int32), or cast the literal: cast[int32](0xFFFFFFFF) for its bit pattern")
+        if cg_err_lit_was == 1:
+            at = cg_err_app(at, "', the type of the parameter it is passed for")
+        elif cg_err_lit_was == 2:
+            at = cg_err_app(at, "', the type the function returns")
+        else:
+            at = cg_err_app(at, "', the type it is stored in")
+        at = cg_err_app(at, " (an initialiser, an assignment, an argument or a return takes a literal the type can hold: a signed type its own values, an unsigned one a negative literal as a bit pattern too). Write the value the type holds (-1, not 0xFFFFFFFF, in an int32), or cast the literal: cast[int32](0xFFFFFFFF) for its bit pattern")
         return cast[Ptr[char]](&cg_err_buf[0])
     if (cg_err_lit_cls & 3) == 2:
         at = cg_err_app(at, " is not representable in 'int32'")
@@ -20657,6 +20751,8 @@ def ps_expr0(e: uint32):
     if k == ND_CALL or k == ND_METHOD_CALL or k == ND_SLICE_NEW:
         if k != ND_SLICE_NEW:
             ps_expr(nd_a[e])
+        if k != ND_SLICE_NEW:
+            ps_lit_args_fit(e, k)
         arg: uint32 = nd_b[e]
         while arg != 0:
             ps_expr(arg)
@@ -21079,6 +21175,11 @@ def ps_stmt(s: uint32):
                 nd_b[s] = ps_scaled(nd_b[s], sc, nd_line[s])
         return
     if k == ND_EXPR_STMT or k == ND_RETURN or k == ND_YIELD or k == ND_RAISE:
+        if k == ND_RETURN and ps_cur_fn != 0:
+            # `return literal`: the literal must fit the result type
+            cg_err_lit_ctx = 2
+            ps_lit_store_fit(nd_a[s], nd_b[ps_cur_fn], s)
+            cg_err_lit_ctx = 0
         ps_expr(nd_a[s])
         if k == ND_RETURN and ps_cur_fn != 0:
             ps_audit_64(nd_a[s], nd_b[ps_cur_fn], 5, s)

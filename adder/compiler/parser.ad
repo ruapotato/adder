@@ -552,13 +552,128 @@ p_const_val: Array[16384, uint64]
 p_const_n: uint32 = 0
 
 
+p_const_neg: Array[16384, uint8]    # 1: the value is below zero (no array length; p_cfold only)
+
+
 def p_const_note(name_off: uint32, name_len: uint32, val: uint64):
     if p_const_n >= P_CONST_MAX:
         return
     p_const_off[p_const_n] = name_off
     p_const_len[p_const_n] = name_len
     p_const_val[p_const_n] = val
+    p_const_neg[p_const_n] = 0
     p_const_n = p_const_n + 1
+
+
+# -----------------------------------------------------------------------
+# A global's initialiser may be an integer constant expression, as in C
+# (David, 2026-12-08): literals and the names of module-level integer
+# constants declared earlier (the ones an array length may name), with
+# + - * / // % & | ^ ~ << >> unary - and parentheses:
+#     TERM_SIZE: uint32 = 80 | (24 << 16)
+#     MASK: uint32 = (1 << BITS) - 1
+# Folded here, at the declaration, to the literal it stands for, so every
+# later pass sees `NAME: T = literal` (and the literal-fit rule checks the
+# folded value against T).  The arithmetic is that of a 64-bit integer;
+# `/` `//` `%` `>>` are folded for operands that are not below zero.  What
+# cannot be folded (a call, a name that is not such a constant, a division
+# by zero) is left as it is and refused as before.  LLVM lane only
+# (p_llvm_lane): the frozen lanes take a literal, as they did.
+# -----------------------------------------------------------------------
+def p_cfold(e: uint32, ok: Ptr[uint32]) -> uint64:
+    k: uint32 = nd_kind[e]
+    top: uint64 = 1
+    top = top << 63
+    if k == ND_INT_LIT:
+        return nd_num[e]
+    if k == ND_IDENT:
+        c: uint32 = p_const_n
+        while c > 0:
+            c = c - 1
+            if p_const_len[c] == nd_name_len[e]:
+                j: uint32 = 0
+                while j < nd_name_len[e] and strbuf[p_const_off[c] + j] == strbuf[nd_name_off[e] + j]:
+                    j = j + 1
+                if j == nd_name_len[e]:
+                    return p_const_val[c]
+        ok[0] = 0
+        return 0
+    if k == ND_UNARY and nd_aux[e] == UNOP_NEG:
+        return 0 - p_cfold(nd_a[e], ok)
+    if k == ND_UNARY and nd_aux[e] == UNOP_BIT_NOT:
+        return 0 - p_cfold(nd_a[e], ok) - 1
+    if k != ND_BINARY:
+        ok[0] = 0
+        return 0
+    op: uint32 = nd_aux[e]
+    if op != BINOP_ADD and op != BINOP_SUB and op != BINOP_MUL and op != BINOP_DIV and op != BINOP_IDIV \
+            and op != BINOP_MOD and op != BINOP_BIT_OR and op != BINOP_BIT_AND and op != BINOP_BIT_XOR \
+            and op != BINOP_SHL and op != BINOP_SHR:
+        ok[0] = 0
+        return 0
+    a: uint64 = p_cfold(nd_a[e], ok)
+    b: uint64 = p_cfold(nd_b[e], ok)
+    if ok[0] == 0:
+        return 0
+    if op == BINOP_ADD:
+        return a + b
+    if op == BINOP_SUB:
+        return a - b
+    if op == BINOP_MUL:
+        return a * b
+    if op == BINOP_BIT_OR:
+        return a | b
+    if op == BINOP_BIT_AND:
+        return a & b
+    if op == BINOP_BIT_XOR:
+        return a ^ b
+    if op == BINOP_SHL:
+        if b > 63:
+            ok[0] = 0
+            return 0
+        return a << b
+    # `/` `//` `%` `>>`: of values that are not below zero
+    if a >= top or b >= top:
+        ok[0] = 0
+        return 0
+    if op == BINOP_SHR:
+        if b > 63:
+            ok[0] = 0
+            return 0
+        return a >> b
+    if b == 0:
+        ok[0] = 0
+        return 0
+    if op == BINOP_MOD:
+        return a % b
+    return a / b
+
+
+# The initialiser `val` of a global of the integer type `ty`, folded: the
+# literal node it stands for (`-n` as the parser makes it: a negated
+# literal), or `val` itself when it is no constant expression.
+def p_const_init(ty: uint32, val: uint32) -> uint32:
+    if nd_kind[val] != ND_BINARY and nd_kind[val] != ND_UNARY and nd_kind[val] != ND_IDENT:
+        return val
+    if nd_kind[val] == ND_UNARY and nd_kind[nd_a[val]] == ND_INT_LIT and nd_aux[val] == UNOP_NEG:
+        return val                      # `-5`: a literal already
+    ok: uint32 = 1
+    v: uint64 = p_cfold(val, &ok)
+    if ok == 0:
+        return val
+    top: uint64 = 1
+    top = top << 63
+    lit: uint32 = node_new(ND_INT_LIT)
+    nd_line[lit] = nd_line[val]
+    nd_num[lit] = v
+    if v < top or nd_aux[ty] == 9:
+        return lit                      # (a uint64 keeps its bit pattern)
+    nd_num[lit] = 0 - v
+    ng: uint32 = node_new(ND_UNARY)
+    nd_line[ng] = nd_line[val]
+    nd_aux[ng] = UNOP_NEG
+    nd_a[ng] = lit
+    return ng
 
 
 # One factor of an array length at the cursor: a number or a recorded
@@ -574,7 +689,7 @@ def parse_array_len_term() -> uint64:
         k: uint32 = p_const_n
         while k > 0:
             k = k - 1
-            if p_const_len[k] == tlen:
+            if p_const_len[k] == tlen and p_const_neg[k] == 0:
                 j: uint32 = 0
                 while j < tlen and strbuf[p_const_off[k] + j] == strbuf[toff + j]:
                     j = j + 1
@@ -2986,6 +3101,14 @@ def parse_program() -> uint32:
                 gv: uint32 = node_new(ND_VAR_DECL)
                 nd_name_off[gv] = name_off
                 nd_name_len[gv] = name_len
+                if p_llvm_lane != 0 and val != 0 and ty != 0 and nd_kind[ty] == ND_TYPE and nd_aux[ty] >= 2 and nd_aux[ty] <= 9:
+                    # an integer constant expression: the literal it stands for
+                    val = p_const_init(ty, val)
+                    if nd_kind[val] == ND_UNARY and nd_aux[val] == UNOP_NEG and nd_kind[nd_a[val]] == ND_INT_LIT \
+                            and p_const_n < P_CONST_MAX:
+                        # a constant below zero: a name for later initialisers
+                        p_const_note(name_off, name_len, 0 - nd_num[nd_a[val]])
+                        p_const_neg[p_const_n - 1] = 1
                 if val != 0 and ty != 0 and nd_kind[val] == ND_INT_LIT and nd_kind[ty] == ND_TYPE:
                     p_const_note(name_off, name_len, nd_num[val])
                 nd_a[gv] = ty
