@@ -909,6 +909,13 @@ rc3: uint32 = d[0].busy()           # d: Ptr[Dev]
 call through the field `f` when it has a `Fn[...]` field of that name
 instead. The call's result has the `Fn` type's result type.
 
+Only a function or a value of a `Fn[...]` type can be called. `name(args)`
+where `name` is a variable of any other type (`running()` for
+`running: uint32`) is a compile error, as in C. (LLVM lane; before
+2026-12-11 it compiled to a jump to the variable's value. To call an
+address held in an integer, put it in a `Fn` variable first:
+`f: Fn[int32] = cast[Fn[int32]](addr)`, then `f()`.)
+
 And null-check before invoking (cast `0` to the matching `Fn[…]` type):
 
 ```python

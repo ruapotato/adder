@@ -923,6 +923,8 @@ def cg_err_text() -> Ptr[char]:
         return "a global array's initializer must be a list of constants that fits the array (or a string, for a byte array)"
     if cg_err_reason == 32:
         return cg_err_lit_text()
+    if cg_err_reason == 33:
+        return "the name called is a variable that is not of a function type (Fn[...]): it cannot be called"
     if cg_err_reason == 31:
         return "`t /= v` or `t %= v` whose operands are converted to a 32-bit type (a signed with an unsigned one), with a call in t: write `x = x / v` on a temporary (t would be evaluated twice)"
     return "unknown"
@@ -20424,6 +20426,12 @@ def ps_lit_args_fit(e: uint32, k: uint32):
             if vft != 0 and nd_kind[vft] == ND_FN_TYPE:
                 pt = nd_b[vft]
                 fnty = 1
+            elif vft != 0:
+                # a variable of another type: `running()` for a uint32
+                # compiled, and the program jumped to the variable's value
+                # (Hamnix Micro on the Teensy 4.1, 2026-12-11)
+                cg_fail(33, e)
+                return
     elif k == ND_CALL:
         cft: uint32 = call_fn_type(e)
         if cft != 0 and nd_kind[cft] == ND_FN_TYPE:

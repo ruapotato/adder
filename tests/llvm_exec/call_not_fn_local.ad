@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# As call_not_fn_global.ad, for a local and a parameter.
+# rules: current
+# expect-error: the name called is a variable that is not of a function type
+def f(n: uint32) -> uint32:
+    p: Ptr[uint8] = cast[Ptr[uint8]](0)
+    if n == 0:
+        return cast[uint32](p())
+    return n()
+
+def main() -> int32:
+    return cast[int32](f(1))
