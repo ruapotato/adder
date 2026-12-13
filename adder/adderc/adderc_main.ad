@@ -336,6 +336,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     if adc_add_root("adderc_prelude") == 0:
         adc_puts("adderc: the prelude is missing\n")
         return 3
+    if th_fp64 == 0 and adc_add_root("adderc_softfp") == 0:
+        adc_puts("adderc: the software float64 is missing\n")
+        return 3
     if th_format == TH_FMT_HMX:
         if adc_add_root("user.rt.rt") == 0:
             adc_puts("adderc: the run-time user/rt/rt.ad is missing\n")

@@ -12,6 +12,7 @@ takes on each board) is Hamnix Micro's `docs/onboard-compiler.md`.
 | `adder/adderc/ssa_thumb.ad` | the back end: a Thumb-2 encoder, per-function code from the SSA IR, the executable (Hamnix Micro's PIE, or a static Linux ARM program) |
 | `adder/adderc/adderc_main.ad` | the driver: options, the module search path, errors as `FILE:LINE: error: ...` |
 | `adder/adderc/adderc_prelude.ad` | Adder functions the code calls for what Thumb-2 has no instruction for: 64-bit division and remainder, 64-bit integer <-> float64 |
+| `adder/adderc/adderc_softfp.ad` | with `--fp32`, all of float64 in software (compiled with the program only then) |
 | `scripts/adderc_concat.py` | the whole compiler as one Adder file, its buffers sized for the device |
 | `scripts/adderc_host.sh` | adderc built for the PC (LLVM lane for x86-64, `scripts/adderc_host_sys.c`) |
 
@@ -24,8 +25,14 @@ lane refuses adderc refuses, and every rule the LLVM lane follows (the 32-bit
 wrap, C's promotions, the literal rules) is already in the IR it reads. A
 function the entry point does not reach is not compiled. Not available:
 `extern "C"` functions (no C), `asm_volatile` beyond `nop dmb dsb isb wfi wfe
-sev bkpt` (no assembler), `__syscallN`, float64 when built with `--fp32` (the
-Cortex-M4F; no software float64 yet).
+sev bkpt` (no assembler), `__syscallN`.
+
+With `--fp32` (a single-precision FPU: the Cortex-M4F) every float64
+operation is a call to the prelude: add, subtract, multiply, divide, compare,
+the conversions to and from float32 and the integers, on the bit patterns,
+round to nearest even (Berkeley SoftFloat 3's algorithms, BSD licence,
+written again in Adder). Lane `adderc32` of the fixtures and of the fuzzer
+checks it against the hardware's answers.
 
 ## The code
 

@@ -1,0 +1,499 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adder/adderc/adderc_softfp.ad -- compiled with a program adderc builds for a
+# board whose FPU has single precision only (--fp32: the Cortex-M4F);
+# adderc_main.ad puts it in the closure then, ssa_thumb.ad calls these by name
+# for every float64 operation and drops what nothing calls.
+#
+# With --fp32 (the Cortex-M4F) every float64 operation is a call to one of
+# these, on the bit patterns: IEEE 754 binary64, round to nearest even, the
+# algorithms of Berkeley SoftFloat 3 (John R. Hauser; BSD licence) written
+# again in Adder.  NaNs come out quiet; no exception flags.
+
+def adc_rt_s_clz64(a: uint64) -> uint32:
+    if a == 0:
+        return 64
+    n: uint32 = 0
+    x: uint64 = a
+    if (x >> 32) == 0:
+        n = n + 32
+        x = x << 32
+    if (x >> 48) == 0:
+        n = n + 16
+        x = x << 16
+    if (x >> 56) == 0:
+        n = n + 8
+        x = x << 8
+    if (x >> 60) == 0:
+        n = n + 4
+        x = x << 4
+    if (x >> 62) == 0:
+        n = n + 2
+        x = x << 2
+    if (x >> 63) == 0:
+        n = n + 1
+    return n
+
+
+def adc_rt_s_jam(a: uint64, dist: uint32) -> uint64:
+    if dist == 0:
+        return a
+    if dist < 63:
+        r: uint64 = a >> dist
+        if (a << (64 - dist)) != 0:
+            r = r | 1
+        return r
+    if a != 0:
+        return 1
+    return 0
+
+
+def adc_rt_s_pack(sign: uint64, exp: int32, sig: uint64) -> uint64:
+    return (sign << 63) + (cast[uint64](cast[uint32](exp)) << 52) + sig
+
+
+def adc_rt_s_nan(a: uint64, b: uint64) -> uint64:
+    if (a & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000:
+        return a | 0x0008000000000000
+    if (b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000:
+        return b | 0x0008000000000000
+    return 0x7FF8000000000000
+
+
+def adc_rt_s_round_pack(sign: uint64, exp0: int32, sig0: uint64) -> uint64:
+    exp: int32 = exp0
+    sig: uint64 = sig0
+    rb: uint64 = sig & 0x3FF
+    if exp < 0:
+        sig = adc_rt_s_jam(sig, cast[uint32](0 - exp))
+        exp = 0
+        rb = sig & 0x3FF
+    elif exp >= 0x7FD:
+        if exp > 0x7FD or sig + 0x200 >= 0x8000000000000000:
+            return adc_rt_s_pack(sign, 0x7FF, 0)
+    sig = (sig + 0x200) >> 10
+    if rb == 0x200:
+        sig = sig & 0xFFFFFFFFFFFFFFFE
+    if sig == 0:
+        exp = 0
+    return adc_rt_s_pack(sign, exp, sig)
+
+
+def adc_rt_s_norm_round_pack(sign: uint64, exp0: int32, sig: uint64) -> uint64:
+    sd: int32 = cast[int32](adc_rt_s_clz64(sig)) - 1
+    exp: int32 = exp0 - sd
+    if sd >= 10 and exp >= 0 and exp < 0x7FD:
+        if sig == 0:
+            exp = 0
+        return adc_rt_s_pack(sign, exp, sig << cast[uint32](sd - 10))
+    return adc_rt_s_round_pack(sign, exp, sig << cast[uint32](sd))
+
+
+def adc_rt_s_add_mags(a: uint64, b: uint64, sz: uint64) -> uint64:
+    ea: int32 = cast[int32]((a >> 52) & 0x7FF)
+    sa: uint64 = a & 0x000FFFFFFFFFFFFF
+    eb: int32 = cast[int32]((b >> 52) & 0x7FF)
+    sb: uint64 = b & 0x000FFFFFFFFFFFFF
+    d: int32 = ea - eb
+    ez: int32 = 0
+    sz2: uint64 = 0
+    if d == 0:
+        if ea == 0:
+            return a + sb
+        if ea == 0x7FF:
+            if (sa | sb) != 0:
+                return adc_rt_s_nan(a, b)
+            return a
+        ez = ea
+        sz2 = (0x0020000000000000 + sa + sb) << 9
+        return adc_rt_s_round_pack(sz, ez, sz2)
+    sa = sa << 9
+    sb = sb << 9
+    if d < 0:
+        if eb == 0x7FF:
+            if sb != 0:
+                return adc_rt_s_nan(a, b)
+            return adc_rt_s_pack(sz, 0x7FF, 0)
+        ez = eb
+        if ea != 0:
+            sa = sa + 0x2000000000000000
+        else:
+            sa = sa << 1
+        sa = adc_rt_s_jam(sa, cast[uint32](0 - d))
+    else:
+        if ea == 0x7FF:
+            if sa != 0:
+                return adc_rt_s_nan(a, b)
+            return a
+        ez = ea
+        if eb != 0:
+            sb = sb + 0x2000000000000000
+        else:
+            sb = sb << 1
+        sb = adc_rt_s_jam(sb, cast[uint32](d))
+    sz2 = 0x2000000000000000 + sa + sb
+    if sz2 < 0x4000000000000000:
+        ez = ez - 1
+        sz2 = sz2 << 1
+    return adc_rt_s_round_pack(sz, ez, sz2)
+
+
+def adc_rt_s_sub_mags(a: uint64, b: uint64, sz0: uint64) -> uint64:
+    sz: uint64 = sz0
+    ea: int32 = cast[int32]((a >> 52) & 0x7FF)
+    sa: uint64 = a & 0x000FFFFFFFFFFFFF
+    eb: int32 = cast[int32]((b >> 52) & 0x7FF)
+    sb: uint64 = b & 0x000FFFFFFFFFFFFF
+    d: int32 = ea - eb
+    if d == 0:
+        if ea == 0x7FF:
+            if (sa | sb) != 0:
+                return adc_rt_s_nan(a, b)
+            return 0x7FF8000000000000
+        if sa == sb:
+            return 0
+        if ea != 0:
+            ea = ea - 1
+        diff: uint64 = sa - sb
+        if sa < sb:
+            sz = sz ^ 1
+            diff = sb - sa
+        sd: int32 = cast[int32](adc_rt_s_clz64(diff)) - 11
+        ez: int32 = ea - sd
+        if ez < 0:
+            sd = ea
+            ez = 0
+        return adc_rt_s_pack(sz, ez, diff << cast[uint32](sd))
+    sa = sa << 10
+    sb = sb << 10
+    ez2: int32 = 0
+    sig: uint64 = 0
+    if d < 0:
+        sz = sz ^ 1
+        if eb == 0x7FF:
+            if sb != 0:
+                return adc_rt_s_nan(a, b)
+            return adc_rt_s_pack(sz, 0x7FF, 0)
+        if ea != 0:
+            sa = sa + 0x4000000000000000
+        else:
+            sa = sa + sa
+        sa = adc_rt_s_jam(sa, cast[uint32](0 - d))
+        sb = sb | 0x4000000000000000
+        ez2 = eb
+        sig = sb - sa
+    else:
+        if ea == 0x7FF:
+            if sa != 0:
+                return adc_rt_s_nan(a, b)
+            return a
+        if eb != 0:
+            sb = sb + 0x4000000000000000
+        else:
+            sb = sb + sb
+        sb = adc_rt_s_jam(sb, cast[uint32](d))
+        sa = sa | 0x4000000000000000
+        ez2 = ea
+        sig = sa - sb
+    return adc_rt_s_norm_round_pack(sz, ez2 - 1, sig)
+
+
+def adc_rt_s_dadd(a: uint64, b: uint64) -> uint64:
+    if (a >> 63) == (b >> 63):
+        return adc_rt_s_add_mags(a, b, a >> 63)
+    return adc_rt_s_sub_mags(a, b, a >> 63)
+
+
+def adc_rt_s_dsub(a: uint64, b: uint64) -> uint64:
+    if (a >> 63) == (b >> 63):
+        return adc_rt_s_sub_mags(a, b, a >> 63)
+    return adc_rt_s_add_mags(a, b, a >> 63)
+
+
+# the exponent and significand of a subnormal significand, normalised:
+# returns the significand, the exponent through adc_rt_s_nexp
+adc_rt_s_nexp: Array[1, int32]
+
+
+def adc_rt_s_norm_sub(sig: uint64) -> uint64:
+    sd: int32 = cast[int32](adc_rt_s_clz64(sig)) - 11
+    adc_rt_s_nexp[0] = 1 - sd
+    return sig << cast[uint32](sd)
+
+
+def adc_rt_s_dmul(a: uint64, b: uint64) -> uint64:
+    sz: uint64 = (a ^ b) >> 63
+    ea: int32 = cast[int32]((a >> 52) & 0x7FF)
+    sa: uint64 = a & 0x000FFFFFFFFFFFFF
+    eb: int32 = cast[int32]((b >> 52) & 0x7FF)
+    sb: uint64 = b & 0x000FFFFFFFFFFFFF
+    if ea == 0x7FF:
+        if sa != 0 or (eb == 0x7FF and sb != 0):
+            return adc_rt_s_nan(a, b)
+        if (cast[uint64](cast[uint32](eb)) | sb) == 0:
+            return 0x7FF8000000000000
+        return adc_rt_s_pack(sz, 0x7FF, 0)
+    if eb == 0x7FF:
+        if sb != 0:
+            return adc_rt_s_nan(a, b)
+        if (cast[uint64](cast[uint32](ea)) | sa) == 0:
+            return 0x7FF8000000000000
+        return adc_rt_s_pack(sz, 0x7FF, 0)
+    if ea == 0:
+        if sa == 0:
+            return sz << 63
+        sa = adc_rt_s_norm_sub(sa)
+        ea = adc_rt_s_nexp[0]
+    if eb == 0:
+        if sb == 0:
+            return sz << 63
+        sb = adc_rt_s_norm_sub(sb)
+        eb = adc_rt_s_nexp[0]
+    ez: int32 = ea + eb - 0x3FF
+    sa = (sa | 0x0010000000000000) << 10
+    sb = (sb | 0x0010000000000000) << 11
+    # the high 64 bits of the 128-bit product, the low ones as a sticky bit
+    a0: uint64 = sa & 0xFFFFFFFF
+    a1: uint64 = sa >> 32
+    b0: uint64 = sb & 0xFFFFFFFF
+    b1: uint64 = sb >> 32
+    p00: uint64 = a0 * b0
+    p01: uint64 = a0 * b1
+    p10: uint64 = a1 * b0
+    p11: uint64 = a1 * b1
+    mid: uint64 = p01 + p10
+    carry: uint64 = 0
+    if mid < p01:
+        carry = 0x100000000
+    lo: uint64 = p00 + (mid << 32)
+    hi: uint64 = p11 + (mid >> 32) + carry
+    if lo < p00:
+        hi = hi + 1
+    sig: uint64 = hi
+    if lo != 0:
+        sig = sig | 1
+    if sig < 0x4000000000000000:
+        ez = ez - 1
+        sig = sig << 1
+    return adc_rt_s_round_pack(sz, ez, sig)
+
+
+def adc_rt_s_ddiv(a: uint64, b: uint64) -> uint64:
+    sz: uint64 = (a ^ b) >> 63
+    ea: int32 = cast[int32]((a >> 52) & 0x7FF)
+    sa: uint64 = a & 0x000FFFFFFFFFFFFF
+    eb: int32 = cast[int32]((b >> 52) & 0x7FF)
+    sb: uint64 = b & 0x000FFFFFFFFFFFFF
+    if ea == 0x7FF:
+        if sa != 0:
+            return adc_rt_s_nan(a, b)
+        if eb == 0x7FF:
+            if sb != 0:
+                return adc_rt_s_nan(a, b)
+            return 0x7FF8000000000000
+        return adc_rt_s_pack(sz, 0x7FF, 0)
+    if eb == 0x7FF:
+        if sb != 0:
+            return adc_rt_s_nan(a, b)
+        return sz << 63
+    if eb == 0:
+        if sb == 0:
+            if (cast[uint64](cast[uint32](ea)) | sa) == 0:
+                return 0x7FF8000000000000
+            return adc_rt_s_pack(sz, 0x7FF, 0)
+        sb = adc_rt_s_norm_sub(sb)
+        eb = adc_rt_s_nexp[0]
+    if ea == 0:
+        if sa == 0:
+            return sz << 63
+        sa = adc_rt_s_norm_sub(sa)
+        ea = adc_rt_s_nexp[0]
+    ez: int32 = ea - eb + 0x3FE
+    sa = sa | 0x0010000000000000
+    sb = sb | 0x0010000000000000
+    if sa < sb:
+        ez = ez - 1
+        sa = sa << 1
+    # q = sa * 2^62 / sb, bit by bit; a remainder left is the sticky bit
+    q: uint64 = 0
+    r: uint64 = sa
+    i: uint32 = 63
+    while i > 0:
+        i = i - 1
+        if r >= sb:
+            r = r - sb
+            q = q | (cast[uint64](1) << i)
+        r = r << 1
+    if r != 0:
+        q = q | 1
+    return adc_rt_s_round_pack(sz, ez, q)
+
+
+# 0 equal, 1 less, 2 greater, 3 unordered (a NaN)
+def adc_rt_s_dcmp(a: uint64, b: uint64) -> uint64:
+    if (a & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000 or (b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000:
+        return 3
+    if ((a | b) << 1) == 0 or a == b:
+        return 0
+    na: uint64 = a >> 63
+    nb: uint64 = b >> 63
+    if na != nb:
+        if na != 0:
+            return 1
+        return 2
+    lt: uint64 = 0
+    if a < b:
+        lt = 1
+    if (lt ^ na) != 0:
+        return 1
+    return 2
+
+
+def adc_rt_s_f32_to_f64(f: uint64) -> uint64:
+    s: uint64 = (f >> 31) & 1
+    e: int32 = cast[int32]((f >> 23) & 0xFF)
+    m: uint64 = f & 0x7FFFFF
+    if e == 0xFF:
+        if m != 0:
+            return (s << 63) | 0x7FF8000000000000 | (m << 29)
+        return adc_rt_s_pack(s, 0x7FF, 0)
+    if e == 0:
+        if m == 0:
+            return s << 63
+        sd: int32 = cast[int32](adc_rt_s_clz64(m)) - 40
+        m = m << cast[uint32](sd)
+        e = 1 - sd
+        return adc_rt_s_pack(s, e + 0x380, (m & 0x7FFFFF) << 29)
+    return adc_rt_s_pack(s, e + 0x380, m << 29)
+
+
+def adc_rt_s_round_pack32(sign: uint64, exp0: int32, sig0: uint64) -> uint64:
+    exp: int32 = exp0
+    sig: uint64 = sig0
+    rb: uint64 = sig & 0x7F
+    if exp < 0:
+        sig = adc_rt_s_jam(sig, cast[uint32](0 - exp))
+        exp = 0
+        rb = sig & 0x7F
+    elif exp >= 0xFD:
+        if exp > 0xFD or sig + 0x40 >= 0x80000000:
+            return (sign << 31) | 0x7F800000
+    sig = (sig + 0x40) >> 7
+    if rb == 0x40:
+        sig = sig & 0xFFFFFFFFFFFFFFFE
+    if sig == 0:
+        exp = 0
+    return ((sign << 31) + (cast[uint64](cast[uint32](exp)) << 23) + sig) & 0xFFFFFFFF
+
+
+def adc_rt_s_f64_to_f32(a: uint64) -> uint64:
+    s: uint64 = a >> 63
+    e: int32 = cast[int32]((a >> 52) & 0x7FF)
+    m: uint64 = a & 0x000FFFFFFFFFFFFF
+    if e == 0x7FF:
+        if m != 0:
+            return (s << 31) | 0x7FC00000 | (m >> 29)
+        return (s << 31) | 0x7F800000
+    m32: uint64 = m >> 22
+    if (m & 0x3FFFFF) != 0:
+        m32 = m32 | 1
+    if e == 0 and m32 == 0:
+        return s << 31
+    return adc_rt_s_round_pack32(s, e - 0x381, m32 | 0x40000000)
+
+
+def adc_rt_s_u64_to_f64(a: uint64) -> uint64:
+    if a == 0:
+        return 0
+    if (a >> 63) != 0:
+        return adc_rt_s_round_pack(0, 0x43D, adc_rt_s_jam(a, 1))
+    return adc_rt_s_norm_round_pack(0, 0x43C, a)
+
+
+def adc_rt_s_i64_to_f64(x: int64) -> uint64:
+    s: uint64 = 0
+    m: uint64 = cast[uint64](x)
+    if x < 0:
+        s = 1
+        m = 0 - m
+    if m == 0:
+        return 0
+    if (m >> 63) != 0:
+        return adc_rt_s_pack(s, 0x43E, 0)
+    return adc_rt_s_norm_round_pack(s, 0x43C, m)
+
+
+def adc_rt_s_mag_to_f32(s: uint64, m: uint64) -> uint64:
+    if m == 0:
+        return s << 31
+    sd: int32 = cast[int32](adc_rt_s_clz64(m)) - 40
+    if sd >= 0:
+        return ((s << 31) + (cast[uint64](cast[uint32](0x95 - sd)) << 23) + (m << cast[uint32](sd))) & 0xFFFFFFFF
+    sd = sd + 7
+    sig: uint64 = 0
+    if sd < 0:
+        sig = adc_rt_s_jam(m, cast[uint32](0 - sd))
+    else:
+        sig = m << cast[uint32](sd)
+    return adc_rt_s_round_pack32(s, 0x9C - sd, sig)
+
+
+def adc_rt_s_u64_to_f32(a: uint64) -> uint64:
+    return adc_rt_s_mag_to_f32(0, a)
+
+
+def adc_rt_s_i64_to_f32(x: int64) -> uint64:
+    if x < 0:
+        return adc_rt_s_mag_to_f32(1, 0 - cast[uint64](x))
+    return adc_rt_s_mag_to_f32(0, cast[uint64](x))
+
+
+# toward zero; out of range gives the saturated value
+def adc_rt_s_f64_to_u64(a: uint64) -> uint64:
+    e: int32 = cast[int32]((a >> 52) & 0x7FF)
+    m: uint64 = a & 0x000FFFFFFFFFFFFF
+    if (a >> 63) != 0:
+        return 0
+    if e < 0x3FF:
+        return 0
+    if e == 0x7FF and m != 0:
+        return 0xFFFFFFFFFFFFFFFF
+    m = m | 0x0010000000000000
+    sd: int32 = 0x433 - e
+    if sd <= 0:
+        if sd < -11:
+            return 0xFFFFFFFFFFFFFFFF
+        return m << cast[uint32](0 - sd)
+    return m >> cast[uint32](sd)
+
+
+def adc_rt_s_f64_to_i64(a: uint64) -> uint64:
+    e: int32 = cast[int32]((a >> 52) & 0x7FF)
+    m: uint64 = a & 0x000FFFFFFFFFFFFF
+    neg: uint64 = a >> 63
+    if e < 0x3FF:
+        return 0
+    if e >= 0x43E:
+        if neg != 0 and e == 0x43E and m == 0:
+            return 0x8000000000000000
+        if neg != 0 and not (e == 0x7FF and m != 0):
+            return 0x8000000000000000
+        return 0x7FFFFFFFFFFFFFFF
+    m = m | 0x0010000000000000
+    sd: int32 = 0x433 - e
+    r: uint64 = 0
+    if sd <= 0:
+        r = m << cast[uint32](0 - sd)
+    else:
+        r = m >> cast[uint32](sd)
+    if neg != 0:
+        return 0 - r
+    return r
+
+
+def adc_rt_s_f32_to_i64(f: uint64) -> uint64:
+    return adc_rt_s_f64_to_i64(adc_rt_s_f32_to_f64(f))
+
+
+def adc_rt_s_f32_to_u64(f: uint64) -> uint64:
+    return adc_rt_s_f64_to_u64(adc_rt_s_f32_to_f64(f))

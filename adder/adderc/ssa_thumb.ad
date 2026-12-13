@@ -1280,6 +1280,30 @@ def th_emit_value(v: uint32):
         return
     if op == SVO_FCMP:
         a: uint32 = sv_a[v]
+        fp: uint32 = sv_aux[v]
+        if sv_type[a] == SVT_F64 and th_fp64 == 0:
+            # 0 equal, 1 less, 2 greater, 3 unordered
+            th_soft2("adc_rt_s_dcmp", a, sv_b[v], v)
+            if fp == BINOP_EQ:
+                th_cmpi(0, 0)
+                th_setcc(C_EQ)
+            elif fp == BINOP_NEQ:
+                th_cmpi(0, 0)
+                th_setcc(C_NE)
+            elif fp == BINOP_LT:
+                th_cmpi(0, 1)
+                th_setcc(C_EQ)
+            elif fp == BINOP_LTE:
+                th_cmpi(0, 1)
+                th_setcc(C_LS)
+            elif fp == BINOP_GT:
+                th_cmpi(0, 2)
+                th_setcc(C_EQ)
+            else:
+                th_e32(0xF010, 0x0F01)    # tst r0, #1: 0 or 2
+                th_setcc(C_EQ)
+            th_st(v, 0, 1)
+            return
         th_ld(a, 0, 1)
         th_ld(sv_b[v], 2, 3)
         dbl: uint32 = 0
@@ -1294,7 +1318,6 @@ def th_emit_value(v: uint32):
             th_vmov_s_r(0, 0)
             th_vmov_s_r(1, 2)
             th_vcmp(0, 0, 1)
-        fp: uint32 = sv_aux[v]
         fc: uint32 = C_NE
         if fp == BINOP_EQ:
             fc = C_EQ
@@ -1411,6 +1434,14 @@ def th_emit_value(v: uint32):
         return
     if op == SVO_F2I:
         th_emit_f2i(v)
+        return
+    if op == SVO_FPEXT and th_fp64 == 0:
+        th_soft1("adc_rt_s_f32_to_f64", sv_a[v], v)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_FPTRUNC and th_fp64 == 0:
+        th_soft1("adc_rt_s_f64_to_f32", sv_a[v], v)
+        th_st(v, 0, 1)
         return
     if op == SVO_FPEXT:
         th_need_fp64(v)
@@ -1579,6 +1610,24 @@ def th_emit_divmod(v: uint32, aux: uint32, signed_: uint32):
     th_st(v, 0, 1)
 
 
+# float64 in software (th_fp64 == 0): v = NAME(a[, b]) on the bit patterns
+def th_soft1(name: Ptr[uint8], a: uint32, v: uint32):
+    th_ld(a, 0, 1)
+    th_frame_st(0, 0)
+    th_frame_st(1, 4)
+    th_call_named(name, sv_ast[v])
+
+
+def th_soft2(name: Ptr[uint8], a: uint32, b: uint32, v: uint32):
+    th_ld(a, 0, 1)
+    th_frame_st(0, 0)
+    th_frame_st(1, 4)
+    th_ld(b, 0, 1)
+    th_frame_st(0, 8)
+    th_frame_st(1, 12)
+    th_call_named(name, sv_ast[v])
+
+
 # BL to a function of the prelude by its C-string name
 def th_call_named(name: Ptr[uint8], node: uint32):
     off: uint32 = th_intern(name)
@@ -1590,9 +1639,9 @@ def th_call_named(name: Ptr[uint8], node: uint32):
 
 
 # The offset in strbuf of a C-string (added once)
-TH_INT_MAX: uint32 = 16
-th_int_off: Array[16, uint32]
-th_int_ptr: Array[16, uint64]
+TH_INT_MAX: uint32 = 64
+th_int_off: Array[64, uint32]
+th_int_ptr: Array[64, uint64]
 th_int_n: uint32 = 0
 
 
@@ -1673,6 +1722,17 @@ def th_emit_fbinop(v: uint32):
     elif aux != BINOP_ADD:
         th_fail("this operation is not defined for floats", sv_ast[v])
         return
+    if sv_type[v] == SVT_F64 and th_fp64 == 0:
+        if fop == 0:
+            th_soft2("adc_rt_s_dadd", sv_a[v], sv_b[v], v)
+        elif fop == 1:
+            th_soft2("adc_rt_s_dsub", sv_a[v], sv_b[v], v)
+        elif fop == 2:
+            th_soft2("adc_rt_s_dmul", sv_a[v], sv_b[v], v)
+        else:
+            th_soft2("adc_rt_s_ddiv", sv_a[v], sv_b[v], v)
+        th_st(v, 0, 1)
+        return
     th_ld(sv_a[v], 0, 1)
     th_ld(sv_b[v], 2, 3)
     if sv_type[v] == SVT_F64:
@@ -1695,10 +1755,18 @@ def th_emit_i2f(v: uint32):
     a: uint32 = sv_a[v]
     ka: uint32 = th_kind_of(a)
     dbl: uint32 = 0
+    sgn: uint32 = sv_c[v]
+    if sv_type[v] == SVT_F64 and th_fp64 == 0:
+        # the value is the 64-bit word, sign- or zero-extended as it should be
+        if sgn != 0:
+            th_soft1("adc_rt_s_i64_to_f64", a, v)
+        else:
+            th_soft1("adc_rt_s_u64_to_f64", a, v)
+        th_st(v, 0, 1)
+        return
     if sv_type[v] == SVT_F64:
         dbl = 1
         th_need_fp64(v)
-    sgn: uint32 = sv_c[v]
     # a 32-bit value converts with one instruction (the same rule as the
     # LLVM lane: zero-extended either way, sign-extended for a signed one)
     use32: uint32 = 0
@@ -1723,6 +1791,14 @@ def th_emit_i2f(v: uint32):
             th_movw(1, 0)
         th_st(v, 0, 1)
         return
+    if th_fp64 == 0:
+        if sgn != 0:
+            th_soft1("adc_rt_s_i64_to_f32", a, v)
+        else:
+            th_soft1("adc_rt_s_u64_to_f32", a, v)
+        th_movw(1, 0)
+        th_st(v, 0, 1)
+        return
     th_ld(a, 0, 1)
     th_frame_st(0, 0)
     th_frame_st(1, 4)
@@ -1745,6 +1821,24 @@ def th_emit_f2i(v: uint32):
     w: uint32 = sv_aux[v]
     sgn: uint32 = sv_c[v]
     dbl: uint32 = 0
+    if th_fp64 == 0 and (sv_type[a] == SVT_F64 or w == 8):
+        nm: Ptr[uint8] = "adc_rt_s_f64_to_u64"
+        if sv_type[a] == SVT_F64 and sgn != 0:
+            nm = "adc_rt_s_f64_to_i64"
+        elif sv_type[a] != SVT_F64 and sgn != 0:
+            nm = "adc_rt_s_f32_to_i64"
+        elif sv_type[a] != SVT_F64:
+            nm = "adc_rt_s_f32_to_u64"
+        th_soft1(nm, a, v)
+        if w < 8:
+            if w < 4:
+                th_ext(w, sgn, 0, 0)
+            if sgn != 0:
+                th_shi(SH_ASR, 1, 0, 31)
+            else:
+                th_movw(1, 0)
+        th_st(v, 0, 1)
+        return
     if sv_type[a] == SVT_F64:
         dbl = 1
         th_need_fp64(v)

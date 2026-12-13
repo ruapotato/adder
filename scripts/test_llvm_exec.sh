@@ -17,6 +17,8 @@
 #          back end ssa_thumb.ad, which writes the program itself), built for
 #          the PC by scripts/adderc_host.sh; --linux programs under qemu-arm.
 #          Wherever the thumb lane runs.
+#   adderc32  the same with --fp32: every float64 operation in software (the
+#          prelude's SoftFloat port), as on a Cortex-M4F
 #   ad     the self-hosted native backend (codegen.ad), through the host dump
 #          harness tests/fuzz/ad_codegen_host.py; `adopt` the same with --opt
 #
@@ -79,10 +81,11 @@ run_lane() {   # <lane> <src> <base>
             $CLANG -O2 -w "$b.ll" scripts/adder_llvm_runtime.c -o "$b.llvm" >>"$b.llvm.log" 2>&1 \
                 || { echo "clang failed: $(grep -m1 error "$b.llvm.log")"; return 1; }
             timeout 20 "$b.llvm" >"$out" 2>&1 ;;
-        adderc)
-            timeout 120 "$ADDERC" --linux "$src" -o "$b.adderc" >"$b.adderc.log" 2>&1 \
-                || { echo "adderc failed: $(head -c 300 "$b.adderc.log")"; return 1; }
-            timeout 20 qemu-arm -cpu cortex-m7 "$b.adderc" >"$out" 2>&1 ;;
+        adderc|adderc32)
+            local f32=""; [ "$lane" = adderc32 ] && f32=--fp32
+            timeout 120 "$ADDERC" $f32 --linux "$src" -o "$b.$lane" >"$b.$lane.log" 2>&1 \
+                || { echo "adderc failed: $(head -c 300 "$b.$lane.log")"; return 1; }
+            timeout 20 qemu-arm -cpu cortex-m7 "$b.$lane" >"$out" 2>&1 ;;
         ad|adopt)
             timeout 300 python3 - "$src" "$lane" "$b" >"$out" 2>"$b.$lane.log" <<'PY' || { echo "native lane: $(tail -c 300 "$b.$lane.log")"; return 1; }
 import sys
@@ -122,13 +125,13 @@ for src in "${srcs[@]}"; do
     lanes="$(sed -n 's/^# lanes: *//p' "$src" | head -1)"
     [ -n "$lanes" ] || lanes="seed llvm thumb"
     if grep -q '^# rules: current' "$src"; then lanes="llvm thumb"; fi
-    lanes="$(echo " $lanes " | sed 's/ thumb / thumb thumbz adderc /')"
+    lanes="$(echo " $lanes " | sed 's/ thumb / thumb thumbz adderc adderc32 /')"
     # `# expect-error: RE`: every lane must refuse the program with a message
     # matching RE (a construct that used to be miscompiled silently).
     experr="$(sed -n 's/^# expect-error: *//p' "$src" | head -1)"
     for lane in $lanes; do
         if [ "${lane#thumb}" != "$lane" ] && [ "$have_thumb" = 0 ]; then continue; fi
-        if [ "$lane" = adderc ] && [ "$have_thumb" = 0 ]; then continue; fi
+        if [ "${lane#adderc}" != "$lane" ] && [ "$have_thumb" = 0 ]; then continue; fi
         b="$W/$name"
         if [ -n "$experr" ]; then
             if why="$(run_lane "$lane" "$src" "$b")"; then
