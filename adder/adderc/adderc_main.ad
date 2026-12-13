@@ -2,7 +2,7 @@
 # Copyright (C) 2026 David Hamner
 # adder/adderc/adderc_main.ad -- `adderc`, the compiler that runs on the device.
 #
-#   adderc [-o OUT] [-I DIR]... [-S STACK] [-H HEAP] [-m psram|fast] [-v]
+#   adderc [-o OUT] [-I DIR]... [-S STACK] [-H HEAP] [-g GROW] [-m psram|fast] [-v]
 #       [--board=NAME] [--fp32] [--linux] FILE.ad
 #
 # Compiles FILE.ad and every module it imports, with the Hamnix Micro run-time
@@ -229,7 +229,7 @@ def adc_parse_u32(s: Ptr[uint8]) -> uint32:
 
 
 def adc_usage():
-    adc_puts("usage: adderc [-o OUT] [-I DIR]... [-S STACK] [-H HEAP] [-m psram|fast] [-v] [--board=NAME] [--fp32] [--linux] FILE.ad\n")
+    adc_puts("usage: adderc [-o OUT] [-I DIR]... [-S STACK] [-H HEAP] [-g GROW] [-m psram|fast] [-v] [--board=NAME] [--fp32] [--linux] FILE.ad\n")
 
 
 def adc_set_board(s: Ptr[uint8]):
@@ -257,6 +257,7 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     th_stack_size = 8192
     th_heap_size = 0
     th_mem_flags = 0
+    th_grow = 0
     i: int32 = 1
     while i < argc:
         a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
@@ -277,6 +278,9 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         elif a[0] == 45 and a[1] == 72 and a[2] == 0 and i + 1 < argc:          # -H
             i = i + 1
             th_heap_size = (adc_parse_u32(cast[Ptr[uint8]](argv[i])) + 15) & 0xFFFFFFF0
+        elif a[0] == 45 and a[1] == 103 and a[2] == 0 and i + 1 < argc:         # -g
+            i = i + 1
+            th_grow = adc_parse_u32(cast[Ptr[uint8]](argv[i]))
         elif a[0] == 45 and a[1] == 109 and a[2] == 0 and i + 1 < argc:         # -m
             i = i + 1
             m: Ptr[uint8] = cast[Ptr[uint8]](argv[i])

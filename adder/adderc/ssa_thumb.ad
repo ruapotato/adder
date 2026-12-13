@@ -54,6 +54,7 @@ th_format: uint32 = 1
 th_stack_size: uint32 = 8192      # PT_GNU_STACK (HMX)
 th_heap_size: uint32 = 0          # bytes after .bss for user/rt's sys_mmap (HMX)
 th_mem_flags: uint32 = 0          # note flags: 1 PSRAM first, 2 on-chip RAM first
+th_grow: uint32 = 0               # the grow note: the block may grow to this (user/rt/grow.S)
 th_board: Array[17, uint8]        # note: the board the program is for (NUL-padded)
 th_fp64: uint32 = 1               # 0: the FPU has no double precision (Cortex-M4F)
 
@@ -2516,6 +2517,8 @@ def th_link() -> uint32:
     note_len: uint32 = 0
     if th_format == TH_FMT_HMX:
         note_len = 40
+        if th_grow != 0:
+            note_len = 64
     nrel_max: uint32 = 0
     gi: uint32 = 0
     while gi < glob_count:
@@ -2640,6 +2643,14 @@ def th_link() -> uint32:
     while i < 16:
         th_put8(hdr + note_at + 24 + i, cast[uint32](th_board[i]))
         i = i + 1
+    if th_grow != 0:
+        # type 1, 4 bytes: how large the block may grow (user/rt/grow.S)
+        th_put32(hdr + note_at + 40, 8)
+        th_put32(hdr + note_at + 44, 4)
+        th_put32(hdr + note_at + 48, 1)
+        th_put32(hdr + note_at + 52, 0x63694D48)
+        th_put32(hdr + note_at + 56, 0x00006F72)
+        th_put32(hdr + note_at + 60, th_grow)
     # the dynamic section and the relocations
     if dyn_len != 0:
         th_put32(hdr + dyn_at, 17)                # DT_REL
