@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A global pointer set to a string literal that nothing else names: the
+# literal is laid out and the pointer holds its address.  adderc's back end
+# (ssa_thumb.ad) made the literal a global only after it had laid out the
+# data, and the pointer pointed at itself (found 2026-12-13).
+# lanes: llvm thumb
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+greeting: Ptr[uint8] = "only here\n"
+other: Ptr[uint8] = "and here\n"
+n: uint64 = 3
+
+
+def slen(s: Ptr[uint8]) -> uint64:
+    k: uint64 = 0
+    while s[k] != 0:
+        k = k + 1
+    return k
+
+
+def main() -> int32:
+    sys_write(1, greeting, slen(greeting))
+    sys_write(1, other, slen(other))
+    return cast[int32](n + slen(other))

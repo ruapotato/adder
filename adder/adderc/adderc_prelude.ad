@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adder/adderc/adderc_prelude.ad -- compiled with every program adderc builds
+# (adderc_main.ad puts it in the closure; ssa_thumb.ad calls these by name and
+# drops what nothing calls).
+#
+# The operations Thumb-2 has no instruction for, written in Adder with the
+# ones it has: 64-bit division and remainder (the 32-bit case is one UDIV,
+# which the back end uses directly when it knows both operands are 32-bit
+# values), and the 64-bit integer <-> float64 conversions (VCVT converts 32-bit
+# integers only).  Division by zero traps, as the 32-bit UDIV does on
+# Hamnix Micro (the kernel sets CCR.DIV_0_TRP).
+
+
+def adc_rt_udiv64(n: uint64, d: uint64) -> uint64:
+    if (n >> 32) == 0 and (d >> 32) == 0:
+        return cast[uint64](cast[uint32](n) / cast[uint32](d))
+    if d == 0:
+        return cast[uint64](cast[uint32](n) / cast[uint32](d))
+    q: uint64 = 0
+    r: uint64 = 0
+    i: uint32 = 64
+    while i > 0:
+        i = i - 1
+        r = (r << 1) | ((n >> i) & 1)
+        if r >= d:
+            r = r - d
+            q = q | (cast[uint64](1) << i)
+    return q
+
+
+def adc_rt_urem64(n: uint64, d: uint64) -> uint64:
+    if (n >> 32) == 0 and (d >> 32) == 0:
+        return cast[uint64](cast[uint32](n) % cast[uint32](d))
+    if d == 0:
+        return cast[uint64](cast[uint32](n) % cast[uint32](d))
+    r: uint64 = 0
+    i: uint32 = 64
+    while i > 0:
+        i = i - 1
+        r = (r << 1) | ((n >> i) & 1)
+        if r >= d:
+            r = r - d
+    return r
+
+
+def adc_rt_sdiv64(n: int64, d: int64) -> int64:
+    un: uint64 = cast[uint64](n)
+    ud: uint64 = cast[uint64](d)
+    if n < 0:
+        un = 0 - un
+    if d < 0:
+        ud = 0 - ud
+    q: uint64 = adc_rt_udiv64(un, ud)
+    if (n < 0) != (d < 0):
+        q = 0 - q
+    return cast[int64](q)
+
+
+def adc_rt_srem64(n: int64, d: int64) -> int64:
+    un: uint64 = cast[uint64](n)
+    ud: uint64 = cast[uint64](d)
+    if n < 0:
+        un = 0 - un
+    if d < 0:
+        ud = 0 - ud
+    r: uint64 = adc_rt_urem64(un, ud)
+    if n < 0:
+        r = 0 - r
+    return cast[int64](r)
+
+
+def adc_rt_u64_to_f64(x: uint64) -> float64:
+    hi: uint32 = cast[uint32](x >> 32)
+    lo: uint32 = cast[uint32](x)
+    return cast[float64](hi) * 4294967296.0 + cast[float64](lo)
+
+
+def adc_rt_i64_to_f64(x: int64) -> float64:
+    hi: int32 = cast[int32](x >> 32)
+    lo: uint32 = cast[uint32](x)
+    return cast[float64](hi) * 4294967296.0 + cast[float64](lo)
+
+
+def adc_rt_f64_to_u64(f: float64) -> uint64:
+    if f < 4294967296.0:
+        return cast[uint64](cast[uint32](f))
+    hi: uint32 = cast[uint32](f / 4294967296.0)
+    rest: float64 = f - cast[float64](hi) * 4294967296.0
+    return (cast[uint64](hi) << 32) + cast[uint64](cast[uint32](rest))
+
+
+def adc_rt_f64_to_i64(f: float64) -> int64:
+    if f < 0.0:
+        return 0 - cast[int64](adc_rt_f64_to_u64(0.0 - f))
+    return cast[int64](adc_rt_f64_to_u64(f))

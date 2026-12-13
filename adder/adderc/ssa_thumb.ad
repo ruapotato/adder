@@ -1,0 +1,2570 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adder/adderc/ssa_thumb.ad
+#
+# A Thumb-2 (ARMv7-M) back end for the self-hosted compiler that writes a
+# finished program, with no assembler and no linker: the compiler that runs on
+# the microcontroller itself (`adderc`, adderc_main.ad; docs/onboard_compiler.md).
+#
+# It walks the same SSA IR as the LLVM emitter (ssa.ad, built per function by
+# ssa_build_function with ssa_mem_model = 1, after the same front-end checks as
+# llvm_emit_program), so it accepts exactly the language the LLVM lane accepts
+# and gives the same answers: every integer value is the 64-bit word of the
+# LLVM lane's i64 model (the 32-bit wrap and C's promotions are already in the
+# IR as TRUNC values), an i1 is the word 0 or 1, a float32 is its bits in the
+# low word, a float64 its eight bytes.
+#
+# Code: one stack slot of 8 bytes per value that needs one (slots are reused
+# once a value is dead: per-value liveness over the CFG, then a linear scan),
+# each operation loads its operands into r0:r1 and r2:r3, computes, stores.
+# Constants, the addresses of globals, functions and stack arrays are made
+# again at each use instead of taking a slot.  Correct before fast: no
+# register allocation across operations yet.
+#
+# Calling convention (only code this back end wrote ever calls code it wrote,
+# so it is its own): every argument in an 8-byte slot at [sp], [sp+8], ... of
+# the caller (the callee finds them above its saved registers), the result in
+# r0:r1 (a float's bits too).  Every function saves {r4, lr} and keeps sp
+# fixed after its prologue: the slots, the phi temporaries, the stack arrays
+# and the outgoing arguments are one frame.  The few routines that are not
+# Adder (the system-call instruction, the heap bounds, the atomics) are
+# machine code written out below (th_emit_builtin), and 64-bit division and
+# the 64-bit integer <-> float conversions are Adder functions in the
+# prelude adderc compiles with every program (adderc_prelude.ad).
+#
+# Output formats (th_format):
+#   TH_FMT_HMX    a Hamnix Micro program: a position-independent ELF executable
+#                 (ET_DYN, EM_ARM) loaded at any address, R_ARM_RELATIVE
+#                 relocations through DT_REL, its stack size in PT_GNU_STACK,
+#                 the HMicro note naming the board, the heap after .bss
+#                 (what user/rt/prog.ld makes with ld.lld)
+#   TH_FMT_LINUX  a static Linux ARM executable for qemu-arm -cpu cortex-m7, so
+#                 the compiler's own fixtures (tests/llvm_exec) run on the PC
+#
+# Everything is PC-relative, so the image runs wherever it is put; only a data
+# word that holds an address (a global pointer set to a string literal) needs
+# a relocation.
+
+# =======================================================================
+# Settings (the driver sets these)
+# =======================================================================
+TH_FMT_HMX: uint32 = 1
+TH_FMT_LINUX: uint32 = 2
+th_format: uint32 = 1
+th_stack_size: uint32 = 8192      # PT_GNU_STACK (HMX)
+th_heap_size: uint32 = 0          # bytes after .bss for user/rt's sys_mmap (HMX)
+th_mem_flags: uint32 = 0          # note flags: 1 PSRAM first, 2 on-chip RAM first
+th_board: Array[17, uint8]        # note: the board the program is for (NUL-padded)
+th_fp64: uint32 = 1               # 0: the FPU has no double precision (Cortex-M4F)
+
+# =======================================================================
+# Output: code buffer, then the image
+# =======================================================================
+# The code is written straight into the image, after room for the headers
+# (TH_HDR), and the rest of the image after it once every function is placed.
+TH_HDR: uint32 = 192
+TH_IMG_CAP: uint32 = 1310720
+th_img: Array[1310720, uint8]
+th_img_len: uint32 = 0
+th_len: uint32 = 0                # bytes of code so far
+
+# error: a message of our own (cg_fail reason 100) and the node it is about
+th_err_msg: Ptr[uint8] = cast[Ptr[uint8]](0)
+th_err_name_off: uint32 = 0
+th_err_name_len: uint32 = 0
+
+
+def th_fail(msg: Ptr[uint8], node: uint32):
+    if cg_err == 0:
+        th_err_msg = msg
+        th_err_name_len = 0
+    if node == 0:
+        node = th_cur_fn              # no node of its own: the function's line
+    cg_fail(100, node)
+
+
+def th_fail_name(msg: Ptr[uint8], node: uint32, off: uint32, len_: uint32):
+    if cg_err == 0:
+        th_err_msg = msg
+        th_err_name_off = off
+        th_err_name_len = len_
+    cg_fail(100, node)
+
+
+def th_e16(h: uint32):
+    if TH_HDR + th_len + 2 > TH_IMG_CAP:
+        th_fail("the program's code is larger than the compiler's buffer", 0)
+        return
+    th_img[TH_HDR + th_len] = cast[uint8](h & 0xFF)
+    th_img[TH_HDR + th_len + 1] = cast[uint8]((h >> 8) & 0xFF)
+    th_len = th_len + 2
+
+
+def th_e32(h1: uint32, h2: uint32):
+    th_e16(h1)
+    th_e16(h2)
+
+
+def th_rd16(at: uint32) -> uint32:
+    return cast[uint32](th_img[TH_HDR + at]) | (cast[uint32](th_img[TH_HDR + at + 1]) << 8)
+
+
+def th_wr16(at: uint32, h: uint32):
+    th_img[TH_HDR + at] = cast[uint8](h & 0xFF)
+    th_img[TH_HDR + at + 1] = cast[uint8]((h >> 8) & 0xFF)
+
+
+# =======================================================================
+# Thumb-2 encoder (ARMv7-M ARM, section A7)
+# =======================================================================
+R_SP: uint32 = 13
+R_LR: uint32 = 14
+R_PC: uint32 = 15
+R_IP: uint32 = 12
+
+C_EQ: uint32 = 0
+C_NE: uint32 = 1
+C_HS: uint32 = 2
+C_LO: uint32 = 3
+C_MI: uint32 = 4
+C_PL: uint32 = 5
+C_HI: uint32 = 8
+C_LS: uint32 = 9
+C_GE: uint32 = 10
+C_LT: uint32 = 11
+C_GT: uint32 = 12
+C_LE: uint32 = 13
+
+# data-processing opcodes (shifted register and modified immediate forms)
+DP_AND: uint32 = 0
+DP_BIC: uint32 = 1
+DP_ORR: uint32 = 2
+DP_ORN: uint32 = 3
+DP_EOR: uint32 = 4
+DP_ADD: uint32 = 8
+DP_ADC: uint32 = 10
+DP_SBC: uint32 = 11
+DP_SUB: uint32 = 13
+DP_RSB: uint32 = 14
+
+SH_LSL: uint32 = 0
+SH_LSR: uint32 = 1
+SH_ASR: uint32 = 2
+
+
+# MOVW rd, #imm16 (T3)
+def th_movw(rd: uint32, imm: uint32):
+    i: uint32 = (imm >> 11) & 1
+    imm4: uint32 = (imm >> 12) & 0xF
+    imm3: uint32 = (imm >> 8) & 7
+    imm8: uint32 = imm & 0xFF
+    th_e32(0xF240 | (i << 10) | imm4, (imm3 << 12) | (rd << 8) | imm8)
+
+
+# MOVT rd, #imm16 (T1)
+def th_movt(rd: uint32, imm: uint32):
+    i: uint32 = (imm >> 11) & 1
+    imm4: uint32 = (imm >> 12) & 0xF
+    imm3: uint32 = (imm >> 8) & 7
+    imm8: uint32 = imm & 0xFF
+    th_e32(0xF2C0 | (i << 10) | imm4, (imm3 << 12) | (rd << 8) | imm8)
+
+
+# rd = a 32-bit constant, flags untouched
+def th_mov32(rd: uint32, v: uint32):
+    th_movw(rd, v & 0xFFFF)
+    if (v >> 16) != 0:
+        th_movt(rd, v >> 16)
+
+
+# data-processing, register: rd = rn OP rm (shift type/amount on rm); s sets flags
+def th_dp(op: uint32, s: uint32, rd: uint32, rn: uint32, rm: uint32):
+    th_e32(0xEA00 | (op << 5) | (s << 4) | rn, (rd << 8) | rm)
+
+
+def th_dp_sh(op: uint32, s: uint32, rd: uint32, rn: uint32, rm: uint32, sht: uint32, amt: uint32):
+    imm3: uint32 = (amt >> 2) & 7
+    imm2: uint32 = amt & 3
+    th_e32(0xEA00 | (op << 5) | (s << 4) | rn, (imm3 << 12) | (rd << 8) | (imm2 << 6) | (sht << 4) | rm)
+
+
+# data-processing, modified immediate with a value 0..255: rd = rn OP #imm8
+def th_dpi(op: uint32, s: uint32, rd: uint32, rn: uint32, imm8: uint32):
+    th_e32(0xF000 | (op << 5) | (s << 4) | rn, (rd << 8) | (imm8 & 0xFF))
+
+
+# rd = rm (MOV.W, no flags)
+def th_mov(rd: uint32, rm: uint32):
+    if rd != rm:
+        th_e32(0xEA4F, (rd << 8) | rm)
+
+
+# rd = rm shifted by an immediate (1..31), no flags
+def th_shi(sht: uint32, rd: uint32, rm: uint32, amt: uint32):
+    th_dp_sh(DP_ORR, 0, rd, 15, rm, sht, amt)
+
+
+# rd = rn shifted by register rm (LSL/LSR/ASR.W), no flags
+def th_shr(sht: uint32, rd: uint32, rn: uint32, rm: uint32):
+    th_e32(0xFA00 | (sht << 5) | rn, 0xF000 | (rd << 8) | rm)
+
+
+# rd = ~rm
+def th_mvn(rd: uint32, rm: uint32):
+    th_e32(0xEA6F, (rd << 8) | rm)
+
+
+# CMP rn, rm (T3, any registers)
+def th_cmp(rn: uint32, rm: uint32):
+    th_e32(0xEBB0 | rn, 0x0F00 | rm)
+
+
+# CMP rn, #imm8
+def th_cmpi(rn: uint32, imm8: uint32):
+    th_e32(0xF1B0 | rn, 0x0F00 | (imm8 & 0xFF))
+
+
+# CMN rn, #imm8 (compare with -imm8)
+def th_cmni(rn: uint32, imm8: uint32):
+    th_e32(0xF110 | rn, 0x0F00 | (imm8 & 0xFF))
+
+
+def th_mul(rd: uint32, rn: uint32, rm: uint32):
+    th_e32(0xFB00 | rn, 0xF000 | (rd << 8) | rm)
+
+
+# rd = ra + rn * rm
+def th_mla(rd: uint32, rn: uint32, rm: uint32, ra: uint32):
+    th_e32(0xFB00 | rn, (ra << 12) | (rd << 8) | rm)
+
+
+def th_umull(rlo: uint32, rhi: uint32, rn: uint32, rm: uint32):
+    th_e32(0xFBA0 | rn, (rlo << 12) | (rhi << 8) | rm)
+
+
+def th_udiv(rd: uint32, rn: uint32, rm: uint32):
+    th_e32(0xFBB0 | rn, 0xF0F0 | (rd << 8) | rm)
+
+
+def th_sdiv(rd: uint32, rn: uint32, rm: uint32):
+    th_e32(0xFB90 | rn, 0xF0F0 | (rd << 8) | rm)
+
+
+# sign/zero extension of a byte or halfword: SXTB/UXTB/SXTH/UXTH (T2)
+def th_ext(w: uint32, signed_: uint32, rd: uint32, rm: uint32):
+    h1: uint32 = 0xFA5F               # UXTB
+    if w == 1 and signed_ != 0:
+        h1 = 0xFA4F                   # SXTB
+    elif w == 2 and signed_ != 0:
+        h1 = 0xFA0F                   # SXTH
+    elif w == 2:
+        h1 = 0xFA1F                   # UXTH
+    th_e32(h1, 0xF080 | (rd << 8) | rm)
+
+
+# IT block of one instruction with condition c
+def th_it(c: uint32):
+    th_e16(0xBF00 | (c << 4) | 8)
+
+
+# ITE c: first instruction if c, second if not c
+def th_ite(c: uint32):
+    m: uint32 = 0xC
+    if (c & 1) != 0:
+        m = 0x4
+    th_e16(0xBF00 | (c << 4) | m)
+
+
+# MOVS rd, #imm8 (16-bit; inside an IT block it does not set the flags)
+def th_movs8(rd: uint32, imm8: uint32):
+    th_e16(0x2000 | (rd << 8) | imm8)
+
+
+# loads and stores with a 12-bit positive offset (T3/T2 forms)
+LD_W: uint32 = 0xF8D0
+ST_W: uint32 = 0xF8C0
+LD_B: uint32 = 0xF890
+LD_SB: uint32 = 0xF990
+LD_H: uint32 = 0xF8B0
+LD_SH: uint32 = 0xF9B0
+ST_B: uint32 = 0xF880
+ST_H: uint32 = 0xF8A0
+
+
+def th_ldst(base_op: uint32, rt: uint32, rn: uint32, off: uint32):
+    th_e32(base_op | rn, (rt << 12) | (off & 0xFFF))
+
+
+# ADDW/SUBW rd, rn, #imm12
+def th_addw(rd: uint32, rn: uint32, imm: uint32):
+    i: uint32 = (imm >> 11) & 1
+    imm3: uint32 = (imm >> 8) & 7
+    th_e32(0xF200 | (i << 10) | rn, (imm3 << 12) | (rd << 8) | (imm & 0xFF))
+
+
+def th_subw(rd: uint32, rn: uint32, imm: uint32):
+    i: uint32 = (imm >> 11) & 1
+    imm3: uint32 = (imm >> 8) & 7
+    th_e32(0xF2A0 | (i << 10) | rn, (imm3 << 12) | (rd << 8) | (imm & 0xFF))
+
+
+# rd = rn + a 32-bit constant (rn may be sp); uses r12 when it does not fit
+def th_add_const(rd: uint32, rn: uint32, v: uint32):
+    if v < 4096:
+        if v != 0 or rd != rn:
+            th_addw(rd, rn, v)
+        return
+    th_mov32(R_IP, v)
+    th_dp(DP_ADD, 0, rd, rn, R_IP)
+
+
+def th_push_r4_lr():
+    th_e16(0xB510)
+
+
+def th_pop_r4_pc():
+    th_e16(0xBD10)
+
+
+def th_bx_lr():
+    th_e16(0x4770)
+
+
+def th_blx(rm: uint32):
+    th_e16(0x4780 | (rm << 3))
+
+
+def th_svc0():
+    th_e16(0xDF00)
+
+
+# ADD rd, pc (16-bit; rd a low register): rd += address of this insn + 4
+def th_add_pc(rd: uint32):
+    th_e16(0x4478 | rd)
+
+
+# B.W / BL / B<c>.W with a byte offset from the instruction's address + 4
+def th_enc_b(off: int32) -> uint32:
+    v: uint32 = cast[uint32](off)
+    s: uint32 = (v >> 24) & 1
+    i1: uint32 = (v >> 23) & 1
+    i2: uint32 = (v >> 22) & 1
+    j1: uint32 = (1 - (i1 ^ s)) & 1
+    j2: uint32 = (1 - (i2 ^ s)) & 1
+    imm10: uint32 = (v >> 12) & 0x3FF
+    imm11: uint32 = (v >> 1) & 0x7FF
+    return (s << 26) | (imm10 << 16) | (j1 << 13) | (j2 << 11) | imm11
+
+
+def th_patch_b(at: uint32, target: uint32, link: uint32):
+    off: int32 = cast[int32](target) - cast[int32](at + 4)
+    e: uint32 = th_enc_b(off)
+    h1: uint32 = 0xF000 | ((e >> 16) & 0x7FF)
+    h2: uint32 = 0x9000 | (e & 0x2FFF)
+    if link != 0:
+        h2 = 0xD000 | (e & 0x2FFF)
+    th_wr16(at, h1)
+    th_wr16(at + 2, h2)
+
+
+def th_patch_bcond(at: uint32, target: uint32, c: uint32):
+    off: int32 = cast[int32](target) - cast[int32](at + 4)
+    v: uint32 = cast[uint32](off)
+    s: uint32 = (v >> 20) & 1
+    j2: uint32 = (v >> 19) & 1
+    j1: uint32 = (v >> 18) & 1
+    imm6: uint32 = (v >> 12) & 0x3F
+    imm11: uint32 = (v >> 1) & 0x7FF
+    th_wr16(at, 0xF000 | (s << 10) | (c << 6) | imm6)
+    th_wr16(at + 2, 0x8000 | (j1 << 13) | (j2 << 11) | imm11)
+
+
+# Patch a MOVW/MOVT pair at `at` (followed by ADD rd, pc) so that rd holds
+# `target` (a code address): rd = target - (address of the ADD + 4).
+def th_patch_pcrel(at: uint32, target: uint32, plus: uint32):
+    rd: uint32 = (th_rd16(at + 2) >> 8) & 0xF
+    v: uint32 = target + plus - (at + 8 + 4)
+    lo: uint32 = v & 0xFFFF
+    hi: uint32 = v >> 16
+    i: uint32 = (lo >> 11) & 1
+    th_wr16(at, 0xF240 | (i << 10) | ((lo >> 12) & 0xF))
+    th_wr16(at + 2, (((lo >> 8) & 7) << 12) | (rd << 8) | (lo & 0xFF))
+    i = (hi >> 11) & 1
+    th_wr16(at + 4, 0xF2C0 | (i << 10) | ((hi >> 12) & 0xF))
+    th_wr16(at + 6, (((hi >> 8) & 7) << 12) | (rd << 8) | (hi & 0xFF))
+
+
+# ---- VFP --------------------------------------------------------------
+# d0 = r(lo), r(hi)
+def th_vmov_d_rr(d: uint32, rlo: uint32, rhi: uint32):
+    th_e32(0xEC40 | rhi, (rlo << 12) | 0x0B10 | d)
+
+
+def th_vmov_rr_d(rlo: uint32, rhi: uint32, d: uint32):
+    th_e32(0xEC50 | rhi, (rlo << 12) | 0x0B10 | d)
+
+
+def th_vmov_s_r(s: uint32, rt: uint32):
+    th_e32(0xEE00 | (s >> 1), (rt << 12) | 0x0A10 | ((s & 1) << 7))
+
+
+def th_vmov_r_s(rt: uint32, s: uint32):
+    th_e32(0xEE10 | (s >> 1), (rt << 12) | 0x0A10 | ((s & 1) << 7))
+
+
+# A three-register VFP op, all of one precision. d registers 0..15 or s
+# registers 0..31; op: 0 add, 1 sub, 2 mul, 3 div.
+def th_vop(op: uint32, dbl: uint32, rd: uint32, rn: uint32, rm: uint32):
+    vd: uint32 = rd
+    D: uint32 = 0
+    vn: uint32 = rn
+    N: uint32 = 0
+    vm: uint32 = rm
+    M: uint32 = 0
+    if dbl == 0:
+        vd = rd >> 1
+        D = rd & 1
+        vn = rn >> 1
+        N = rn & 1
+        vm = rm >> 1
+        M = rm & 1
+    h1: uint32 = 0xEE30
+    x: uint32 = 0
+    if op == 1:
+        x = 0x40
+    elif op == 2:
+        h1 = 0xEE20
+    elif op == 3:
+        h1 = 0xEE80
+    th_e32(h1 | (D << 6) | vn, (vd << 12) | 0x0A00 | (dbl << 8) | (N << 7) | x | (M << 5) | vm)
+
+
+# VCMP rd, rm then VMRS APSR_nzcv, FPSCR
+def th_vcmp(dbl: uint32, rd: uint32, rm: uint32):
+    vd: uint32 = rd
+    D: uint32 = 0
+    vm: uint32 = rm
+    M: uint32 = 0
+    if dbl == 0:
+        vd = rd >> 1
+        D = rd & 1
+        vm = rm >> 1
+        M = rm & 1
+    th_e32(0xEEB4 | (D << 6), (vd << 12) | 0x0A40 | (dbl << 8) | (M << 5) | vm)
+    th_e32(0xEEF1, 0xFA10)
+
+
+# VCVT between an integer in s-register `s` and a float in d0 / s0:
+#   to_float: d<dst> (dbl) or s<dst> = (signed ? s32 : u32) s<src>
+def th_vcvt_from_int(dbl: uint32, dst: uint32, src: uint32, signed_: uint32):
+    vd: uint32 = dst
+    D: uint32 = 0
+    if dbl == 0:
+        vd = dst >> 1
+        D = dst & 1
+    th_e32(0xEEB8 | (D << 6), (vd << 12) | 0x0A40 | (dbl << 8) | (signed_ << 7) | ((src & 1) << 5) | (src >> 1))
+
+
+#   to_int: s<dst> = (signed ? s32 : u32) of d<src> (dbl) or s<src>, toward zero
+def th_vcvt_to_int(dbl: uint32, dst: uint32, src: uint32, signed_: uint32):
+    vm: uint32 = src
+    M: uint32 = 0
+    if dbl == 0:
+        vm = src >> 1
+        M = src & 1
+    th_e32(0xEEBC | ((dst & 1) << 6) | signed_, ((dst >> 1) << 12) | 0x0A40 | (dbl << 8) | 0x80 | (M << 5) | vm)
+
+
+# d0 = (double) s0  /  s0 = (float) d0
+def th_vcvt_f64_f32(d: uint32, s: uint32):
+    th_e32(0xEEB7, (d << 12) | 0x0AC0 | ((s & 1) << 5) | (s >> 1))
+
+
+def th_vcvt_f32_f64(s: uint32, d: uint32):
+    th_e32(0xEEB7 | ((s & 1) << 6), ((s >> 1) << 12) | 0x0BC0 | d)
+
+
+# =======================================================================
+# Fixups
+# =======================================================================
+# calls and function addresses, resolved once every function is placed:
+#   kind 0: BL at `at` to the function named (off, len)
+#   kind 1: MOVW/MOVT/ADD-pc at `at` = the function's address | 1
+TH_CFX_MAX: uint32 = 32768
+th_cfx_at: Array[32768, uint32]
+th_cfx_off: Array[32768, uint32]
+th_cfx_len: Array[32768, uint32]
+th_cfx_kind: Array[32768, uint32]
+th_cfx_node: Array[32768, uint32]
+th_cfx_n: uint32 = 0
+
+# data addresses (MOVW/MOVT/ADD-pc at `at`), resolved when the image is laid out:
+#   kind 0: .data + val   1: .bss + val   2: heap start   3: heap end
+#   4: .data start (hmicro_data_lo)
+TH_DFX_MAX: uint32 = 32768
+th_dfx_at: Array[32768, uint32]
+th_dfx_kind: Array[32768, uint32]
+th_dfx_val: Array[32768, uint32]
+th_dfx_n: uint32 = 0
+
+# branches inside the current function: at, target block, condition (15 = B.W)
+TH_BFX_MAX: uint32 = 16384
+th_bfx_at: Array[16384, uint32]
+th_bfx_bid: Array[16384, uint32]
+th_bfx_cond: Array[16384, uint32]
+th_bfx_n: uint32 = 0
+
+
+def th_call_fixup(kind: uint32, off: uint32, len_: uint32, node: uint32):
+    if th_cfx_n >= TH_CFX_MAX:
+        th_fail("too many calls for the compiler's tables", node)
+        return
+    th_cfx_at[th_cfx_n] = th_len
+    th_cfx_off[th_cfx_n] = off
+    th_cfx_len[th_cfx_n] = len_
+    th_cfx_kind[th_cfx_n] = kind
+    th_cfx_node[th_cfx_n] = node
+    th_cfx_n = th_cfx_n + 1
+
+
+def th_data_fixup(kind: uint32, val: uint32):
+    if th_dfx_n >= TH_DFX_MAX:
+        th_fail("too many data references for the compiler's tables", 0)
+        return
+    th_dfx_at[th_dfx_n] = th_len
+    th_dfx_kind[th_dfx_n] = kind
+    th_dfx_val[th_dfx_n] = val
+    th_dfx_n = th_dfx_n + 1
+
+
+# rd = an address patched later (data or function): MOVW, MOVT, ADD rd, pc
+def th_pcrel_placeholder(rd: uint32):
+    th_movw(rd, 0)
+    th_movt(rd, 0)
+    th_add_pc(rd)
+
+
+def th_branch(bid: uint32, c: uint32):
+    if th_bfx_n >= TH_BFX_MAX:
+        th_fail("a function too large for the compiler's branch table", 0)
+        return
+    th_bfx_at[th_bfx_n] = th_len
+    th_bfx_bid[th_bfx_n] = bid
+    th_bfx_cond[th_bfx_n] = c
+    th_bfx_n = th_bfx_n + 1
+    th_e32(0xF000, 0x9000)
+
+
+# =======================================================================
+# Functions: names -> code offsets
+# =======================================================================
+TH_FN_MAX: uint32 = 8192          # also the size of th_wl, th_ce_lo/hi
+th_fn_node: Array[8192, uint32]   # ND_FUNCTION node (0: a builtin routine)
+th_fn_off: Array[8192, uint32]    # code offset, 0xFFFFFFFF until emitted
+th_fn_noff: Array[8192, uint32]   # name in strbuf (or a builtin's index)
+th_fn_nlen: Array[8192, uint32]
+th_fn_live: Array[8192, uint32]   # reached from the entry point
+th_fn_hnext: Array[8192, uint32]
+th_fn_n: uint32 = 0
+TH_HT: uint32 = 4096
+th_fn_ht: Array[4096, uint32]     # name hash -> 1 + first function index
+
+# call graph from pass A: function i calls the names th_ce_*[th_ce_lo[i] ..)
+TH_CE_MAX: uint32 = 32768
+th_ce_off: Array[32768, uint32]
+th_ce_len: Array[32768, uint32]
+th_ce_lo: Array[8192, uint32]
+th_ce_hi: Array[8192, uint32]
+th_ce_n: uint32 = 0
+th_wl: Array[8192, uint32]
+
+
+def th_hash(off: uint32, len_: uint32) -> uint32:
+    h: uint32 = 5381
+    i: uint32 = 0
+    while i < len_:
+        h = (h * 33) ^ cast[uint32](strbuf[off + i])
+        i = i + 1
+    return h & (TH_HT - 1)
+
+
+def th_name_eq(o1: uint32, l1: uint32, o2: uint32, l2: uint32) -> uint32:
+    if l1 != l2:
+        return 0
+    i: uint32 = 0
+    while i < l1:
+        if strbuf[o1 + i] != strbuf[o2 + i]:
+            return 0
+        i = i + 1
+    return 1
+
+
+def th_name_is(off: uint32, len_: uint32, s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while i < len_:
+        if s[i] == 0 or strbuf[off + i] != s[i]:
+            return 0
+        i = i + 1
+    if s[len_] != 0:
+        return 0
+    return 1
+
+
+# 1 + index of the function named (off, len), 0 if none
+def th_fn_find(off: uint32, len_: uint32) -> uint32:
+    k: uint32 = th_fn_ht[th_hash(off, len_)]
+    while k != 0:
+        if th_name_eq(th_fn_noff[k - 1], th_fn_nlen[k - 1], off, len_) != 0:
+            return k
+        k = th_fn_hnext[k - 1]
+    return 0
+
+
+def th_fn_add(node: uint32, off: uint32, len_: uint32) -> uint32:
+    if th_fn_n >= TH_FN_MAX:
+        th_fail("too many functions for the compiler's tables", node)
+        return 0
+    i: uint32 = th_fn_n
+    th_fn_node[i] = node
+    th_fn_off[i] = 0xFFFFFFFF
+    th_fn_noff[i] = off
+    th_fn_nlen[i] = len_
+    th_fn_live[i] = 0
+    h: uint32 = th_hash(off, len_)
+    th_fn_hnext[i] = th_fn_ht[h]
+    th_fn_ht[h] = i + 1
+    th_fn_n = th_fn_n + 1
+    return i + 1
+
+
+# =======================================================================
+# Builtin routines (machine code; th_emit_builtin)
+# =======================================================================
+TH_BI_NONE: uint32 = 0
+TH_BI_SYSCALL: uint32 = 1         # hmicro_syscall(nr, a0..a5) -> int64
+TH_BI_HEAP_LO: uint32 = 2         # hmicro_heap_lo() -> uint64
+TH_BI_HEAP_HI: uint32 = 3         # hmicro_heap_hi() -> uint64
+TH_BI_STACK: uint32 = 4           # hmicro_stack_size() -> uint64
+TH_BI_DATA_LO: uint32 = 5         # hmicro_data_lo() -> uint64
+TH_BI_AADD: uint32 = 6            # hmicro_aadd(addr, delta) -> int64
+TH_BI_CAS: uint32 = 7             # hmicro_cas(addr, old, new) -> uint64
+TH_BI_LX_WRITE: uint32 = 8        # (Linux format) sys_write(fd, buf, n)
+TH_BI_LX_EXIT: uint32 = 9         # (Linux format) sys_exit(code)
+TH_BI_LX_READ: uint32 = 10        # (Linux format) sys_read(fd, buf, n)
+TH_BI_LX_OPEN: uint32 = 11        # (Linux format) sys_open(path) read-only
+TH_BI_LX_CLOSE: uint32 = 12       # (Linux format) sys_close(fd)
+TH_BI_LX_OPENW: uint32 = 13       # (Linux format) sys_open_write(path)
+TH_BI_START: uint32 = 14          # the entry point (both formats)
+
+
+def th_builtin_for(off: uint32, len_: uint32) -> uint32:
+    if th_format == TH_FMT_HMX:
+        if th_name_is(off, len_, "hmicro_syscall") != 0:
+            return TH_BI_SYSCALL
+        if th_name_is(off, len_, "hmicro_heap_lo") != 0:
+            return TH_BI_HEAP_LO
+        if th_name_is(off, len_, "hmicro_heap_hi") != 0:
+            return TH_BI_HEAP_HI
+        if th_name_is(off, len_, "hmicro_stack_size") != 0:
+            return TH_BI_STACK
+        if th_name_is(off, len_, "hmicro_data_lo") != 0:
+            return TH_BI_DATA_LO
+        if th_name_is(off, len_, "hmicro_aadd") != 0:
+            return TH_BI_AADD
+        if th_name_is(off, len_, "hmicro_cas") != 0:
+            return TH_BI_CAS
+        return TH_BI_NONE
+    if th_name_is(off, len_, "sys_write") != 0:
+        return TH_BI_LX_WRITE
+    if th_name_is(off, len_, "sys_exit") != 0:
+        return TH_BI_LX_EXIT
+    if th_name_is(off, len_, "sys_read") != 0:
+        return TH_BI_LX_READ
+    if th_name_is(off, len_, "sys_open") != 0:
+        return TH_BI_LX_OPEN
+    if th_name_is(off, len_, "sys_open_write") != 0:
+        return TH_BI_LX_OPENW
+    if th_name_is(off, len_, "sys_close") != 0:
+        return TH_BI_LX_CLOSE
+    return TH_BI_NONE
+
+
+# r0 = 32-bit word of argument slot k (at entry: [sp + 8k])
+def th_bi_arg(r: uint32, k: uint32):
+    th_ldst(LD_W, r, R_SP, 8 * k)
+
+
+# A Linux system call with up to three word arguments (Linux format)
+def th_bi_linux(nr: uint32, nargs: uint32):
+    th_e16(0xB480)                    # push {r7}
+    k: uint32 = 0
+    while k < nargs:
+        th_ldst(LD_W, k, R_SP, 4 + 8 * k)
+        k = k + 1
+    th_movw(7, nr)
+    th_svc0()
+    th_e16(0xBC80)                    # pop {r7}
+    th_shi(SH_ASR, 1, 0, 31)
+    th_bx_lr()
+
+
+def th_emit_builtin(bi: uint32):
+    if bi == TH_BI_SYSCALL:
+        # nr and a0 in r0, r2:r3; a1..a5 where the kernel reads them: the
+        # 8-byte slots just above the exception frame (crt.S).  Our caller put
+        # them at [sp+16..]; step over nr and a0 for the svc.
+        th_ldst(LD_W, 0, R_SP, 0)
+        th_ldst(LD_W, 1, R_SP, 4)
+        th_ldst(LD_W, 2, R_SP, 8)
+        th_ldst(LD_W, 3, R_SP, 12)
+        th_addw(R_SP, R_SP, 16)
+        th_svc0()
+        th_subw(R_SP, R_SP, 16)
+        th_bx_lr()
+        return
+    if bi == TH_BI_HEAP_LO or bi == TH_BI_HEAP_HI or bi == TH_BI_DATA_LO:
+        k: uint32 = 2
+        if bi == TH_BI_HEAP_HI:
+            k = 3
+        elif bi == TH_BI_DATA_LO:
+            k = 4
+        th_data_fixup(k, 0)
+        th_pcrel_placeholder(0)
+        th_movw(1, 0)
+        th_bx_lr()
+        return
+    if bi == TH_BI_STACK:
+        th_mov32(0, th_stack_size)
+        th_movw(1, 0)
+        th_bx_lr()
+        return
+    if bi == TH_BI_AADD:
+        th_bi_arg(0, 0)
+        th_bi_arg(2, 1)
+        loop: uint32 = th_len
+        th_e32(0xE850, 0x1F00)        # ldrex r1, [r0]
+        th_dp(DP_ADD, 0, 1, 1, 2)
+        th_e32(0xE840, 0x1C00)        # strex r12, r1, [r0]
+        th_cmpi(R_IP, 0)
+        at: uint32 = th_len
+        th_e32(0xF000, 0x8000)
+        th_patch_bcond(at, loop, C_NE)
+        th_mov(0, 1)
+        th_shi(SH_ASR, 1, 0, 31)
+        th_bx_lr()
+        return
+    if bi == TH_BI_CAS:
+        th_bi_arg(0, 0)
+        th_bi_arg(2, 1)
+        th_bi_arg(3, 2)
+        loop2: uint32 = th_len
+        th_e32(0xE850, 0x1F00)        # ldrex r1, [r0]
+        th_cmp(1, 2)
+        at2: uint32 = th_len
+        th_e32(0xF000, 0x8000)        # bne fail
+        th_e32(0xE840, 0x3C00)        # strex r12, r3, [r0]
+        th_cmpi(R_IP, 0)
+        at3: uint32 = th_len
+        th_e32(0xF000, 0x8000)
+        th_patch_bcond(at3, loop2, C_NE)
+        th_movw(0, 1)
+        th_movw(1, 0)
+        th_bx_lr()
+        th_patch_bcond(at2, th_len, C_NE)
+        th_e32(0xF3BF, 0x8F2F)        # clrex
+        th_movw(0, 0)
+        th_movw(1, 0)
+        th_bx_lr()
+        return
+    if bi == TH_BI_LX_WRITE:
+        th_bi_linux(4, 3)
+        return
+    if bi == TH_BI_LX_READ:
+        th_bi_linux(3, 3)
+        return
+    if bi == TH_BI_LX_EXIT:
+        th_bi_linux(248, 1)
+        return
+    if bi == TH_BI_LX_OPEN:
+        # open(path, O_RDONLY)
+        th_e16(0xB480)
+        th_ldst(LD_W, 0, R_SP, 4)
+        th_movw(1, 0)
+        th_movw(2, 0)
+        th_movw(7, 5)
+        th_svc0()
+        th_e16(0xBC80)
+        th_shi(SH_ASR, 1, 0, 31)
+        th_bx_lr()
+        return
+    if bi == TH_BI_LX_OPENW:
+        # open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644)
+        th_e16(0xB480)
+        th_ldst(LD_W, 0, R_SP, 4)
+        th_movw(1, 0x241)
+        th_movw(2, 0x1A4)
+        th_movw(7, 5)
+        th_svc0()
+        th_e16(0xBC80)
+        th_shi(SH_ASR, 1, 0, 31)
+        th_bx_lr()
+        return
+    if bi == TH_BI_LX_CLOSE:
+        th_bi_linux(6, 1)
+        return
+
+
+# =======================================================================
+# Per-function state
+# =======================================================================
+TH_NONE: uint32 = 0xFFFFFFFF
+TH_VAL_MAX: uint32 = 65536        # = SSA_VAL_MAX (ssa.ad)
+TH_BB_MAX: uint32 = 1024          # = SSA_BB_MAX
+th_slot: Array[65536, uint32]     # frame offset of value v's slot, TH_NONE: none
+th_uses: Array[65536, uint32]     # number of uses of v
+th_kind: Array[65536, uint32]     # what is known of v: 0 nothing, 1 high word 0, 2 high word = sign of low
+th_start: Array[65536, uint32]    # live interval [start, end] (linear positions)
+th_end: Array[65536, uint32]
+th_vnext: Array[65536, uint32]    # values starting at the same position (linear scan)
+th_pos_head: Array[65536, uint32]
+th_alloca: Array[65536, uint32]   # frame offset of an SVO_ALLOCA's memory
+th_blk_off: Array[1024, uint32]   # code offset of each block
+th_bstart: Array[1024, uint32]    # first linear position of each block
+th_bend: Array[1024, uint32]      # last
+th_bmark: Array[1024, uint32]     # liveness walk: last value that marked the block
+th_bwl: Array[1024, uint32]       # liveness walk: block worklist
+th_free: Array[65536, uint32]     # free slot offsets (linear scan)
+th_active: Array[65536, uint32]   # values holding a slot (linear scan)
+th_nactive: uint32 = 0
+th_nfree: uint32 = 0
+th_maxpos: uint32 = 0
+
+th_out_area: uint32 = 0           # bytes of outgoing arguments at [sp]
+th_tmp_base: uint32 = 0           # phi temporaries
+th_slot_base: uint32 = 0
+th_frame: uint32 = 0              # bytes below the saved {r4, lr}
+th_nslots: uint32 = 0
+th_cur_fn: uint32 = 0
+
+
+def th_op_defines(op: uint32) -> uint32:
+    if op == SVO_STORE or op == SVO_BR or op == SVO_CONDBR or op == SVO_RET:
+        return 0
+    return 1
+
+
+# A value made again at each use rather than kept in a slot
+def th_is_remat(v: uint32) -> uint32:
+    op: uint32 = sv_op[v]
+    if op == SVO_CONST or op == SVO_FCONST or op == SVO_UNDEF or op == SVO_PARAM:
+        return 1
+    if op == SVO_ALLOCA or op == SVO_GLOBALADDR or op == SVO_FUNCADDR:
+        return 1
+    return 0
+
+
+# The operands of v, through th_opnd[0 .. th_nopnd)
+th_opnd: Array[64, uint32]
+th_nopnd: uint32 = 0
+
+
+def th_operands(v: uint32):
+    th_nopnd = 0
+    op: uint32 = sv_op[v]
+    if op == SVO_PHI:
+        return
+    if op == SVO_CALL or op == SVO_SYSCALL:
+        node: uint32 = sv_arg_head[v]
+        while node != 0:
+            if th_nopnd < 63:
+                th_opnd[th_nopnd] = arg_val[node]
+                th_nopnd = th_nopnd + 1
+            node = arg_next[node]
+        if op == SVO_CALL and sv_b[v] != 0:
+            th_opnd[th_nopnd] = sv_b[v]
+            th_nopnd = th_nopnd + 1
+        return
+    if op == SVO_BINOP or op == SVO_ICMP or op == SVO_FCMP or op == SVO_STORE:
+        th_opnd[0] = sv_a[v]
+        th_opnd[1] = sv_b[v]
+        th_nopnd = 2
+        return
+    if op == SVO_NEG or op == SVO_NOT or op == SVO_BITNOT or op == SVO_LOAD or op == SVO_TRUNC:
+        th_opnd[0] = sv_a[v]
+        th_nopnd = 1
+        return
+    if op == SVO_ZEXT or op == SVO_SEXT or op == SVO_I2F or op == SVO_F2I or op == SVO_FPEXT or op == SVO_FPTRUNC or op == SVO_FNEG or op == SVO_BITCAST:
+        th_opnd[0] = sv_a[v]
+        th_nopnd = 1
+        return
+    if op == SVO_CONDBR:
+        th_opnd[0] = sv_a[v]
+        th_nopnd = 1
+        return
+    if op == SVO_RET:
+        if sv_a[v] != 0:
+            th_opnd[0] = sv_a[v]
+            th_nopnd = 1
+        return
+
+
+def th_extend(v: uint32, upto: uint32):
+    if v != 0 and th_end[v] < upto:
+        th_end[v] = upto
+
+
+# Mark value v live into block b and, walking predecessors, every block on a
+# path back to v's definition.
+def th_live_in(v: uint32, b: uint32):
+    db: uint32 = sv_block[v]
+    if b == db:
+        return
+    n: uint32 = 0
+    if th_bmark[b] != v:
+        th_bmark[b] = v
+        th_bwl[n] = b
+        n = n + 1
+    while n > 0:
+        n = n - 1
+        x: uint32 = th_bwl[n]
+        if th_start[v] > th_bstart[x]:
+            th_start[v] = th_bstart[x]
+        th_extend(v, th_bend[x])
+        pl: uint32 = sb_pred_head[x]
+        while pl != 0:
+            p: uint32 = pl_bid[pl]
+            # live out of p
+            th_extend(v, th_bend[p])
+            if p != db and th_bmark[p] != v:
+                th_bmark[p] = v
+                th_bwl[n] = p
+                n = n + 1
+            pl = pl_next[pl]
+
+
+# Liveness, intervals, slots.  Values are numbered in RPO block order.
+def th_allocate():
+    # positions
+    pos: uint32 = 1
+    i: uint32 = 0
+    while i < sb_rpo_n:
+        bid: uint32 = sb_rpo[i]
+        th_bstart[bid] = pos
+        th_bmark[bid] = 0
+        v: uint32 = sb_first_val[bid]
+        while v != 0:
+            th_start[v] = pos
+            th_end[v] = pos
+            pos = pos + 1
+            v = sv_next[v]
+        th_bend[bid] = pos - 1
+        if th_bend[bid] < th_bstart[bid]:
+            th_bend[bid] = th_bstart[bid]
+        i = i + 1
+    th_maxpos = pos
+    # uses: extend each operand's interval to the use; across blocks, walk.
+    i = 0
+    while i < sb_rpo_n:
+        bid2: uint32 = sb_rpo[i]
+        w: uint32 = sb_first_val[bid2]
+        while w != 0:
+            if sv_op[w] == SVO_PHI:
+                # an incoming value is used at the end of its predecessor, and
+                # the phi's own slot is written there
+                node: uint32 = sv_arg_head[w]
+                while node != 0:
+                    u: uint32 = arg_val[node]
+                    pb: uint32 = arg_pred[node]
+                    if u != 0 and th_is_remat(u) == 0:
+                        th_extend(u, th_bend[pb])
+                        th_live_in(u, pb)
+                        # live out of pb: covered by th_extend
+                    th_extend(w, th_bend[pb])
+                    if th_start[w] > th_bend[pb]:
+                        th_start[w] = th_bend[pb]
+                    node = arg_next[node]
+            else:
+                th_operands(w)
+                k: uint32 = 0
+                while k < th_nopnd:
+                    u2: uint32 = th_opnd[k]
+                    if u2 != 0 and th_is_remat(u2) == 0:
+                        th_extend(u2, th_start[w])
+                        th_live_in(u2, bid2)
+                    k = k + 1
+            w = sv_next[w]
+        i = i + 1
+    # linear scan over 8-byte slots
+    p: uint32 = 0
+    while p <= th_maxpos:
+        th_pos_head[p] = 0
+        p = p + 1
+    v2: uint32 = sv_count
+    while v2 > 1:
+        v2 = v2 - 1
+        th_slot[v2] = TH_NONE
+        if th_op_defines(sv_op[v2]) != 0 and th_is_remat(v2) == 0 and sv_block[v2] != 0:
+            if th_uses[v2] != 0 or sv_op[v2] == SVO_PHI:
+                th_vnext[v2] = th_pos_head[th_start[v2]]
+                th_pos_head[th_start[v2]] = v2
+    th_nfree = 0
+    th_nactive = 0
+    th_nslots = 0
+    p = 1
+    while p < th_maxpos:
+        v3: uint32 = th_pos_head[p]
+        while v3 != 0:
+            # expire
+            a: uint32 = 0
+            while a < th_nactive:
+                o: uint32 = th_active[a]
+                if th_end[o] < p:
+                    th_free[th_nfree] = th_slot[o]
+                    th_nfree = th_nfree + 1
+                    th_nactive = th_nactive - 1
+                    th_active[a] = th_active[th_nactive]
+                else:
+                    a = a + 1
+            if th_nfree > 0:
+                th_nfree = th_nfree - 1
+                th_slot[v3] = th_free[th_nfree]
+            else:
+                th_slot[v3] = th_nslots * 8
+                th_nslots = th_nslots + 1
+            th_active[th_nactive] = v3
+            th_nactive = th_nactive + 1
+            v3 = th_vnext[v3]
+        p = p + 1
+
+
+# =======================================================================
+# Operands into registers
+# =======================================================================
+def th_frame_ld(rt: uint32, off: uint32):
+    if off < 4096:
+        th_ldst(LD_W, rt, R_SP, off)
+        return
+    th_add_const(R_IP, R_SP, off)
+    th_ldst(LD_W, rt, R_IP, 0)
+
+
+def th_frame_st(rt: uint32, off: uint32):
+    if off < 4096:
+        th_ldst(ST_W, rt, R_SP, off)
+        return
+    th_add_const(R_IP, R_SP, off)
+    th_ldst(ST_W, rt, R_IP, 0)
+
+
+def th_param_off(idx: uint32) -> uint32:
+    return th_frame + 8 + 8 * idx
+
+
+# float32 bits of a float64 bit pattern (the IR keeps float constants as doubles)
+def th_f64_to_f32_bits(bits: uint64) -> uint32:
+    b: uint64 = bits
+    pd: Ptr[float64] = cast[Ptr[float64]](&b)
+    f: float32 = cast[float32](pd[0])
+    o: uint32 = 0
+    pf: Ptr[float32] = cast[Ptr[float32]](&o)
+    pf[0] = f
+    return o
+
+
+# r(lo), r(hi) = value v (rhi 16: only the low word is wanted)
+def th_ld(v: uint32, rlo: uint32, rhi: uint32):
+    if v == 0:
+        th_movw(rlo, 0)
+        if rhi < 16:
+            th_movw(rhi, 0)
+        return
+    op: uint32 = sv_op[v]
+    if op == SVO_CONST or op == SVO_FCONST:
+        bits: uint64 = sv_imm[v]
+        if op == SVO_FCONST and sv_type[v] == SVT_F32:
+            bits = cast[uint64](th_f64_to_f32_bits(bits))
+        th_mov32(rlo, cast[uint32](bits & 0xFFFFFFFF))
+        if rhi < 16:
+            th_mov32(rhi, cast[uint32](bits >> 32))
+        return
+    if op == SVO_UNDEF:
+        th_movw(rlo, 0)
+        if rhi < 16:
+            th_movw(rhi, 0)
+        return
+    if op == SVO_PARAM:
+        po: uint32 = th_param_off(sv_aux[v])
+        th_frame_ld(rlo, po)
+        if rhi < 16:
+            th_frame_ld(rhi, po + 4)
+        return
+    if op == SVO_ALLOCA:
+        th_add_const(rlo, R_SP, th_alloca[v])
+        if rhi < 16:
+            th_movw(rhi, 0)
+        return
+    if op == SVO_GLOBALADDR:
+        k: uint32 = 0
+        if sv_c[v] != 0:
+            k = 1
+        th_data_fixup(k, cast[uint32](sv_imm[v]))
+        th_pcrel_placeholder(rlo)
+        if rhi < 16:
+            th_movw(rhi, 0)
+        return
+    if op == SVO_FUNCADDR:
+        fan: uint32 = sv_ast[v]
+        th_call_fixup(1, nd_name_off[fan], nd_name_len[fan], fan)
+        th_pcrel_placeholder(rlo)
+        if rhi < 16:
+            th_movw(rhi, 0)
+        return
+    so: uint32 = th_slot[v]
+    if so == TH_NONE:
+        th_fail("internal: a value without a slot", sv_ast[v])
+        return
+    th_frame_ld(rlo, so)
+    if rhi < 16:
+        th_frame_ld(rhi, so + 4)
+
+
+def th_st(v: uint32, rlo: uint32, rhi: uint32):
+    so: uint32 = th_slot[v]
+    if so == TH_NONE:
+        return                        # no use
+    th_frame_st(rlo, so)
+    th_frame_st(rhi, so + 4)
+
+
+# r0 = 0/1 from condition c (flags), r1 = 0
+def th_setcc(c: uint32):
+    th_movw(0, 0)
+    th_it(c)
+    th_movs8(0, 1)
+    th_movw(1, 0)
+
+
+def th_is_float(v: uint32) -> uint32:
+    if v == 0:
+        return 0
+    if sv_type[v] == SVT_F32 or sv_type[v] == SVT_F64:
+        return 1
+    return 0
+
+
+def th_need_fp64(v: uint32):
+    if th_fp64 == 0:
+        if sv_ast[v] == 0:
+            th_fail_name("float64 arithmetic needs a double-precision FPU (this board's has single precision only); in", th_cur_fn, nd_name_off[th_cur_fn], nd_name_len[th_cur_fn])
+            return
+        th_fail("float64 arithmetic needs a double-precision FPU (this board's has single precision only)", sv_ast[v])
+
+
+# Facts about v's high word that the code may use (th_kind)
+def th_kind_of(v: uint32) -> uint32:
+    if v == 0:
+        return 1
+    op: uint32 = sv_op[v]
+    if op == SVO_CONST:
+        x: uint64 = sv_imm[v]
+        if (x >> 32) == 0:
+            if (x & 0x80000000) == 0:
+                return 3              # both
+            return 1
+        if (x >> 31) == 0x1FFFFFFFF:
+            return 2
+        return 0
+    return th_kind[v]
+
+
+# what is known of v's high word, computed once per value in RPO order
+def th_compute_kind(v: uint32) -> uint32:
+    op: uint32 = sv_op[v]
+    if op == SVO_ICMP or op == SVO_FCMP or op == SVO_NOT or op == SVO_ZEXT:
+        return 3
+    if op == SVO_TRUNC or (op == SVO_LOAD and th_is_float(v) == 0 and sv_aux[v] < 8):
+        w: uint32 = sv_aux[v]
+        if sv_c[v] != 0:
+            if w < 4:
+                return 2
+            return 2
+        if w < 4:
+            return 3
+        return 1
+    if op == SVO_F2I and sv_aux[v] < 8:
+        if sv_c[v] != 0:
+            return 2
+        return 1
+    if op == SVO_ALLOCA or op == SVO_GLOBALADDR or op == SVO_FUNCADDR:
+        return 1
+    if op == SVO_BINOP and th_is_float(v) == 0:
+        ka: uint32 = th_kind_of(sv_a[v])
+        kb: uint32 = th_kind_of(sv_b[v])
+        aux: uint32 = sv_aux[v]
+        if aux == BINOP_BIT_AND and ((ka & 1) != 0 or (kb & 1) != 0):
+            return 1
+        if (aux == BINOP_BIT_OR or aux == BINOP_BIT_XOR) and (ka & 1) != 0 and (kb & 1) != 0:
+            return 1
+    if op == SVO_PHI:
+        k: uint32 = 3
+        node: uint32 = sv_arg_head[v]
+        while node != 0:
+            u: uint32 = arg_val[node]
+            if u != 0 and sv_op[u] != SVO_CONST and (sv_block[u] == 0 or th_kind_done[u] == 0):
+                return 0
+            k = k & th_kind_of(u)
+            node = arg_next[node]
+        return k
+    return 0
+
+
+th_kind_done: Array[65536, uint32]   # th_kind[v] is computed
+
+
+# =======================================================================
+# Values
+# =======================================================================
+def th_emit_value(v: uint32):
+    op: uint32 = sv_op[v]
+    if th_is_remat(v) != 0 or op == SVO_PHI:
+        return
+    if op == SVO_BINOP:
+        if th_is_float(v) != 0:
+            th_emit_fbinop(v)
+            return
+        th_emit_ibinop(v)
+        return
+    if op == SVO_ICMP:
+        th_ld(sv_a[v], 0, 1)
+        th_ld(sv_b[v], 2, 3)
+        cc: uint32 = sv_c[v]
+        if cc == 0x94 or cc == 0x95:
+            th_cmp(0, 2)
+            th_it(C_EQ)
+            th_e16(0x4299)            # cmp r1, r3
+            if cc == 0x94:
+                th_setcc(C_EQ)
+            else:
+                th_setcc(C_NE)
+        else:
+            swap: uint32 = 0
+            c: uint32 = C_LT
+            if cc == 0x9C:
+                c = C_LT
+            elif cc == 0x9D:
+                c = C_GE
+            elif cc == 0x9F:
+                c = C_LT
+                swap = 1
+            elif cc == 0x9E:
+                c = C_GE
+                swap = 1
+            elif cc == 0x92:
+                c = C_LO
+            elif cc == 0x93:
+                c = C_HS
+            elif cc == 0x97:
+                c = C_LO
+                swap = 1
+            elif cc == 0x96:
+                c = C_HS
+                swap = 1
+            if swap == 0:
+                th_cmp(0, 2)
+                th_dp(DP_SBC, 1, R_IP, 1, 3)
+            else:
+                th_cmp(2, 0)
+                th_dp(DP_SBC, 1, R_IP, 3, 1)
+            th_setcc(c)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_FCMP:
+        a: uint32 = sv_a[v]
+        th_ld(a, 0, 1)
+        th_ld(sv_b[v], 2, 3)
+        dbl: uint32 = 0
+        if sv_type[a] == SVT_F64:
+            dbl = 1
+        if dbl != 0:
+            th_need_fp64(v)
+            th_vmov_d_rr(0, 0, 1)
+            th_vmov_d_rr(1, 2, 3)
+            th_vcmp(1, 0, 1)
+        else:
+            th_vmov_s_r(0, 0)
+            th_vmov_s_r(1, 2)
+            th_vcmp(0, 0, 1)
+        fp: uint32 = sv_aux[v]
+        fc: uint32 = C_NE
+        if fp == BINOP_EQ:
+            fc = C_EQ
+        elif fp == BINOP_NEQ:
+            fc = C_NE
+        elif fp == BINOP_LT:
+            fc = C_MI
+        elif fp == BINOP_LTE:
+            fc = C_LS
+        elif fp == BINOP_GT:
+            fc = C_GT
+        elif fp == BINOP_GTE:
+            fc = C_GE
+        th_setcc(fc)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_NEG:
+        th_ld(sv_a[v], 0, 1)
+        th_dpi(DP_RSB, 1, 0, 0, 0)
+        th_movw(R_IP, 0)
+        th_dp(DP_SBC, 0, 1, R_IP, 1)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_BITNOT:
+        th_ld(sv_a[v], 0, 1)
+        th_mvn(0, 0)
+        th_mvn(1, 1)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_NOT:
+        th_ld(sv_a[v], 0, 1)
+        th_dp(DP_ORR, 1, R_IP, 0, 1)
+        th_setcc(C_EQ)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_ZEXT or op == SVO_BITCAST:
+        th_ld(sv_a[v], 0, 1)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_TRUNC:
+        w: uint32 = sv_aux[v]
+        th_ld(sv_a[v], 0, 16)
+        if w < 4:
+            th_ext(w, sv_c[v], 0, 0)
+        if w < 8:
+            if sv_c[v] != 0:
+                th_shi(SH_ASR, 1, 0, 31)
+            else:
+                th_movw(1, 0)
+        else:
+            th_ld(sv_a[v], 0, 1)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_LOAD:
+        th_ld(sv_a[v], 2, 16)
+        if th_is_float(v) != 0:
+            th_ldst(LD_W, 0, 2, 0)
+            if sv_type[v] == SVT_F64:
+                th_ldst(LD_W, 1, 2, 4)
+            else:
+                th_movw(1, 0)
+            th_st(v, 0, 1)
+            return
+        lw: uint32 = sv_aux[v]
+        sg: uint32 = sv_c[v]
+        if lw == 8:
+            th_ldst(LD_W, 0, 2, 0)
+            th_ldst(LD_W, 1, 2, 4)
+        else:
+            if lw == 1:
+                if sg != 0:
+                    th_ldst(LD_SB, 0, 2, 0)
+                else:
+                    th_ldst(LD_B, 0, 2, 0)
+            elif lw == 2:
+                if sg != 0:
+                    th_ldst(LD_SH, 0, 2, 0)
+                else:
+                    th_ldst(LD_H, 0, 2, 0)
+            else:
+                th_ldst(LD_W, 0, 2, 0)
+            if sg != 0:
+                th_shi(SH_ASR, 1, 0, 31)
+            else:
+                th_movw(1, 0)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_STORE:
+        th_ld(sv_a[v], 2, 16)
+        b: uint32 = sv_b[v]
+        sw: uint32 = sv_aux[v]
+        if th_is_float(b) != 0:
+            sw = 4
+            if sv_type[b] == SVT_F64:
+                sw = 8
+        if sw == 8:
+            th_ld(b, 0, 1)
+            th_ldst(ST_W, 0, 2, 0)
+            th_ldst(ST_W, 1, 2, 4)
+        else:
+            th_ld(b, 0, 16)
+            if sw == 1:
+                th_ldst(ST_B, 0, 2, 0)
+            elif sw == 2:
+                th_ldst(ST_H, 0, 2, 0)
+            else:
+                th_ldst(ST_W, 0, 2, 0)
+        return
+    if op == SVO_CALL:
+        th_emit_call(v)
+        return
+    if op == SVO_I2F:
+        th_emit_i2f(v)
+        return
+    if op == SVO_F2I:
+        th_emit_f2i(v)
+        return
+    if op == SVO_FPEXT:
+        th_need_fp64(v)
+        th_ld(sv_a[v], 0, 16)
+        th_vmov_s_r(0, 0)
+        th_vcvt_f64_f32(0, 0)
+        th_vmov_rr_d(0, 1, 0)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_FPTRUNC:
+        th_need_fp64(v)
+        th_ld(sv_a[v], 0, 1)
+        th_vmov_d_rr(0, 0, 1)
+        th_vcvt_f32_f64(0, 0)
+        th_vmov_r_s(0, 0)
+        th_movw(1, 0)
+        th_st(v, 0, 1)
+        return
+    if op == SVO_FNEG:
+        th_ld(sv_a[v], 0, 1)
+        if sv_type[v] == SVT_F64:
+            th_e32(0xF081, 0x4100)    # eor r1, r1, #0x80000000
+        else:
+            th_e32(0xF080, 0x4000)    # eor r0, r0, #0x80000000
+        th_st(v, 0, 1)
+        return
+    if op == SVO_INLINEASM:
+        th_emit_asm(v)
+        return
+    if op == SVO_SYSCALL:
+        th_fail("__syscallN is a Linux system call; on Hamnix Micro use the sys_* functions", sv_ast[v])
+        return
+    if op == SVO_PERCPU or op == SVO_GEP:
+        th_fail("internal: an SSA operation this back end does not know", sv_ast[v])
+        return
+
+
+# a 64-bit shift of r0:r1 by r2 (low word), r3/r12 scratch
+def th_shift64(aux: uint32, signed_: uint32):
+    if aux == BINOP_SHL:
+        th_shr(SH_LSL, 1, 1, 2)
+        th_dpi(DP_RSB, 0, 3, 2, 32)
+        th_shr(SH_LSR, R_IP, 0, 3)
+        th_dp(DP_ORR, 0, 1, 1, R_IP)
+        th_dpi(DP_SUB, 0, 3, 2, 32)
+        th_shr(SH_LSL, R_IP, 0, 3)
+        th_dp(DP_ORR, 0, 1, 1, R_IP)
+        th_shr(SH_LSL, 0, 0, 2)
+        return
+    th_shr(SH_LSR, 0, 0, 2)
+    th_dpi(DP_RSB, 0, 3, 2, 32)
+    th_shr(SH_LSL, R_IP, 1, 3)
+    th_dp(DP_ORR, 0, 0, 0, R_IP)
+    if signed_ == 0:
+        th_dpi(DP_SUB, 0, 3, 2, 32)
+        th_shr(SH_LSR, R_IP, 1, 3)
+        th_dp(DP_ORR, 0, 0, 0, R_IP)
+        th_shr(SH_LSR, 1, 1, 2)
+        return
+    th_dpi(DP_SUB, 1, 3, 2, 32)
+    th_it(C_GE)
+    th_shr(SH_ASR, 0, 1, 3)
+    th_shr(SH_ASR, 1, 1, 2)
+
+
+# a 64-bit shift by a constant 1..63
+def th_shift64_const(aux: uint32, signed_: uint32, n: uint32):
+    if aux == BINOP_SHL:
+        if n >= 32:
+            if n > 32:
+                th_shi(SH_LSL, 1, 0, n - 32)
+            else:
+                th_mov(1, 0)
+            th_movw(0, 0)
+            return
+        th_shi(SH_LSL, 1, 1, n)
+        th_dp_sh(DP_ORR, 0, 1, 1, 0, SH_LSR, 32 - n)
+        th_shi(SH_LSL, 0, 0, n)
+        return
+    if n >= 32:
+        if n > 32:
+            if signed_ != 0:
+                th_shi(SH_ASR, 0, 1, n - 32)
+            else:
+                th_shi(SH_LSR, 0, 1, n - 32)
+        else:
+            th_mov(0, 1)
+        if signed_ != 0:
+            th_shi(SH_ASR, 1, 1, 31)
+        else:
+            th_movw(1, 0)
+        return
+    th_shi(SH_LSR, 0, 0, n)
+    th_dp_sh(DP_ORR, 0, 0, 0, 1, SH_LSL, 32 - n)
+    if signed_ != 0:
+        th_shi(SH_ASR, 1, 1, n)
+    else:
+        th_shi(SH_LSR, 1, 1, n)
+
+
+# 64-bit division and remainder: inline when both operands are known to be
+# 32-bit values, else a call to the prelude's adc_rt_[us]{div,rem}64
+def th_emit_divmod(v: uint32, aux: uint32, signed_: uint32):
+    a: uint32 = sv_a[v]
+    b: uint32 = sv_b[v]
+    ka: uint32 = th_kind_of(a)
+    kb: uint32 = th_kind_of(b)
+    rem: uint32 = 0
+    if aux == BINOP_MOD:
+        rem = 1
+    if signed_ == 0 and (ka & 1) != 0 and (kb & 1) != 0:
+        th_ld(a, 0, 16)
+        th_ld(b, 2, 16)
+        th_udiv(1, 0, 2)
+        if rem != 0:
+            th_mul(1, 1, 2)
+            th_dp(DP_SUB, 0, 0, 0, 1)
+        else:
+            th_mov(0, 1)
+        th_movw(1, 0)
+        th_st(v, 0, 1)
+        return
+    if signed_ != 0 and (ka & 2) != 0 and (kb & 2) != 0:
+        th_ld(a, 0, 16)
+        th_ld(b, 2, 16)
+        # x / -1 = -x (also for the most negative int32: the quotient 2^31 is
+        # a 64-bit value); x % -1 = 0
+        th_cmni(2, 1)
+        at: uint32 = th_len
+        th_e32(0xF000, 0x8000)        # bne .Ldiv
+        if rem != 0:
+            th_movw(0, 0)
+            th_movw(1, 0)
+        else:
+            th_shi(SH_ASR, 1, 0, 31)
+            th_dpi(DP_RSB, 1, 0, 0, 0)
+            th_movw(R_IP, 0)
+            th_dp(DP_SBC, 0, 1, R_IP, 1)
+        at2: uint32 = th_len
+        th_e32(0xF000, 0x9000)        # b .Ldone
+        th_patch_bcond(at, th_len, C_NE)
+        th_sdiv(1, 0, 2)
+        if rem != 0:
+            th_mul(1, 1, 2)
+            th_dp(DP_SUB, 0, 0, 0, 1)
+        else:
+            th_mov(0, 1)
+        th_shi(SH_ASR, 1, 0, 31)
+        th_patch_b(at2, th_len, 0)
+        th_st(v, 0, 1)
+        return
+    name: Ptr[uint8] = "adc_rt_udiv64"
+    if signed_ != 0 and rem != 0:
+        name = "adc_rt_srem64"
+    elif signed_ != 0:
+        name = "adc_rt_sdiv64"
+    elif rem != 0:
+        name = "adc_rt_urem64"
+    th_ld(a, 0, 1)
+    th_frame_st(0, 0)
+    th_frame_st(1, 4)
+    th_ld(b, 0, 1)
+    th_frame_st(0, 8)
+    th_frame_st(1, 12)
+    th_call_named(name, sv_ast[v])
+    th_st(v, 0, 1)
+
+
+# BL to a function of the prelude by its C-string name
+def th_call_named(name: Ptr[uint8], node: uint32):
+    off: uint32 = th_intern(name)
+    n: uint32 = 0
+    while name[n] != 0:
+        n = n + 1
+    th_call_fixup(0, off, n, node)
+    th_e32(0xF000, 0xD000)
+
+
+# The offset in strbuf of a C-string (added once)
+TH_INT_MAX: uint32 = 16
+th_int_off: Array[16, uint32]
+th_int_ptr: Array[16, uint64]
+th_int_n: uint32 = 0
+
+
+def th_intern(s: Ptr[uint8]) -> uint32:
+    i: uint32 = 0
+    while i < th_int_n:
+        if th_int_ptr[i] == cast[uint64](s):
+            return th_int_off[i]
+        i = i + 1
+    off: uint32 = strbuf_pos
+    k: uint32 = 0
+    while s[k] != 0:
+        strbuf_append(s[k])
+        k = k + 1
+    if th_int_n < TH_INT_MAX:
+        th_int_ptr[th_int_n] = cast[uint64](s)
+        th_int_off[th_int_n] = off
+        th_int_n = th_int_n + 1
+    return off
+
+
+def th_emit_ibinop(v: uint32):
+    aux: uint32 = sv_aux[v]
+    sg: uint32 = sv_c[v]
+    if aux == BINOP_DIV or aux == BINOP_IDIV or aux == BINOP_MOD:
+        th_emit_divmod(v, aux, sg)
+        return
+    b: uint32 = sv_b[v]
+    if (aux == BINOP_SHL or aux == BINOP_SHR) and sv_op[b] == SVO_CONST:
+        n: uint32 = cast[uint32](sv_imm[b] & 63)
+        th_ld(sv_a[v], 0, 1)
+        if n != 0:
+            th_shift64_const(aux, sg, n)
+        th_st(v, 0, 1)
+        return
+    th_ld(sv_a[v], 0, 1)
+    if aux == BINOP_SHL or aux == BINOP_SHR:
+        th_ld(b, 2, 16)
+        th_shift64(aux, sg)
+        th_st(v, 0, 1)
+        return
+    th_ld(b, 2, 3)
+    if aux == BINOP_ADD:
+        th_dp(DP_ADD, 1, 0, 0, 2)
+        th_dp(DP_ADC, 0, 1, 1, 3)
+    elif aux == BINOP_SUB:
+        th_dp(DP_SUB, 1, 0, 0, 2)
+        th_dp(DP_SBC, 0, 1, 1, 3)
+    elif aux == BINOP_MUL:
+        th_mul(R_IP, 0, 3)
+        th_mla(R_IP, 1, 2, R_IP)
+        th_umull(0, 1, 0, 2)
+        th_dp(DP_ADD, 0, 1, 1, R_IP)
+    elif aux == BINOP_BIT_AND:
+        th_dp(DP_AND, 0, 0, 0, 2)
+        th_dp(DP_AND, 0, 1, 1, 3)
+    elif aux == BINOP_BIT_OR:
+        th_dp(DP_ORR, 0, 0, 0, 2)
+        th_dp(DP_ORR, 0, 1, 1, 3)
+    elif aux == BINOP_BIT_XOR:
+        th_dp(DP_EOR, 0, 0, 0, 2)
+        th_dp(DP_EOR, 0, 1, 1, 3)
+    else:
+        th_fail("internal: an integer operation this back end does not know", sv_ast[v])
+        return
+    th_st(v, 0, 1)
+
+
+def th_emit_fbinop(v: uint32):
+    aux: uint32 = sv_aux[v]
+    fop: uint32 = 0
+    if aux == BINOP_SUB:
+        fop = 1
+    elif aux == BINOP_MUL:
+        fop = 2
+    elif aux == BINOP_DIV or aux == BINOP_IDIV:
+        fop = 3
+    elif aux != BINOP_ADD:
+        th_fail("this operation is not defined for floats", sv_ast[v])
+        return
+    th_ld(sv_a[v], 0, 1)
+    th_ld(sv_b[v], 2, 3)
+    if sv_type[v] == SVT_F64:
+        th_need_fp64(v)
+        th_vmov_d_rr(0, 0, 1)
+        th_vmov_d_rr(1, 2, 3)
+        th_vop(fop, 1, 0, 0, 1)
+        th_vmov_rr_d(0, 1, 0)
+    else:
+        th_vmov_s_r(0, 0)
+        th_vmov_s_r(1, 2)
+        th_vop(fop, 0, 0, 0, 1)
+        th_vmov_r_s(0, 0)
+        th_movw(1, 0)
+    th_st(v, 0, 1)
+
+
+# integer -> float
+def th_emit_i2f(v: uint32):
+    a: uint32 = sv_a[v]
+    ka: uint32 = th_kind_of(a)
+    dbl: uint32 = 0
+    if sv_type[v] == SVT_F64:
+        dbl = 1
+        th_need_fp64(v)
+    sgn: uint32 = sv_c[v]
+    # a 32-bit value converts with one instruction (the same rule as the
+    # LLVM lane: zero-extended either way, sign-extended for a signed one)
+    use32: uint32 = 0
+    s32: uint32 = 0
+    if (ka & 1) != 0:
+        use32 = 1
+        s32 = 0
+        if (ka & 2) != 0 and sgn != 0:
+            s32 = 1
+    elif (ka & 2) != 0 and sgn != 0:
+        use32 = 1
+        s32 = 1
+    if use32 != 0:
+        th_ld(a, 0, 16)
+        th_vmov_s_r(0, 0)
+        if dbl != 0:
+            th_vcvt_from_int(1, 0, 0, s32)
+            th_vmov_rr_d(0, 1, 0)
+        else:
+            th_vcvt_from_int(0, 0, 0, s32)
+            th_vmov_r_s(0, 0)
+            th_movw(1, 0)
+        th_st(v, 0, 1)
+        return
+    th_ld(a, 0, 1)
+    th_frame_st(0, 0)
+    th_frame_st(1, 4)
+    if sgn != 0:
+        th_call_named("adc_rt_i64_to_f64", sv_ast[v])
+    else:
+        th_call_named("adc_rt_u64_to_f64", sv_ast[v])
+    if dbl == 0:
+        th_need_fp64(v)
+        th_vmov_d_rr(0, 0, 1)
+        th_vcvt_f32_f64(0, 0)
+        th_vmov_r_s(0, 0)
+        th_movw(1, 0)
+    th_st(v, 0, 1)
+
+
+# float -> integer of width sv_aux (toward zero)
+def th_emit_f2i(v: uint32):
+    a: uint32 = sv_a[v]
+    w: uint32 = sv_aux[v]
+    sgn: uint32 = sv_c[v]
+    dbl: uint32 = 0
+    if sv_type[a] == SVT_F64:
+        dbl = 1
+        th_need_fp64(v)
+    if w < 8:
+        if dbl != 0:
+            th_ld(a, 0, 1)
+            th_vmov_d_rr(0, 0, 1)
+        else:
+            th_ld(a, 0, 16)
+            th_vmov_s_r(0, 0)
+        th_vcvt_to_int(dbl, 0, 0, sgn)
+        th_vmov_r_s(0, 0)
+        if w < 4:
+            th_ext(w, sgn, 0, 0)
+        if sgn != 0:
+            th_shi(SH_ASR, 1, 0, 31)
+        else:
+            th_movw(1, 0)
+        th_st(v, 0, 1)
+        return
+    if dbl != 0:
+        th_ld(a, 0, 1)
+    else:
+        th_need_fp64(v)
+        th_ld(a, 0, 16)
+        th_vmov_s_r(0, 0)
+        th_vcvt_f64_f32(0, 0)
+        th_vmov_rr_d(0, 1, 0)
+    th_frame_st(0, 0)
+    th_frame_st(1, 4)
+    if sgn != 0:
+        th_call_named("adc_rt_f64_to_i64", sv_ast[v])
+    else:
+        th_call_named("adc_rt_f64_to_u64", sv_ast[v])
+    th_st(v, 0, 1)
+
+
+# asm_volatile("..."): the few instructions a program may want, by name
+def th_emit_asm(v: uint32):
+    n: uint32 = sv_ast[v]
+    s: uint32 = nd_b[n]
+    off: uint32 = nd_name_off[s]
+    len_: uint32 = nd_name_len[s]
+    if th_name_is(off, len_, "nop") != 0:
+        th_e16(0xBF00)
+    elif th_name_is(off, len_, "dmb") != 0:
+        th_e32(0xF3BF, 0x8F5F)
+    elif th_name_is(off, len_, "dsb") != 0:
+        th_e32(0xF3BF, 0x8F4F)
+    elif th_name_is(off, len_, "isb") != 0:
+        th_e32(0xF3BF, 0x8F6F)
+    elif th_name_is(off, len_, "wfi") != 0:
+        th_e16(0xBF30)
+    elif th_name_is(off, len_, "wfe") != 0:
+        th_e16(0xBF20)
+    elif th_name_is(off, len_, "sev") != 0:
+        th_e16(0xBF40)
+    elif th_name_is(off, len_, "bkpt") != 0 or th_name_is(off, len_, "bkpt #0") != 0:
+        th_e16(0xBE00)
+    else:
+        th_fail("asm_volatile: adderc knows nop, dmb, dsb, isb, wfi, wfe, sev and bkpt only", n)
+
+
+def th_emit_call(v: uint32):
+    callnode: uint32 = sv_ast[v]
+    n: uint32 = sv_argn[v]
+    ca: Array[64, uint32]
+    idx: int32 = cast[int32](n) - 1
+    node: uint32 = sv_arg_head[v]
+    while node != 0:
+        if idx >= 0 and idx < 64:
+            ca[idx] = arg_val[node]
+        idx = idx - 1
+        node = arg_next[node]
+    i: uint32 = 0
+    while i < n and i < 64:
+        th_ld(ca[i], 0, 1)
+        th_frame_st(0, 8 * i)
+        th_frame_st(1, 8 * i + 4)
+        i = i + 1
+    if sv_b[v] != 0:
+        th_ld(sv_b[v], R_IP, 16)
+        th_blx(R_IP)
+    else:
+        callee: uint32 = nd_a[callnode]
+        th_call_fixup(0, nd_name_off[callee], nd_name_len[callee], callnode)
+        th_e32(0xF000, 0xD000)
+    th_st(v, 0, 1)
+
+
+# =======================================================================
+# Blocks, edges, terminators
+# =======================================================================
+# The copies on the edge pred -> succ for succ's phis: every incoming value
+# to a temporary first, then the temporaries to the phis (a phi may be the
+# incoming value of another).
+def th_edge_copies(pred: uint32, succ: uint32):
+    nphi: uint32 = 0
+    p: uint32 = sb_first_val[succ]
+    while p != 0 and sv_op[p] == SVO_PHI:
+        nphi = nphi + 1
+        p = sv_next[p]
+    if nphi == 0:
+        return
+    k: uint32 = 0
+    p = sb_first_val[succ]
+    while p != 0 and sv_op[p] == SVO_PHI:
+        if th_slot[p] != TH_NONE:
+            inc: uint32 = 0
+            node: uint32 = sv_arg_head[p]
+            while node != 0:
+                if arg_pred[node] == pred:
+                    inc = arg_val[node]
+                node = arg_next[node]
+            th_ld(inc, 0, 1)
+            if nphi == 1:
+                th_st(p, 0, 1)
+                return
+            th_frame_st(0, th_tmp_base + 8 * k)
+            th_frame_st(1, th_tmp_base + 8 * k + 4)
+        k = k + 1
+        p = sv_next[p]
+    k = 0
+    p = sb_first_val[succ]
+    while p != 0 and sv_op[p] == SVO_PHI:
+        if th_slot[p] != TH_NONE:
+            th_frame_ld(0, th_tmp_base + 8 * k)
+            th_frame_ld(1, th_tmp_base + 8 * k + 4)
+            th_st(p, 0, 1)
+        k = k + 1
+        p = sv_next[p]
+
+
+def th_has_phis(b: uint32) -> uint32:
+    p: uint32 = sb_first_val[b]
+    if p != 0 and sv_op[p] == SVO_PHI:
+        return 1
+    return 0
+
+
+def th_epilogue():
+    th_add_const(R_SP, R_SP, th_frame)
+    th_pop_r4_pc()
+
+
+def th_emit_term(v: uint32, bb: uint32, next_bb: uint32):
+    op: uint32 = sv_op[v]
+    if op == SVO_BR:
+        t: uint32 = sv_a[v]
+        th_edge_copies(bb, t)
+        if t != next_bb:
+            th_branch(t, 15)
+        return
+    if op == SVO_CONDBR:
+        tb: uint32 = sv_b[v]
+        fb: uint32 = sv_c[v]
+        th_ld(sv_a[v], 0, 1)
+        th_dp(DP_ORR, 1, R_IP, 0, 1)
+        if th_has_phis(tb) == 0 and th_has_phis(fb) == 0:
+            if fb == next_bb:
+                th_branch(tb, C_NE)
+            elif tb == next_bb:
+                th_branch(fb, C_EQ)
+            else:
+                th_branch(tb, C_NE)
+                th_branch(fb, 15)
+            return
+        at: uint32 = th_len
+        th_e32(0xF000, 0x8000)        # beq .Lfalse
+        th_edge_copies(bb, tb)
+        th_branch(tb, 15)
+        th_patch_bcond(at, th_len, C_EQ)
+        th_edge_copies(bb, fb)
+        if fb != next_bb:
+            th_branch(fb, 15)
+        return
+    if op == SVO_RET:
+        if sv_a[v] != 0:
+            th_ld(sv_a[v], 0, 1)
+        else:
+            th_movw(0, 0)
+            th_movw(1, 0)
+        th_epilogue()
+        return
+
+
+# =======================================================================
+# Functions
+# =======================================================================
+def th_emit_function(fn: uint32, entry: uint32) -> uint32:
+    th_cur_fn = fn
+    ssa_build_domtree()
+    # uses, kinds, the outgoing-argument area, stack arrays
+    v: uint32 = 1
+    while v < sv_count:
+        th_uses[v] = 0
+        th_kind[v] = 0
+        th_kind_done[v] = 0
+        v = v + 1
+    th_out_area = 16                  # the prelude calls take two 8-byte slots
+    nphimax: uint32 = 1
+    bi: uint32 = 0
+    while bi < sb_rpo_n:
+        bb: uint32 = sb_rpo[bi]
+        nph: uint32 = 0
+        w: uint32 = sb_first_val[bb]
+        while w != 0:
+            if sv_op[w] == SVO_PHI:
+                nph = nph + 1
+                node: uint32 = sv_arg_head[w]
+                while node != 0:
+                    if arg_val[node] != 0:
+                        th_uses[arg_val[node]] = th_uses[arg_val[node]] + 1
+                    node = arg_next[node]
+            else:
+                th_operands(w)
+                k: uint32 = 0
+                while k < th_nopnd:
+                    if th_opnd[k] != 0:
+                        th_uses[th_opnd[k]] = th_uses[th_opnd[k]] + 1
+                    k = k + 1
+            if sv_op[w] == SVO_CALL and 8 * sv_argn[w] > th_out_area:
+                th_out_area = 8 * sv_argn[w]
+            if sv_op[w] == SVO_CALL and sv_argn[w] > 64:
+                th_fail("a call with more than 64 arguments", sv_ast[w])
+                return 0
+            th_kind[w] = th_compute_kind(w)
+            th_kind_done[w] = 1
+            w = sv_next[w]
+        if nph > nphimax:
+            nphimax = nph
+        bi = bi + 1
+    th_allocate()
+    th_tmp_base = th_out_area
+    th_slot_base = th_tmp_base + 8 * nphimax
+    off: uint32 = th_slot_base + 8 * th_nslots
+    # stack arrays (SVO_ALLOCA) below the slots, each 8-byte aligned
+    bi = 0
+    while bi < sb_rpo_n:
+        bb2: uint32 = sb_rpo[bi]
+        w2: uint32 = sb_first_val[bb2]
+        while w2 != 0:
+            if sv_op[w2] == SVO_ALLOCA:
+                th_alloca[w2] = off
+                asz: uint32 = cast[uint32](sv_imm[w2])
+                if asz == 0:
+                    asz = 1
+                off = off + ((asz + 7) & 0xFFFFFFF8)
+            w2 = sv_next[w2]
+        bi = bi + 1
+    th_frame = (off + 7) & 0xFFFFFFF8
+    # slot offsets were relative to the slot area
+    v = 1
+    while v < sv_count:
+        if th_slot[v] != TH_NONE:
+            th_slot[v] = th_slot[v] + th_slot_base
+        v = v + 1
+    # prologue
+    th_push_r4_lr()
+    if th_frame < 4096:
+        if th_frame != 0:
+            th_subw(R_SP, R_SP, th_frame)
+    else:
+        th_mov32(R_IP, th_frame)
+        th_e32(0xEBAD, 0x0D0C)        # sub sp, sp, r12
+    th_bfx_n = 0
+    bi = 0
+    while bi < sb_rpo_n and cg_err == 0:
+        bb3: uint32 = sb_rpo[bi]
+        th_blk_off[bb3] = th_len
+        nxt: uint32 = 0
+        if bi + 1 < sb_rpo_n:
+            nxt = sb_rpo[bi + 1]
+        w3: uint32 = sb_first_val[bb3]
+        while w3 != 0 and cg_err == 0:
+            o3: uint32 = sv_op[w3]
+            if o3 == SVO_BR or o3 == SVO_CONDBR or o3 == SVO_RET:
+                th_emit_term(w3, bb3, nxt)
+            else:
+                th_emit_value(w3)
+            w3 = sv_next[w3]
+        bi = bi + 1
+    # branches
+    f: uint32 = 0
+    while f < th_bfx_n:
+        tgt: uint32 = th_blk_off[th_bfx_bid[f]]
+        if th_bfx_cond[f] == 15:
+            th_patch_b(th_bfx_at[f], tgt, 0)
+        else:
+            th_patch_bcond(th_bfx_at[f], tgt, th_bfx_cond[f])
+        f = f + 1
+    if cg_err != 0:
+        return 0
+    return 1
+
+
+# The entry point: the kernel enters a Hamnix Micro program with
+# (argc, argv, envp) in r0:r1, r2:r3 and [sp] (AAPCS, user/rt/rt.ad
+# hmicro_crt_start); Linux enters a static program with nothing to pass.
+def th_emit_start():
+    if th_format == TH_FMT_HMX:
+        th_ldst(LD_W, R_IP, R_SP, 0)  # envp (low word)
+        th_subw(R_SP, R_SP, 24)
+        th_ldst(ST_W, 0, R_SP, 0)
+        th_ldst(ST_W, 1, R_SP, 4)
+        th_ldst(ST_W, 2, R_SP, 8)
+        th_ldst(ST_W, 3, R_SP, 12)
+        th_ldst(ST_W, R_IP, R_SP, 16)
+        th_movw(R_IP, 0)
+        th_ldst(ST_W, R_IP, R_SP, 20)
+        th_call_named("hmicro_crt_start", 0)
+        th_e16(0xE7FE)                # b .
+        return
+    th_subw(R_SP, R_SP, 16)
+    th_movw(R_IP, 0)
+    th_ldst(ST_W, R_IP, R_SP, 0)
+    th_ldst(ST_W, R_IP, R_SP, 4)
+    th_ldst(ST_W, R_IP, R_SP, 8)
+    th_ldst(ST_W, R_IP, R_SP, 12)
+    th_call_named("main", 0)
+    th_movw(7, 248)                   # exit_group(r0)
+    th_svc0()
+    th_e16(0xE7FE)
+
+
+# =======================================================================
+# Program
+# =======================================================================
+th_bi_off: Array[16, uint32]
+th_entry_off: uint32 = 0
+
+
+def th_mark_live(i: uint32):
+    if th_fn_live[i] != 0:
+        return
+    n: uint32 = 0
+    th_fn_live[i] = 1
+    th_wl[n] = i
+    n = n + 1
+    while n > 0:
+        n = n - 1
+        f: uint32 = th_wl[n]
+        e: uint32 = th_ce_lo[f]
+        while e < th_ce_hi[f]:
+            k: uint32 = th_fn_find(th_ce_off[e], th_ce_len[e])
+            if k != 0 and th_fn_live[k - 1] == 0:
+                th_fn_live[k - 1] = 1
+                th_wl[n] = k - 1
+                n = n + 1
+            e = e + 1
+
+
+def th_record_callees(fi: uint32):
+    th_ce_lo[fi] = th_ce_n
+    v: uint32 = 1
+    while v < sv_count:
+        o: uint32 = sv_op[v]
+        nm: uint32 = 0
+        if o == SVO_CALL and sv_b[v] == 0:
+            nm = nd_a[sv_ast[v]]
+        elif o == SVO_FUNCADDR:
+            nm = sv_ast[v]
+        if nm != 0 and th_ce_n < TH_CE_MAX:
+            th_ce_off[th_ce_n] = nd_name_off[nm]
+            th_ce_len[th_ce_n] = nd_name_len[nm]
+            th_ce_n = th_ce_n + 1
+        v = v + 1
+    th_ce_hi[fi] = th_ce_n
+
+
+def th_emit_program(prog: uint32):
+    th_len = 0
+    th_cfx_n = 0
+    th_dfx_n = 0
+    th_fn_n = 0
+    th_ce_n = 0
+    th_int_n = 0
+    i: uint32 = 0
+    while i < TH_HT:
+        th_fn_ht[i] = 0
+        i = i + 1
+    if prog == 0:
+        return
+    # the front end, as llvm_emit_program runs it
+    ssa_mem_model = 1
+    ssa_mem_native = 0
+    cg_init()
+    cg_target_kernel = 1
+    cg_prog_decls = nd_b[prog]
+    ssa_prog_decls = nd_b[prog]
+    layout_classes(prog)
+    register_enums(prog)
+    cg_llvm_lane = 1
+    layout_globals(prog)
+    check_program_accepted(prog)
+    if cg_err != 0:
+        return
+    ptr_scale_program(prog)
+    if p_vol_array != 0:
+        cg_fail(20, p_vol_array)
+        return
+    # pass A: every function's SSA (the string literals become globals here),
+    # its callees
+    cur: uint32 = nd_b[prog]
+    while cur != 0 and cg_err == 0:
+        if nd_kind[cur] == ND_FUNCTION:
+            if th_fn_find(nd_name_off[cur], nd_name_len[cur]) == 0:
+                fi: uint32 = th_fn_add(cur, nd_name_off[cur], nd_name_len[cur])
+                if fi != 0:
+                    entry: uint32 = ssa_build_function(cur)
+                    if entry == 0 or ssa_bail != 0:
+                        th_ce_lo[fi - 1] = th_ce_n
+                        th_ce_hi[fi - 1] = th_ce_n
+                        th_fn_off[fi - 1] = 0xFFFFFFFE      # cannot be compiled
+                    else:
+                        th_record_callees(fi - 1)
+        cur = nd_next[cur]
+    if cg_err != 0:
+        return
+    # what the entry point reaches
+    root: Ptr[uint8] = "main"
+    if th_format == TH_FMT_HMX:
+        root = "hmicro_crt_start"
+    rk: uint32 = th_fn_find(th_intern(root), drv_cstrlen(root))
+    if rk == 0:
+        if th_format == TH_FMT_HMX:
+            th_fail("no hmicro_crt_start: the run-time (user/rt/rt.ad) is missing", 0)
+        else:
+            th_fail("no main", 0)
+        return
+    th_mark_live(rk - 1)
+    # the entry stub first, then pass B: the live functions
+    th_entry_off = th_len
+    th_emit_start()
+    i = 0
+    while i < th_fn_n and cg_err == 0:
+        if th_fn_live[i] != 0:
+            fnode: uint32 = th_fn_node[i]
+            if th_fn_off[i] == 0xFFFFFFFE:
+                entry2: uint32 = ssa_build_function(fnode)
+                th_fail_name("this function uses a construct adderc cannot compile yet", fnode, nd_name_off[fnode], nd_name_len[fnode])
+                th_bail_fn = fnode
+                return
+            entry3: uint32 = ssa_build_function(fnode)
+            while (th_len & 3) != 0:
+                th_e16(0xBF00)
+            th_fn_off[i] = th_len
+            th_emit_function(fnode, entry3)
+        i = i + 1
+    if cg_err != 0:
+        return
+    # the prelude's functions the code calls for an operation (64-bit
+    # division, the 64-bit integer <-> float64 conversions) were not in the
+    # call graph: emit each one wanted that is not there yet, and what it
+    # calls, until nothing new is wanted
+    more: uint32 = 1
+    while more != 0 and cg_err == 0:
+        more = 0
+        f0: uint32 = 0
+        while f0 < th_cfx_n and cg_err == 0:
+            k0: uint32 = th_fn_find(th_cfx_off[f0], th_cfx_len[f0])
+            if k0 != 0 and th_fn_off[k0 - 1] == 0xFFFFFFFF:
+                th_fn_live[k0 - 1] = 1
+                entry4: uint32 = ssa_build_function(th_fn_node[k0 - 1])
+                while (th_len & 3) != 0:
+                    th_e16(0xBF00)
+                th_fn_off[k0 - 1] = th_len
+                th_emit_function(th_fn_node[k0 - 1], entry4)
+                more = 1
+            elif k0 != 0 and th_fn_off[k0 - 1] == 0xFFFFFFFE:
+                fn5: uint32 = th_fn_node[k0 - 1]
+                entry5: uint32 = ssa_build_function(fn5)
+                th_fail_name("this function uses a construct adderc cannot compile yet", fn5, nd_name_off[fn5], nd_name_len[fn5])
+                th_bail_fn = fn5
+                return
+            f0 = f0 + 1
+    if cg_err != 0:
+        return
+    # calls and function addresses
+    th_bi_reset()
+    f: uint32 = 0
+    while f < th_cfx_n and cg_err == 0:
+        tgt: uint32 = th_call_target(f)
+        if cg_err == 0:
+            if th_cfx_kind[f] == 0:
+                th_patch_b(th_cfx_at[f], tgt, 1)
+            else:
+                th_patch_pcrel(th_cfx_at[f], tgt, 1)
+        f = f + 1
+
+
+th_bail_fn: uint32 = 0
+
+
+def drv_cstrlen(s: Ptr[uint8]) -> uint32:
+    n: uint32 = 0
+    while s[n] != 0:
+        n = n + 1
+    return n
+
+
+def th_bi_reset():
+    i: uint32 = 0
+    while i < 16:
+        th_bi_off[i] = TH_NONE
+        i = i + 1
+
+
+# Where call fixup f goes: a function of the program, or a builtin routine
+# (written out the first time it is wanted)
+def th_call_target(f: uint32) -> uint32:
+    off: uint32 = th_cfx_off[f]
+    len_: uint32 = th_cfx_len[f]
+    k: uint32 = th_fn_find(off, len_)
+    if k != 0 and th_fn_off[k - 1] < 0xFFFFFFF0:
+        return th_fn_off[k - 1]
+    bi: uint32 = th_builtin_for(off, len_)
+    if bi == TH_BI_NONE:
+        if k != 0:
+            th_fail_name("internal: a function that was not emitted", th_cfx_node[f], off, len_)
+        else:
+            th_fail_name("no such function (not in the program, its imports or the run-time)", th_cfx_node[f], off, len_)
+        return 0
+    if th_bi_off[bi] == TH_NONE:
+        while (th_len & 3) != 0:
+            th_e16(0xBF00)
+        th_bi_off[bi] = th_len
+        th_emit_builtin(bi)
+    return th_bi_off[bi]
+
+
+# =======================================================================
+# Data: the globals again, each at its natural alignment
+# =======================================================================
+# layout_globals packs globals byte by byte (the native back end's way); the
+# LLVM lane gives each its natural alignment, and LDREX (the atomics) faults on
+# a word that is not aligned, so the image lays them out again:
+# th_goff[i] is global i's offset in .data or .bss of the image.
+TH_GLOB_MAX: uint32 = 8192
+th_goff: Array[8192, uint32]
+th_data_len: uint32 = 0
+th_bss_len: uint32 = 0
+
+
+def th_glob_bytes(gi: uint32) -> uint32:
+    if glob_elem_size[gi] != 0:
+        tn: uint32 = glob_type_node[gi]
+        if tn != 0:
+            return type_size_of(tn)
+        return glob_elem_size[gi]
+    si1: uint32 = glob_struct_idx[gi]
+    if si1 != 0:
+        return st_total[si1 - 1]
+    ss: uint32 = glob_scalar_size[gi]
+    if ss == 0:
+        return 8
+    return ss
+
+
+def th_align_of(b: uint32) -> uint32:
+    if b >= 8:
+        return 8
+    if b >= 4:
+        return 4
+    if b >= 2:
+        return 2
+    return 1
+
+
+def th_layout_data():
+    if glob_count > TH_GLOB_MAX:
+        th_fail("too many globals for the compiler's tables", 0)
+        return
+    th_data_len = 0
+    th_bss_len = 0
+    gi: uint32 = 0
+    while gi < glob_count:
+        th_goff[gi] = TH_NONE
+        if glob_is_percpu[gi] == 0:
+            # a string literal shared by several globals keeps one place
+            j: uint32 = 0
+            while j < gi and th_goff[gi] == TH_NONE:
+                if th_goff[j] != TH_NONE and glob_offset[j] == glob_offset[gi] and glob_is_bss[j] == glob_is_bss[gi]:
+                    th_goff[gi] = th_goff[j]
+                j = j + 1
+            if th_goff[gi] == TH_NONE:
+                b: uint32 = th_glob_bytes(gi)
+                if glob_init_str[gi] != 0:
+                    b = 8
+                al: uint32 = th_align_of(b)
+                if glob_is_bss[gi] != 0:
+                    th_bss_len = (th_bss_len + al - 1) & (0xFFFFFFFF - (al - 1))
+                    th_goff[gi] = th_bss_len
+                    th_bss_len = th_bss_len + b
+                else:
+                    th_data_len = (th_data_len + al - 1) & (0xFFFFFFFF - (al - 1))
+                    th_goff[gi] = th_data_len
+                    th_data_len = th_data_len + b
+        gi = gi + 1
+
+
+# the image offset of the global at layout_globals' (off, is_bss)
+def th_glob_place(off: uint32, is_bss: uint32) -> uint32:
+    gi: uint32 = 0
+    while gi < glob_count:
+        if glob_is_percpu[gi] == 0 and glob_offset[gi] == off and glob_is_bss[gi] == is_bss:
+            return th_goff[gi]
+        gi = gi + 1
+    th_fail("internal: an address of no global", 0)
+    return 0
+
+
+# =======================================================================
+# The image
+# =======================================================================
+TH_RELOC_MAX: uint32 = 8192
+th_reloc: Array[8192, uint32]     # image offsets of words that hold an address
+th_nreloc: uint32 = 0
+
+
+def th_put8(at: uint32, v: uint32):
+    if at < TH_IMG_CAP:
+        th_img[at] = cast[uint8](v & 0xFF)
+
+
+def th_put16(at: uint32, v: uint32):
+    th_put8(at, v)
+    th_put8(at + 1, v >> 8)
+
+
+def th_put32(at: uint32, v: uint32):
+    th_put8(at, v)
+    th_put8(at + 1, v >> 8)
+    th_put8(at + 2, v >> 16)
+    th_put8(at + 3, v >> 24)
+
+
+def th_rd32img(at: uint32) -> uint32:
+    return cast[uint32](th_img[at]) | (cast[uint32](th_img[at + 1]) << 8) | (cast[uint32](th_img[at + 2]) << 16) | (cast[uint32](th_img[at + 3]) << 24)
+
+
+def th_phdr(at: uint32, typ: uint32, off: uint32, vaddr: uint32, filesz: uint32, memsz: uint32, flags: uint32, align: uint32):
+    th_put32(at, typ)
+    th_put32(at + 4, off)
+    th_put32(at + 8, vaddr)
+    th_put32(at + 12, vaddr)
+    th_put32(at + 16, filesz)
+    th_put32(at + 20, memsz)
+    th_put32(at + 24, flags)
+    th_put32(at + 28, align)
+
+
+# Lay out and write the whole executable into th_img[0 .. th_img_len).
+# Returns 0 on success.
+def th_link() -> uint32:
+    # the literal a global pointer is set to is a global of its own: make
+    # sure it exists before the layout
+    g0: uint32 = 0
+    n0: uint32 = glob_count
+    while g0 < n0:
+        if glob_is_percpu[g0] == 0 and glob_init_str[g0] != 0:
+            sl0: uint32 = glob_init_str[g0] - 1
+            ssa_intern_string_global(nd_name_off[sl0], nd_name_len[sl0])
+        g0 = g0 + 1
+    th_layout_data()
+    # words of .data that hold the address of a string literal
+    th_nreloc = 0
+    # where things go (vaddr; the file holds the same bytes at vaddr + hdr)
+    hdr: uint32 = TH_HDR              # >= the ELF header and 4 program headers
+    base: uint32 = 0
+    if th_format == TH_FMT_LINUX:
+        base = 0x10000
+    code_end: uint32 = (th_len + 3) & 0xFFFFFFFC
+    note_at: uint32 = code_end
+    note_len: uint32 = 0
+    if th_format == TH_FMT_HMX:
+        note_len = 40
+    nrel_max: uint32 = 0
+    gi: uint32 = 0
+    while gi < glob_count:
+        if glob_is_percpu[gi] == 0 and glob_init_str[gi] != 0:
+            nrel_max = nrel_max + 1
+        gi = gi + 1
+    dyn_at: uint32 = note_at + note_len
+    dyn_len: uint32 = 0
+    if th_format == TH_FMT_HMX and nrel_max != 0:
+        dyn_len = 32
+    rel_at: uint32 = dyn_at + dyn_len
+    rel_len: uint32 = 0
+    if th_format == TH_FMT_HMX:
+        rel_len = 8 * nrel_max
+    data_at: uint32 = (rel_at + rel_len + 7) & 0xFFFFFFF8
+    bss_at: uint32 = (data_at + th_data_len + 7) & 0xFFFFFFF8
+    heap_at: uint32 = (bss_at + th_bss_len + 15) & 0xFFFFFFF0
+    heap_end: uint32 = heap_at + th_heap_size
+    total: uint32 = hdr + bss_at
+    if total > TH_IMG_CAP:
+        th_fail("the program is larger than the compiler's image buffer", 0)
+        return 1
+    # the code is in place; zero the headers and everything after the code
+    i: uint32 = 0
+    while i < hdr:
+        th_img[i] = 0
+        i = i + 1
+    i = hdr + th_len
+    while i < total:
+        th_img[i] = 0
+        i = i + 1
+    # data
+    gi = 0
+    while gi < glob_count:
+        if glob_is_percpu[gi] == 0 and glob_is_bss[gi] == 0 and th_goff[gi] != TH_NONE:
+            b: uint32 = th_glob_bytes(gi)
+            if glob_init_str[gi] != 0:
+                b = 8
+            src: uint32 = glob_offset[gi]
+            dst: uint32 = hdr + data_at + th_goff[gi]
+            k: uint32 = 0
+            while k < b:
+                if src + k < gdata_len:
+                    th_img[dst + k] = gdata[src + k]
+                k = k + 1
+        gi = gi + 1
+    gi = 0
+    while gi < glob_count:
+        if glob_is_percpu[gi] == 0 and glob_init_str[gi] != 0 and glob_is_bss[gi] == 0:
+            sl: uint32 = glob_init_str[gi] - 1
+            sg: uint32 = ssa_intern_string_global(nd_name_off[sl], nd_name_len[sl])
+            if th_goff[sg - 1] == TH_NONE:
+                th_fail("internal: a string literal laid out late", sl)
+                return 1
+            word: uint32 = data_at + th_goff[gi]
+            th_put32(hdr + word, base + data_at + th_goff[sg - 1])
+            th_put32(hdr + word + 4, 0)
+            if th_nreloc < TH_RELOC_MAX:
+                th_reloc[th_nreloc] = word
+                th_nreloc = th_nreloc + 1
+        gi = gi + 1
+    # the data references in the code
+    f: uint32 = 0
+    while f < th_dfx_n:
+        kd: uint32 = th_dfx_kind[f]
+        tgt: uint32 = 0
+        if kd == 0:
+            tgt = data_at + th_glob_place(th_dfx_val[f], 0)
+        elif kd == 1:
+            tgt = bss_at + th_glob_place(th_dfx_val[f], 1)
+        elif kd == 2:
+            tgt = heap_at
+        elif kd == 3:
+            tgt = heap_end
+        else:
+            tgt = data_at
+        th_patch_pcrel(th_dfx_at[f], tgt, 0)
+        f = f + 1
+    if cg_err != 0:
+        return 1
+    # ELF header
+    th_put32(0, 0x464C457F)
+    th_put8(4, 1)                     # ELFCLASS32
+    th_put8(5, 1)                     # little-endian
+    th_put8(6, 1)
+    entry: uint32 = base + th_entry_off + 1
+    if th_format == TH_FMT_HMX:
+        th_put16(16, 3)               # ET_DYN
+    else:
+        th_put16(16, 2)               # ET_EXEC
+        entry = base + hdr + th_entry_off + 1
+    th_put16(18, 40)                  # EM_ARM
+    th_put32(20, 1)
+    th_put32(24, entry)
+    th_put32(28, 52)                  # e_phoff
+    th_put32(32, 0)
+    th_put32(36, 0x05000400)          # EABI5, hard float
+    th_put16(40, 52)
+    th_put16(42, 32)
+    th_put16(46, 40)
+    if th_format == TH_FMT_LINUX:
+        th_put16(44, 1)
+        # one RWX segment from the start of the file (headers included)
+        th_phdr(52, 1, 0, base, hdr + bss_at, hdr + heap_end, 7, 0x10000)
+        th_img_len = hdr + bss_at
+        # absolute addresses: the code sits at base + hdr
+        r: uint32 = 0
+        while r < th_nreloc:
+            w: uint32 = hdr + th_reloc[r]
+            th_put32(w, th_rd32img(w) + hdr)
+            r = r + 1
+        return 0
+    nph: uint32 = 3
+    # the note: flags and the board
+    th_put32(hdr + note_at, 8)
+    th_put32(hdr + note_at + 4, 20)
+    th_put32(hdr + note_at + 8, 2)
+    th_put32(hdr + note_at + 12, 0x63694D48)      # "HMic"
+    th_put32(hdr + note_at + 16, 0x00006F72)      # "ro\0\0"
+    th_put32(hdr + note_at + 20, th_mem_flags)
+    i = 0
+    while i < 16:
+        th_put8(hdr + note_at + 24 + i, cast[uint32](th_board[i]))
+        i = i + 1
+    # the dynamic section and the relocations
+    if dyn_len != 0:
+        th_put32(hdr + dyn_at, 17)                # DT_REL
+        th_put32(hdr + dyn_at + 4, rel_at)
+        th_put32(hdr + dyn_at + 8, 18)            # DT_RELSZ
+        th_put32(hdr + dyn_at + 12, 8 * th_nreloc)
+        th_put32(hdr + dyn_at + 16, 19)           # DT_RELENT
+        th_put32(hdr + dyn_at + 20, 8)
+        r2: uint32 = 0
+        while r2 < th_nreloc:
+            th_put32(hdr + rel_at + 8 * r2, th_reloc[r2])
+            th_put32(hdr + rel_at + 8 * r2 + 4, 23)   # R_ARM_RELATIVE
+            r2 = r2 + 1
+        nph = 4
+    th_put16(44, nph)
+    th_phdr(52, 1, hdr, 0, bss_at, heap_end, 7, 8)
+    th_phdr(84, 4, hdr + note_at, note_at, note_len, note_len, 4, 4)
+    th_phdr(116, 0x6474E551, 0, 0, 0, th_stack_size, 6, 16)
+    if dyn_len != 0:
+        th_phdr(148, 2, hdr + dyn_at, dyn_at, dyn_len, dyn_len, 6, 4)
+    th_img_len = hdr + bss_at
+    return 0

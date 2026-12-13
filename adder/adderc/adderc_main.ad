@@ -1,0 +1,440 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adder/adderc/adderc_main.ad -- `adderc`, the compiler that runs on the device.
+#
+#   adderc [-o OUT] [-I DIR]... [-S STACK] [-H HEAP] [-m psram|fast] [-v]
+#       [--board=NAME] [--fp32] [--linux] FILE.ad
+#
+# Compiles FILE.ad and every module it imports, with the Hamnix Micro run-time
+# (user/rt/rt.ad, kernel/rt.ad) and adderc's prelude, into one Hamnix Micro
+# program (ssa_thumb.ad).  Modules are found relative to the current
+# directory, then in each -I directory, then among the files adderc carries
+# inside itself (the run-time and the prelude, under the name @adderc/...).
+# OUT defaults to FILE without its .ad.  Errors name the file and line:
+#   hello.ad:3: error: parse error
+#
+# Built by scripts/adderc_concat.py: the lexer, parser, the
+# front end (cfg, codegen's layout and checks, ssa), ssa_thumb.ad, the import
+# merging of fused_driver_host_main.ad (its Linux system calls go through
+# adcx_sysN below), this file, and adc_files.ad (generated: the embedded files
+# and the board).  The same source builds the PC version (LLVM lane for
+# x86-64, the system calls from scripts/adderc_host_sys.c) and the
+# device one (LLVM lane for thumbv7em, linked with user/rt).
+
+extern def sys_open(path: Ptr[uint8]) -> int32
+extern def sys_open_write(path: Ptr[uint8]) -> int32
+extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def sys_close(fd: int32) -> int32
+extern def sys_exit(code: uint64)
+
+# ---- the Linux system calls of the import-merging driver ----------------
+# open=2 read=0 write=1 close=3 readlink=89 exit=60; files adderc carries are
+# opened from memory (fd ADCX_FD0 + their index).
+ADCX_FD0: int64 = 28672
+adcx_pos: Array[16, uint32]
+
+
+def adcx_streq(a: Ptr[uint8], b: Ptr[uint8]) -> uint32:
+    i: uint64 = 0
+    while a[i] != 0 and a[i] == b[i]:
+        i = i + 1
+    if a[i] == b[i]:
+        return 1
+    return 0
+
+
+def adcx_sys1(nr: uint64, a0: uint64) -> int64:
+    if nr == 3:
+        if cast[int64](a0) >= ADCX_FD0:
+            return 0
+        return cast[int64](sys_close(cast[int32](a0)))
+    if nr == 60:
+        sys_exit(a0)
+    return -38
+
+
+def adcx_sys3(nr: uint64, a0: uint64, a1: uint64, a2: uint64) -> int64:
+    if nr == 2:
+        p: Ptr[uint8] = cast[Ptr[uint8]](a0)
+        if (a1 & 3) == 0:
+            i: uint32 = 0
+            while i < adc_nfiles():
+                if adcx_streq(p, adc_file_name(i)) != 0:
+                    adcx_pos[i] = 0
+                    return ADCX_FD0 + cast[int64](i)
+                i = i + 1
+            return cast[int64](sys_open(p))
+        return cast[int64](sys_open_write(p))
+    if nr == 0:
+        if cast[int64](a0) >= ADCX_FD0:
+            k: uint32 = cast[uint32](cast[int64](a0) - ADCX_FD0)
+            d: Ptr[uint8] = adc_file_data(k)
+            n: uint32 = adc_file_len(k) - adcx_pos[k]
+            if cast[uint64](n) > a2:
+                n = cast[uint32](a2)
+            o: Ptr[uint8] = cast[Ptr[uint8]](a1)
+            j: uint32 = 0
+            while j < n:
+                o[j] = d[adcx_pos[k] + j]
+                j = j + 1
+            adcx_pos[k] = adcx_pos[k] + n
+            return cast[int64](n)
+        return sys_read(cast[int32](a0), cast[Ptr[uint8]](a1), a2)
+    if nr == 1:
+        return sys_write(cast[int32](a0), cast[Ptr[uint8]](a1), a2)
+    if nr == 89:
+        return -22                    # readlink: no symbolic links
+    return -38
+
+
+# ---- messages -------------------------------------------------------------
+def adc_puts(s: Ptr[uint8]):
+    sys_write(2, s, drv_strlen(s))
+
+
+def adc_putn(s: Ptr[uint8], n: uint32):
+    sys_write(2, s, cast[uint64](n))
+
+
+def adc_putu(v: uint32):
+    d: Array[12, uint8]
+    i: uint32 = 11
+    d[i] = 0
+    n: uint32 = v
+    while True:
+        i = i - 1
+        d[i] = cast[uint8](48 + n % 10)
+        n = n / 10
+        if n == 0:
+            break
+    adc_puts(&d[i])
+
+
+# "FILE:LINE" of a line of the merged source (the closure's files back to back)
+def adc_where(l: uint32):
+    fi: uint32 = 0
+    best: int32 = -1
+    while fi < drv_order_count:
+        if drv_file_line0[fi] != 0 and drv_file_line0[fi] <= l:
+            best = cast[int32](fi)
+        fi = fi + 1
+    if best < 0:
+        adc_puts("adderc")
+        return
+    f: uint32 = cast[uint32](best)
+    # an error at the end of the input (the end-of-file token) is on the
+    # last line of the last file, not the line after it
+    if l > drv_nl and drv_nl > drv_file_line0[f]:
+        l = drv_nl
+    orig: uint32 = l - drv_file_line0[f] + 1
+    k: uint32 = 0
+    while k < drv_drop_n:
+        if drv_drop_fi[k] == f and drv_drop_ln[k] <= orig:
+            orig = orig + 1
+        k = k + 1
+    adc_puts(&drv_order_buf[drv_order_off[f]])
+    adc_puts(":")
+    adc_putu(orig)
+
+
+def adc_error_at(l: uint32, msg: Ptr[uint8]):
+    if l != 0:
+        adc_where(l)
+    else:
+        adc_puts("adderc")
+    adc_puts(": error: ")
+    adc_puts(msg)
+
+
+# ---- the module search path --------------------------------------------
+ADC_INC_MAX: uint32 = 8
+adc_inc: Array[8, uint64]
+adc_ninc: uint32 = 0
+
+
+# drv_cand = PREFIX + "/" + mod (dots to slashes) + suffix
+def adc_build_path(pfx: Ptr[uint8], mod: Ptr[uint8], mlen: uint32, suffix: Ptr[uint8]):
+    p: uint32 = 0
+    i: uint32 = 0
+    while pfx[i] != 0 and p < 900:
+        drv_cand[p] = pfx[i]
+        p = p + 1
+        i = i + 1
+    if p > 0 and drv_cand[p - 1] != 47:
+        drv_cand[p] = 47
+        p = p + 1
+    i = 0
+    while i < mlen and p < 1000:
+        c: uint8 = mod[i]
+        if c == 46:
+            c = 47
+        drv_cand[p] = c
+        p = p + 1
+        i = i + 1
+    j: uint32 = 0
+    while suffix[j] != 0 and p < 1020:
+        drv_cand[p] = suffix[j]
+        p = p + 1
+        j = j + 1
+    drv_cand[p] = 0
+
+
+def adc_try(pfx: Ptr[uint8], mod: Ptr[uint8], mlen: uint32) -> uint32:
+    adc_build_path(pfx, mod, mlen, ".ad")
+    if drv_path_exists() != 0:
+        return 1
+    adc_build_path(pfx, mod, mlen, "/__init__.ad")
+    if drv_path_exists() != 0:
+        return 1
+    return 0
+
+
+# Replaces the driver's (the concatenation renames that one
+# drv_resolve_module_cwd): the current directory, the -I directories, then
+# what adderc carries.
+def drv_resolve_module(mod: Ptr[uint8], mlen: uint32) -> uint32:
+    if drv_resolve_module_cwd(mod, mlen) != 0:
+        return 1
+    i: uint32 = 0
+    while i < adc_ninc:
+        if adc_try(cast[Ptr[uint8]](adc_inc[i]), mod, mlen) != 0:
+            return 1
+        i = i + 1
+    if adc_try("@adderc", mod, mlen) != 0:
+        return 1
+    return 0
+
+
+# Add one more root to the closure (the run-time, the prelude)
+def adc_add_root(mod: Ptr[uint8]) -> uint32:
+    if drv_resolve_module(mod, drv_cstrlen(mod)) == 0:
+        return 0
+    if drv_seen(0) == 0:
+        drv_process_file(0)
+    return 1
+
+
+def adc_parse_u32(s: Ptr[uint8]) -> uint32:
+    v: uint32 = 0
+    i: uint32 = 0
+    while s[i] >= 48 and s[i] <= 57:
+        v = v * 10 + cast[uint32](s[i] - 48)
+        i = i + 1
+    if s[i] == 107 or s[i] == 75:     # k
+        v = v * 1024
+    elif s[i] == 109 or s[i] == 77:   # m
+        v = v * 1048576
+    return v
+
+
+def adc_usage():
+    adc_puts("usage: adderc [-o OUT] [-I DIR]... [-S STACK] [-H HEAP] [-m psram|fast] [-v] [--board=NAME] [--fp32] [--linux] FILE.ad\n")
+
+
+def adc_set_board(s: Ptr[uint8]):
+    i: uint32 = 0
+    while i < 17:
+        th_board[i] = 0
+        i = i + 1
+    i = 0
+    while i < 16 and s[i] != 0:
+        th_board[i] = s[i]
+        i = i + 1
+
+
+adc_out: Array[1024, uint8]
+
+
+def main(argc: int32, argv: Ptr[uint64]) -> int32:
+    adc_arena_init()
+    inp: Ptr[uint8] = cast[Ptr[uint8]](0)
+    outp: Ptr[uint8] = cast[Ptr[uint8]](0)
+    verbose: uint32 = 0
+    adc_set_board(adc_board_default())
+    th_fp64 = adc_fp64_default()
+    th_format = TH_FMT_HMX
+    th_stack_size = 8192
+    th_heap_size = 0
+    th_mem_flags = 0
+    i: int32 = 1
+    while i < argc:
+        a: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+        if a[0] == 45 and a[1] == 111 and a[2] == 0 and i + 1 < argc:          # -o
+            i = i + 1
+            outp = cast[Ptr[uint8]](argv[i])
+        elif a[0] == 45 and a[1] == 73:                                         # -I
+            d: Ptr[uint8] = &a[2]
+            if a[2] == 0 and i + 1 < argc:
+                i = i + 1
+                d = cast[Ptr[uint8]](argv[i])
+            if adc_ninc < ADC_INC_MAX:
+                adc_inc[adc_ninc] = cast[uint64](d)
+                adc_ninc = adc_ninc + 1
+        elif a[0] == 45 and a[1] == 83 and a[2] == 0 and i + 1 < argc:          # -S
+            i = i + 1
+            th_stack_size = adc_parse_u32(cast[Ptr[uint8]](argv[i]))
+        elif a[0] == 45 and a[1] == 72 and a[2] == 0 and i + 1 < argc:          # -H
+            i = i + 1
+            th_heap_size = (adc_parse_u32(cast[Ptr[uint8]](argv[i])) + 15) & 0xFFFFFFF0
+        elif a[0] == 45 and a[1] == 109 and a[2] == 0 and i + 1 < argc:         # -m
+            i = i + 1
+            m: Ptr[uint8] = cast[Ptr[uint8]](argv[i])
+            if adcx_streq(m, "psram") != 0:
+                th_mem_flags = 1
+            elif adcx_streq(m, "fast") != 0:
+                th_mem_flags = 2
+            else:
+                adc_usage()
+                return 2
+        elif a[0] == 45 and a[1] == 118 and a[2] == 0:                          # -v
+            verbose = 1
+        elif drv_arg_starts(a, "--board=") != 0:
+            adc_set_board(&a[8])
+        elif adcx_streq(a, "--fp32") != 0:
+            th_fp64 = 0
+        elif adcx_streq(a, "--linux") != 0:
+            th_format = TH_FMT_LINUX
+        elif a[0] == 45:
+            adc_usage()
+            return 2
+        else:
+            inp = a
+        i = i + 1
+    if inp == cast[Ptr[uint8]](0):
+        adc_usage()
+        return 2
+    if outp == cast[Ptr[uint8]](0):
+        n: uint32 = drv_cstrlen(inp)
+        if n > 3 and inp[n - 3] == 46 and inp[n - 2] == 97 and inp[n - 1] == 100:
+            n = n - 3
+        if n > 1000:
+            n = 1000
+        k: uint32 = 0
+        while k < n:
+            adc_out[k] = inp[k]
+            k = k + 1
+        adc_out[n] = 0
+        if n == drv_cstrlen(inp):
+            adc_puts("adderc: give the output's name with -o\n")
+            return 2
+        outp = &adc_out[0]
+
+    # the closure: the prelude, the run-time, then FILE and its imports (FILE
+    # last, so that an error at its end is not reported in the next file)
+    pc: uint32 = 0
+    while inp[pc] != 0 and pc < 1000:
+        drv_cand[pc] = inp[pc]
+        pc = pc + 1
+    drv_cand[pc] = 0
+    if drv_path_exists() == 0:
+        adc_puts("adderc: cannot read ")
+        adc_puts(inp)
+        adc_puts("\n")
+        return 3
+    drv_exp_add_reserved()
+    if adc_add_root("adderc_prelude") == 0:
+        adc_puts("adderc: the prelude is missing\n")
+        return 3
+    if th_format == TH_FMT_HMX:
+        if adc_add_root("user.rt.rt") == 0:
+            adc_puts("adderc: the run-time user/rt/rt.ad is missing\n")
+            return 3
+    pc = 0
+    while inp[pc] != 0 and pc < 1000:
+        drv_cand[pc] = inp[pc]
+        pc = pc + 1
+    drv_cand[pc] = 0
+    if drv_seen(0) == 0:
+        drv_process_file(0)
+    drv_merge_ordered()
+    n2: uint32 = drv_src_len
+    if drv_src_over != 0:
+        adc_puts("adderc: the program and its imports are larger than the compiler's buffer\n")
+        return 3
+    drv_src[n2] = 0
+
+    p_llvm_lane = 1
+    lex_init(&drv_src[0], n2)
+    if lex_tokenize() < 0:
+        adc_error_at(lex_err_line, cast[Ptr[uint8]](lex_err_text()))
+        adc_puts("\n")
+        return 1
+    parser_init()
+    prog: uint32 = parse_program()
+    if p_err != 0:
+        adc_error_at(p_err_line, "parse error\n")
+        return 1
+    adc_arena_codegen()
+    th_bail_fn = 0
+    th_emit_program(prog)
+    if cg_err == 0:
+        th_link()
+    if cg_err != 0:
+        l: uint32 = 0
+        if th_bail_fn != 0:
+            l = nd_line[th_bail_fn]
+        elif cg_err_node != 0:
+            l = cg_err_line()
+        if cg_err_reason == 100:
+            adc_error_at(l, th_err_msg)
+            if th_err_name_len != 0:
+                adc_puts(": ")
+                adc_putn(&strbuf[th_err_name_off], th_err_name_len)
+            if th_bail_fn != 0:
+                adc_puts(" (SSA reason ")
+                adc_putu(ssa_bail_reason)
+                if ssa_bail_line != 0:
+                    adc_puts(", at ")
+                    adc_where(ssa_bail_line)
+                adc_puts(")")
+        else:
+            adc_error_at(l, cast[Ptr[uint8]](cg_err_text()))
+            drv_err_dup_name()
+        adc_puts("\n")
+        return 1
+    fd: int32 = sys_open_write(outp)
+    if fd < 0:
+        adc_puts("adderc: cannot write ")
+        adc_puts(outp)
+        adc_puts("\n")
+        return 3
+    w: uint32 = 0
+    while w < th_img_len:
+        r: int64 = sys_write(fd, &th_img[w], cast[uint64](th_img_len - w))
+        if r <= 0:
+            sys_close(fd)
+            adc_puts("adderc: cannot write ")
+            adc_puts(outp)
+            adc_puts("\n")
+            return 3
+        w = w + cast[uint32](r)
+    sys_close(fd)
+    if verbose != 0:
+        adc_puts(outp)
+        adc_puts(": ")
+        adc_putu(th_img_len)
+        adc_puts(" bytes; code ")
+        adc_putu(th_len)
+        adc_puts(", data ")
+        adc_putu(th_data_len)
+        adc_puts(", bss ")
+        adc_putu(th_bss_len)
+        adc_puts("; ")
+        nl: uint32 = 0
+        q: uint32 = 0
+        while q < th_fn_n:
+            if th_fn_live[q] != 0:
+                nl = nl + 1
+            q = q + 1
+        adc_putu(nl)
+        adc_puts(" of ")
+        adc_putu(th_fn_n)
+        adc_puts(" functions; ")
+        adc_putu(drv_order_count)
+        adc_puts(" files, ")
+        adc_putu(tok_count)
+        adc_puts(" tokens, ")
+        adc_putu(nd_count)
+        adc_puts(" nodes\n")
+    return 0

@@ -141,6 +141,14 @@ Three checks keep that arrangement sound:
   correctness check. It is ~5.6× slower than gcc-`-O2` and is not being ground
   toward parity; LLVM carries release speed.
 
+- **Thumb-2, on the device** (`adder/adderc/ssa_thumb.ad`) — `adderc`, the
+  compiler that runs on a Hamnix Micro microcontroller: the same front end and
+  SSA IR as the LLVM lane, and a back end that writes Thumb-2 machine code and
+  the finished executable itself (no LLVM, assembler or linker). The LLVM
+  lane's language, the same answers (its execution fixtures and the
+  differential fuzzer, lane `adderc`); not fast yet. See
+  [`docs/adderc.md`](docs/adderc.md).
+
 ### Targets
 
 | Target | What it is |

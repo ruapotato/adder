@@ -16,6 +16,9 @@ agree with the C oracle (the same program in C, built by clang -O0):
           linked with rt_thumb.c, run under qemu-arm -cpu cortex-m7
   thumbz  the same at -Oz (host_ac -Oz: every function `minsize optsize`;
           clang -Oz)
+  adderc  adderc, the compiler that runs on a Hamnix Micro device, built for the
+          PC (scripts/adderc_host.sh; $ADDERC or build/adderc/adderc), writing a static
+          Linux ARM program itself (--linux); run under qemu-arm -cpu cortex-m7
 
 A lane that refuses a program cleanly ("reject") is counted, not failed.
 A lane that crashes, hangs or prints something else is a FAIL; the case is
@@ -47,7 +50,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import gen  # noqa: E402
 
-ALL_LANES = ["seed", "ad", "adopt", "llvm", "llvm0", "thumb", "thumbz"]
+ALL_LANES = ["seed", "ad", "adopt", "llvm", "llvm0", "thumb", "thumbz", "adderc"]
+ADDERC = Path(os.environ.get("ADDERC", REPO / "build" / "adderc" / "adderc"))
 HOST_AC = Path(os.environ.get("ADDER_HOST_AC", REPO / "build" / "cutover" / "host_ac.elf"))
 CLANG = os.environ.get("BENCH_CLANG") or (shutil.which("clang-19") and "clang-19") or "clang"
 THUMB_CF = ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m7", "-mfpu=fpv5-d16",
@@ -196,7 +200,18 @@ def lane_thumb(d, opt="-O2", name="thumb"):
     return run_bin(["qemu-arm", "-cpu", "cortex-m7", str(elf)])
 
 
+def lane_adderc(d):
+    elf = d / "adderc.bin"
+    rc, out, err = sh([str(ADDERC), "--linux", str(d / "p.ad"), "-o", str(elf)], COMPILE_TIMEOUT)
+    if compiler_crashed(rc, err):
+        return R("crash", detail="adderc: " + (first_err(err) if rc != "timeout" else "timeout"))
+    if rc != 0:
+        return R("reject", detail=first_err(err + out))
+    return run_bin(["qemu-arm", "-cpu", "cortex-m7", str(elf)])
+
+
 LANE_FN = {
+    "adderc": lane_adderc,
     "seed": lane_seed,
     "ad": lambda d: lane_ad(d, False),
     "adopt": lambda d: lane_ad(d, True),
@@ -305,10 +320,13 @@ def main():
         print(f"no {HOST_AC}: bootstrap it (scripts/_adder_cc.sh adder_cc_bootstrap)", file=sys.stderr)
         return 2
     if not shutil.which("qemu-arm"):
-        for ln in ("thumb", "thumbz"):
+        for ln in ("thumb", "thumbz", "adderc"):
             if ln in lanes:
                 print(f"qemu-arm missing: dropping the {ln} lane", file=sys.stderr)
                 lanes.remove(ln)
+    if "adderc" in lanes and not ADDERC.exists():
+        print(f"no {ADDERC}: build it (scripts/adderc_host.sh)", file=sys.stderr)
+        return 2
     if any(ln in ("ad", "adopt") for ln in lanes):
         import ad_codegen_host as ach
         ach.build_driver()

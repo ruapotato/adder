@@ -13,6 +13,10 @@
 #          (skipped with a note when qemu-arm or ld.lld is missing)
 #   thumbz the same at -Oz (host_ac -Oz: every function `minsize optsize`,
 #          clang -Oz); run wherever the thumb lane runs
+#   adderc adderc, the compiler that runs on a Hamnix Micro device (its Thumb-2
+#          back end ssa_thumb.ad, which writes the program itself), built for
+#          the PC by scripts/adderc_host.sh; --linux programs under qemu-arm.
+#          Wherever the thumb lane runs.
 #   ad     the self-hosted native backend (codegen.ad), through the host dump
 #          harness tests/fuzz/ad_codegen_host.py; `adopt` the same with --opt
 #
@@ -51,6 +55,14 @@ if ! command -v qemu-arm >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 
     have_thumb=0
     echo "$TAG note: no qemu-arm / ld.lld / ARM clang: thumb lane skipped"
 fi
+ADDERC=""
+if [ "$have_thumb" = 1 ]; then
+    if bash scripts/adderc_host.sh "$W/adderc" > "$W/adderc-build.log" 2>&1; then
+        ADDERC="$W/adderc/adderc"
+    else
+        echo "$TAG FAIL: adderc does not build ($W/adderc-build.log)"; tail -5 "$W/adderc-build.log"; exit 1
+    fi
+fi
 
 fails=0
 run_lane() {   # <lane> <src> <base>
@@ -67,6 +79,10 @@ run_lane() {   # <lane> <src> <base>
             $CLANG -O2 -w "$b.ll" scripts/adder_llvm_runtime.c -o "$b.llvm" >>"$b.llvm.log" 2>&1 \
                 || { echo "clang failed: $(grep -m1 error "$b.llvm.log")"; return 1; }
             timeout 20 "$b.llvm" >"$out" 2>&1 ;;
+        adderc)
+            timeout 120 "$ADDERC" --linux "$src" -o "$b.adderc" >"$b.adderc.log" 2>&1 \
+                || { echo "adderc failed: $(head -c 300 "$b.adderc.log")"; return 1; }
+            timeout 20 qemu-arm -cpu cortex-m7 "$b.adderc" >"$out" 2>&1 ;;
         ad|adopt)
             timeout 300 python3 - "$src" "$lane" "$b" >"$out" 2>"$b.$lane.log" <<'PY' || { echo "native lane: $(tail -c 300 "$b.$lane.log")"; return 1; }
 import sys
@@ -106,12 +122,13 @@ for src in "${srcs[@]}"; do
     lanes="$(sed -n 's/^# lanes: *//p' "$src" | head -1)"
     [ -n "$lanes" ] || lanes="seed llvm thumb"
     if grep -q '^# rules: current' "$src"; then lanes="llvm thumb"; fi
-    lanes="$(echo " $lanes " | sed 's/ thumb / thumb thumbz /')"
+    lanes="$(echo " $lanes " | sed 's/ thumb / thumb thumbz adderc /')"
     # `# expect-error: RE`: every lane must refuse the program with a message
     # matching RE (a construct that used to be miscompiled silently).
     experr="$(sed -n 's/^# expect-error: *//p' "$src" | head -1)"
     for lane in $lanes; do
         if [ "${lane#thumb}" != "$lane" ] && [ "$have_thumb" = 0 ]; then continue; fi
+        if [ "$lane" = adderc ] && [ "$have_thumb" = 0 ]; then continue; fi
         b="$W/$name"
         if [ -n "$experr" ]; then
             if why="$(run_lane "$lane" "$src" "$b")"; then
