@@ -27,10 +27,12 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_exit(code: uint64)
-# this program's heap, made at least `bytes` long: where it starts (the same
-# every time), 0 when there is no memory (Hamnix Micro: user/rt/rt.ad, the
-# block grows with hmicro_brk; the PC: scripts/adderc_host_sys.c)
-extern def hmicro_heap(bytes: uint64) -> uint64
+# a block of memory of this program's own beside the one it was loaded into,
+# made at least `bytes` long and placed where it can grow to `reach`: its
+# address, which may change when it grows (the contents go with it), or a
+# negative errno (Hamnix Micro: user/rt/rt.ad, system call 530; the PC:
+# scripts/adderc_host_sys.c)
+extern def hmicro_seg(bytes: uint64, reach: uint64) -> int64
 
 # ---- the Linux system calls of the import-merging driver ----------------
 # open=2 read=0 write=1 close=3 readlink=89 exit=60; files adderc carries are
@@ -102,8 +104,35 @@ def adcx_sys3(nr: uint64, a0: uint64, a1: uint64, a2: uint64) -> int64:
 # take the size the program being compiled needs: a group grows when its
 # table is full (adc_grow, called where the compiler used to refuse the
 # program), and the text and the tokens are given back once the program is
-# parsed.  The heap is the program's own block, which the kernel lets grow
-# (hmicro_heap); what a compile takes is the largest it reached (-v says).
+# parsed.  The heap is a second block of memory of the program's (hmicro_seg),
+# which the kernel lets grow; what a compile takes is the largest it reached
+# (-v says).  It is asked for ADC_FIRST bytes at once (on a board with
+# external RAM that is where a block of this size goes, placed so that it
+# can grow to ADC_REACH without moving); when it does move, every table's
+# pointer is set again, and the lexer's into the text.
+ADC_FIRST: uint32 = 327680
+ADC_REACH: uint32 = 4194304
+adc_have: uint32 = 0                # bytes of heap the kernel gave
+
+
+def adc_heap(bytes: uint32) -> uint64:
+    if bytes < ADC_FIRST:
+        bytes = ADC_FIRST
+    if bytes <= adc_have:
+        return adc_base
+    reach: uint32 = ADC_REACH
+    if reach < bytes:
+        reach = bytes
+    r: int64 = hmicro_seg(cast[uint64](bytes), cast[uint64](reach))
+    if r <= 0:
+        return 0
+    adc_have = bytes
+    nb: uint64 = cast[uint64](r)
+    if adc_base != 0 and nb != adc_base and lex_src != cast[Ptr[uint8]](0):
+        lex_src = cast[Ptr[uint8]](cast[uint64](lex_src) - adc_base + nb)
+    return nb
+
+
 adc_base: uint64 = 0
 adc_top: uint32 = 0                 # bytes of the heap in use
 adc_peak: uint32 = 0
@@ -137,7 +166,7 @@ def adc_relayout() -> uint32:
         total = total + adc_bytes(i, adc_want[adc_grp[i]])
         i = i + 1
     if up != 0:
-        b: uint64 = hmicro_heap(cast[uint64](total))
+        b: uint64 = adc_heap(total)
         if b == 0:
             adc_oom = 1
             return 0

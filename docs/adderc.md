@@ -136,10 +136,11 @@ parsed, the text and the tokens are given back and the nodes move down
 (`adc_before_codegen`). Comments are not copied into the merged text (every
 line keeps its number), and a token's type and a node's kind are bytes.
 
-The heap is the program's own block, grown with `hmicro_heap`
-(Hamnix Micro's `user/rt/rt.ad`; the PC build has a reservation in
-`scripts/adderc_host_sys.c`, which `ADDERC_HEAP_MAX=BYTES` makes as small as
-a device's). `adderc -v` says how much a compile took: 517 KB for a program
+The heap is a second block of memory of the program's, `hmicro_seg`
+(Hamnix Micro's `user/rt/rt.ad`: the kernel lets it grow, and may move it;
+then every table's pointer is set again). The PC build has its own in
+`scripts/adderc_host_sys.c`: `ADDERC_HEAP_MAX=BYTES` makes it as small as a
+device's, `ADDERC_HEAP_MOVE=1` moves it at every growth. `adderc -v` says how much a compile took: 517 KB for a program
 of a hundred lines with Hamnix Micro's run-time (7,200 tokens, 3,200 nodes),
 2.1 MB for Hamnix Micro's `ls` (36,000 tokens, 18,500 nodes). What the heap
 cannot hold is refused with "out of memory: the program is too large to

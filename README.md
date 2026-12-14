@@ -146,7 +146,9 @@ Three checks keep that arrangement sound:
   SSA IR as the LLVM lane, and a back end that writes Thumb-2 machine code and
   the finished executable itself (no LLVM, assembler or linker). The LLVM
   lane's language, the same answers (its execution fixtures and the
-  differential fuzzer, lane `adderc`); not fast yet. See
+  differential fuzzer, lane `adderc`). Values in registers (a linear
+  scan), 32-bit operations where a value is one word, 16-bit encodings:
+  smaller than clang -O2's code, about half its speed. See
   [`docs/adderc.md`](docs/adderc.md).
 
 ### Targets

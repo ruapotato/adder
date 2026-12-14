@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adderc's register allocator (ssa_thumb.ad, th_allocate; found by the
+# differential fuzzer, seed 2288 of --profile llvm, 2026-12-14): the values
+# that begin at the end of a block are the phis of its successors.  One of
+# them (p3's) took over the register of its own incoming value, which is read
+# for the last time on that edge, and was then put out of its register again
+# by a two-word phi (p4's) that began at the same place and lives less long:
+# the register went back to the free ones while the incoming value was still
+# in it, the two-word phi got it, and the edge wrote p4's high word over p3
+# before p3 was stored.  fn2 then compared a wrong p3 and returned NaN.
+# A value that began at this very place is no longer put out.
+# The program is the fuzzer's, cut down by its reducer; the answer is the
+# thumbv7em LLVM lane's.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+
+class S1:
+    f0: uint32
+
+g1: uint32 = 7
+ga2: Array[2, uint8]
+g2d3: Array[3, Array[4, int64]]
+
+def fn2(p0: float32, p1: uint32, p2: float64, p3: int16, p4: uint64) -> float32:
+    lsa17: Array[2, S1]
+    lsa17[0].f0 = cast[uint32](0)
+    lsa17[1].f0 = cast[uint32](0)
+    sp18: Ptr[S1] = &lsa17[1]
+    i19: int32 = 0
+    while i19 < cast[int32](2):
+        i19 = i19 + 1
+        if ((i19 * i19) > (i19 // (((cast[int32](-1202310910)) & 63) + 2))):
+            k22: int8 = cast[int8](-97)
+        elif ((i19 < i19) and (p3 >= p3)):
+            k23: float32 = p0
+        elif ((cast[int8](1) > p3) or (ga2[0] >= ga2[cast[int64](cast[uint64](p1) % cast[uint64](2))] != cast[uint8](15))):
+            if (p4 < p4):
+                continue
+    if ((cast[float64](p0) + (p2 + p2)) != cast[float64](cast[uint16](cast[uint16](64) - cast[uint16](0)))):
+        p0 = cast[float32](cast[int64]((not (cast[int16](32766) > cast[int16](16383) > p3))))
+    else:
+        k27: int32 = cast[int32](-943921427)
+        if (sp18[0].f0 >= lsa17[cast[int64](cast[uint64](p3) % cast[uint64](2))].f0):
+            k27 &= cast[int32]((k27 <= cast[int64](g2d3[2][2])))
+        elif ((ga2[1] >= cast[uint8](100)) and (p0 == cast[float32](1000000.0))):
+            k28: int8 = cast[int8]((g2d3[cast[int64](cast[uint64](p1) % cast[uint64](3))][cast[int64](cast[uint64](p4) % cast[uint64](4))] >> ((cast[int64](p3)) & 63)))
+    return ((cast[float32](16777217.0) + (cast[float32](0.0) / p0)) + -(p0))
+
+def main() -> int32:
+    r: float32 = fn2(cast[float32](1.0), g1, 1.5, cast[int16]((cast[int32](0x7ffffffe) // (((0x3c6ae4d9) & cast[int32](63)) + cast[int32](3)))), cast[uint64](cast[int8](~(cast[int8](-19)))))
+    if r != r:
+        pr(999)
+    else:
+        pr(cast[uint64](cast[int64](r)))
+    return 0

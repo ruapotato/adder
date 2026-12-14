@@ -1243,6 +1243,7 @@ TF_LOC: uint32 = 0x100000         # shares the place of thv_al, but is not the s
 TF_BORROW: uint32 = 0x200000      # is computed in the register of the phi it flows into
 TF_PIN: uint32 = 0x400000         # a phi whose register such a value uses: it keeps it
 TF_GAVE: uint32 = 0x800000        # its register went on to the value that read it last
+TF_LOW: uint32 = 0x1000000        # live before the place it is computed at (around a loop)
 
 
 def th_z(v: uint32) -> uint32:
@@ -2248,6 +2249,7 @@ def th_live_in(v: uint32, b: uint32):
         x: uint32 = thb_bwl[n]
         if thv_start[v] > thb_bstart[x]:
             thv_start[v] = thb_bstart[x]
+            thv_f[v] = thv_f[v] | TF_LOW
         th_extend(v, thb_bend[x])
         pl: uint32 = sb_pred_head[x]
         while pl != 0:
@@ -2436,10 +2438,11 @@ def th_allocate():
                 th_nactive = th_nactive + 1
                 v3 = thv_vnext[v3]
                 continue
-            if need == 1:
+            if need == 1 and (thv_f[v3] & TF_LOW) == 0:
                 # a one-word value takes the register of a value read here for
                 # the last time (an operand of v3; at a branch, a value that
-                # ends on this edge): the lowest such
+                # ends on this edge): the lowest such.  (Not a value that is
+                # live before this place: it does not begin here.)
                 cand: uint32 = 0
                 a = 0
                 while a < th_nactive:
@@ -2465,7 +2468,9 @@ def th_allocate():
                 a = 0
                 while a < th_nactive:
                     o2: uint32 = thv_active[a]
-                    if th_rlo(o2) != 0xFF and thv_end[o2] > thv_end[v3] and (thv_f[o2] & (TF_BORROW | TF_PIN | TF_GAVE)) == 0:
+                    # (not one that began at this very place: its register may
+                    # be one a value still read here gave it)
+                    if th_rlo(o2) != 0xFF and thv_end[o2] > thv_end[v3] and thv_start[o2] < p and (thv_f[o2] & (TF_BORROW | TF_PIN | TF_GAVE)) == 0:
                         have: uint32 = 1
                         if th_rhi(o2) != 0xFF:
                             have = 2
