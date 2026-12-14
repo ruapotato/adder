@@ -36,24 +36,67 @@ checks it against the hardware's answers.
 
 ## The code
 
-Values are the IR's: every integer the 64-bit word (a register pair), an i1
-the word 0 or 1, a float32 its bits in the low word, a float64 its 8 bytes.
-Every value that needs one has an 8-byte stack slot; liveness over the CFG
-and a linear scan let dead values' slots be reused. Each operation loads its
-operands into r0:r1 and r2:r3 and stores its result. Constants and the
-addresses of globals, functions and stack arrays are made again at each use.
-Where a value is known to be a 32-bit one (a narrowing, a narrow load, a
-comparison) the 32-bit instructions are used: `UDIV`/`SDIV` for division,
-`VCVT` for conversions; otherwise the prelude's functions. Phis are copies on
-the edges, through temporaries. No register allocation across operations
-yet: correct before fast.
+Per function, a few passes over the SSA values before any code is written
+(`th_analyse`):
+
+* **constants and copies.** An operation on constants is folded; a branch on
+  a constant goes one way and the blocks nothing reaches are left out; a
+  phi whose incoming values are all one value, and a narrowing that changes
+  nothing, share that value's place.
+* **what is known of each value** (`thv_f`): z, it is below 2^z, and s, it
+  is the sign extension of its low s bits, carried through the operations
+  to a fixed point (a phi starts as nothing and takes what flows in, in
+  steps of 8, 16 and 32 bits). With z <= 32 the high word of the 64-bit
+  word is 0, with s <= 32 it is the sign of the low word.
+* **which values need two words**: one whose high word is 0 or the sign, or
+  is never read by anything, is kept as **one 32-bit word**, and its
+  operations are the 32-bit ones (`ADD`, `UDIV`, `LSR`...). The 32-bit wrap
+  of the language leaves almost every value of a program that way; a
+  `uint64` or `float64` is two words.
+* **what is dead**, and **what is computed inside its user**: a compare in
+  the branch that uses it (`CMP` + `Bcc`, or `CBZ`/`CBNZ`), a sum that is
+  only an address in the load or store (`[rn, #imm]`, `[rn, rm, LSL #k]`,
+  `[sp, #imm]` for a stack array), a constant as an immediate.
+
+Then a **linear scan** over the live intervals gives each value a register,
+r4 to r11 (two for a two-word value), while there is one, else a stack
+slot; when none is free the value that lives longest goes to a slot. A
+value read for the last time gives its register to the result, and the value
+a loop computes for its phi is computed in the phi's register (`i = i + 1`
+is one `ADDS`). r0 to r3 and r12 are scratch. A function that names globals
+three times or more keeps the address of .data in r7 and reaches them with
+`[r7, #offset]` (the small globals are laid out first); else an address is
+`MOVW`/`MOVT`/`ADD pc`. Phis are copies on the edges, done as one parallel
+move. A block that only branches on a phi (what `a and b` leaves behind) is
+branched past by the predecessors that know the answer, and the last
+compare of such a condition is done in its own block's branch.
+
+The 16-bit encodings are used wherever they exist, and each function is
+emitted twice: once with every branch long, then with the branches that
+turned out near in their 16-bit form (they only come nearer).
 
 Calling convention: every argument an 8-byte slot at the caller's sp, the
-result in r0:r1, {r4, lr} saved, sp fixed after the prologue. Only code
+result in r0:r1; the caller writes an argument's high word only when the
+function called reads it (`th_fn_phi`: a parameter of a 32-bit type is cut
+at the entry and its high word never read); a function saves the registers
+of r4..r11 it uses and lr, and keeps sp fixed after its prologue. Only code
 adderc wrote calls code adderc wrote; the Hamnix Micro routines that are not
 Adder (`hmicro_syscall`, the heap bounds, the stack size, the atomics) and the
 entry point are machine code in the back end (`th_emit_builtin`,
-`th_emit_start`).
+`th_emit_start`). 64-bit division and the 64-bit integer <-> float64
+conversions are the prelude's functions; floats are computed in the VFP
+registers but kept in core registers between operations.
+
+Measured 2026-12-14 (`scripts/adderc_bench.sh`, `tests/adderc_bench/bench.ad`:
+a sieve, a sort, CRC-32, recursion, a string search, 64-bit arithmetic, a
+matrix product, a struct array; qemu-arm, instructions counted):
+
+| | code | instructions |
+|--|--|--|
+| adderc before (a stack slot per value) | 19,980 bytes | 45,752,035 |
+| adderc now | 2,492 bytes | 5,866,795 |
+| LLVM lane, clang -O2 (with its run-time) | 11,488 bytes of text | 2,457,869 |
+| LLVM lane, clang -Oz | 5,376 bytes of text | 3,161,210 |
 
 The executable (`th_link`): ELF32, everything PC-relative, globals laid out
 again at their natural alignment, `R_ARM_RELATIVE` for data words that hold
@@ -70,6 +113,8 @@ note with the board's name, `PT_GNU_STACK`, the heap after .bss);
   programs; adderc's output must match the C oracle like every lane, and so
   the thumb lane's.
 * Hamnix Micro's `tests/adderc/run.sh`: on the device, in its emulators.
+* `scripts/adderc_bench.sh`: size and instruction count against the LLVM
+  lane (above); the outputs must be the same.
 
 ## Memory on the device
 
