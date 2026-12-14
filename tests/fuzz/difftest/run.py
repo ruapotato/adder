@@ -4,7 +4,12 @@
 """tests/fuzz/difftest/run.py -- differential testing of every Adder lane.
 
 Each program from gen.py is compiled and run several ways; the outputs must
-agree with the C oracle (the same program in C, built by clang -O0):
+agree with the C oracle (the same program in C, built by clang -O0). There
+are two oracles, because the language has two sets of integer rules
+(LANGUAGE.md "Signedness of operations", "The frozen bootstrap"; gen.py):
+the lanes seed, ad and adopt are frozen at the rules of before 2026-12-07
+and are compared with the "frozen" oracle (p_frozen.c), every other lane
+with the "current" one (p.c). The Adder source is the same for both.
 
   seed    the Python seed, x86_64-linux, run on the host
   ad      the self-hosted compiler's native x86_64 backend (codegen.ad),
@@ -30,6 +35,7 @@ lane's output.
   python3 tests/fuzz/difftest/run.py --quick          # CI size: 30 programs, profile llvm
   python3 tests/fuzz/difftest/run.py --one 1234 --keep  # rerun one seed
   python3 tests/fuzz/difftest/run.py --no-float32 --lanes llvm,thumb ...
+  python3 tests/fuzz/difftest/run.py --emit-c 1234 --rules frozen
 
 Exit status: 0 = no failure, 1 = at least one failure.
 """
@@ -52,6 +58,15 @@ sys.path.insert(0, str(HERE.parent))
 import gen  # noqa: E402
 
 ALL_LANES = ["seed", "ad", "adopt", "llvm", "llvm0", "thumb", "thumbz", "adderc", "adderc32"]
+# The frozen bootstrap (the Python seed, the hand-written x86_64 back end)
+# keeps the integer rules of before 2026-12-07; the others follow LANGUAGE.md.
+FROZEN_LANES = ("seed", "ad", "adopt")
+ORACLE = {"current": "c", "frozen": "cfrozen"}      # rule set -> result name
+ORACLE_SRC = {"current": "p.c", "frozen": "p_frozen.c"}
+
+
+def lane_rules(ln):
+    return "frozen" if ln in FROZEN_LANES else "current"
 ADDERC = Path(os.environ.get("ADDERC", REPO / "build" / "adderc" / "adderc"))
 HOST_AC = Path(os.environ.get("ADDER_HOST_AC", REPO / "build" / "cutover" / "host_ac.elf"))
 CLANG = os.environ.get("BENCH_CLANG") or (shutil.which("clang-19") and "clang-19") or "clang"
@@ -108,14 +123,15 @@ def compiler_crashed(rc, err):
 
 
 # ----------------------------------------------------------------- lanes
-def lane_c(d):
+def lane_c(d, rules="current"):
     # clang -O0: gcc folds `(double)(int16_t)(-x)` into `-(double)x`, which is
     # -0.0 for x == 0 even at -O0, and so produced wrong expected values.
+    exe = d / (ORACLE[rules] + ".bin")
     rc, out, err = sh([CLANG, "-O0", "-w", "-fwrapv", "-fno-strict-aliasing",
-                       "-ffp-contract=off", "-o", str(d / "c.bin"), str(d / "p.c")], COMPILE_TIMEOUT)
+                       "-ffp-contract=off", "-o", str(exe), str(d / ORACLE_SRC[rules])], COMPILE_TIMEOUT)
     if rc != 0:
         return R("crash", detail="oracle does not compile: " + first_err(err))
-    return run_bin([str(d / "c.bin")])
+    return run_bin([str(exe)])
 
 
 def lane_seed(d):
@@ -230,27 +246,33 @@ def check(seed, features, lanes, workroot, keep, size):
     if d.exists():
         shutil.rmtree(d)
     d.mkdir(parents=True)
-    a, c = gen.Program(seed, features, size).render()
+    # one Adder text, and the C oracle of each rule set a lane here follows
+    a, c_cur, c_frozen = gen.Program(seed, features, size).render_both()
     (d / "p.ad").write_text(a)
-    (d / "p.c").write_text(c)
-    res = {"c": lane_c(d)}
+    ctext = {"current": c_cur, "frozen": c_frozen}
+    res = {}
+    for rules in oracle_rules(lanes):
+        (d / ORACLE_SRC[rules]).write_text(ctext[rules])
+        res[ORACLE[rules]] = lane_c(d, rules)
+    if any(r.kind == "runfail" and "timeout" in r.detail for r in res.values()):
+        # the program itself runs too long (calls nested in loops multiply):
+        # nothing to compare against
+        if not keep:
+            shutil.rmtree(d, ignore_errors=True)
+        return seed, [], {name: ("skip", "") for name in res}
     for ln in lanes:
         try:
             res[ln] = LANE_FN[ln](d)
         except Exception as e:  # never let one lane kill the run
             res[ln] = R("crash", detail=f"harness exception: {e!r}")
-    ref = res["c"]
     fails = []
-    if ref.kind == "runfail" and "timeout" in ref.detail:
-        # the program itself runs too long (calls nested in loops multiply):
-        # nothing to compare against
-        if not keep:
-            shutil.rmtree(d, ignore_errors=True)
-        return seed, [], {"c": ("skip", "")}
-    if ref.kind != "ok":
-        fails.append(("c", ref.kind + " " + ref.detail))
+    for rules in oracle_rules(lanes):
+        ref = res[ORACLE[rules]]
+        if ref.kind != "ok":
+            fails.append((ORACLE[rules], ref.kind + " " + ref.detail))
     for ln in lanes:
         r = res[ln]
+        ref = res[ORACLE[lane_rules(ln)]]
         if r.kind in ("crash", "runfail"):
             fails.append((ln, f"{r.kind}: {r.detail}"))
         elif r.kind == "ok" and ref.kind == "ok" and r.key() != ref.key():
@@ -261,6 +283,11 @@ def check(seed, features, lanes, workroot, keep, size):
         shutil.rmtree(d, ignore_errors=True)
     summary = {ln: (r.kind, r.detail if r.kind == "reject" else "") for ln, r in res.items()}
     return seed, fails, summary
+
+
+def oracle_rules(lanes):
+    """The rule sets whose oracle the given lanes need (current first)."""
+    return [rs for rs in gen.RULES if any(lane_rules(ln) == rs for ln in lanes)] or ["current"]
 
 
 def describe_diff(ref, r, src=""):
@@ -294,6 +321,9 @@ def main():
     ap.add_argument("--out", default=str(REPO / "build" / "difftest"))
     ap.add_argument("--emit", type=int, help="print the Adder source for this seed and exit")
     ap.add_argument("--emit-c", type=int, help="print the C oracle for this seed and exit")
+    ap.add_argument("--rules", default="current", choices=gen.RULES,
+                    help="the rule set of the oracle --emit-c prints (default current;"
+                    " frozen: what the lanes " + ", ".join(FROZEN_LANES) + " are compared with)")
     ap.add_argument("--profile", default="all",
                     help="feature set(s), comma separated: " + ", ".join(sorted(gen.PROFILES))
                     + " (llvm: inside the LLVM lane's subset; seed: avoid the seed's known"
@@ -311,7 +341,8 @@ def main():
     features = [f for f in gen.ALL_FEATURES
                 if f not in off and not getattr(args, "no_" + f.replace("-", "_"))]
     if args.emit is not None or args.emit_c is not None:
-        a, c = gen.Program(args.emit if args.emit is not None else args.emit_c, features, args.size).render()
+        a, c = gen.Program(args.emit if args.emit is not None else args.emit_c, features, args.size,
+                           args.rules).render()
         sys.stdout.write(a if args.emit is not None else c)
         return 0
     lanes = [x for x in args.lanes.split(",") if x]
@@ -356,8 +387,8 @@ def main():
                 print(f"FAIL seed {seed}: " + "; ".join(f"{ln}: {w}" for ln, w in fails), flush=True)
     dt = time.time() - t0
     print(f"\n{len(seeds)} programs in {dt:.0f}s, {nfail} failing (cases in {workroot})")
-    for ln in ["c"] + lanes:
-        print(f"  {ln:6s} " + " ".join(f"{k}={v}" for k, v in sorted(stats[ln].items())))
+    for ln in [ORACLE[rs] for rs in oracle_rules(lanes)] + lanes:
+        print(f"  {ln:7s} " + " ".join(f"{k}={v}" for k, v in sorted(stats[ln].items())))
     for ln in lanes:
         for why, n in reasons[ln].most_common(4):
             print(f"    {ln} reject x{n}: {why}")

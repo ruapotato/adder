@@ -3,18 +3,40 @@
 """tests/fuzz/difftest/gen.py -- random, well-defined Adder programs, each
 rendered twice: as Adder source and as an equivalent C program (the oracle).
 
-Every generated program is free of undefined behaviour under the Adder value
-model (LANGUAGE.md, docs/cortex_m7.md):
+The Adder text is one; the C oracle exists for two rule sets, because the
+language has two (LANGUAGE.md "Signedness of operations" and "The frozen
+bootstrap"):
 
-  * every integer value is a 64-bit two's-complement word; a load sign- or
-    zero-extends by the declared type, a store truncates to it, and
-    `cast[T](x)` truncates and re-extends;
-  * arithmetic is done in 64 bits and wraps; `/ % >> < <= > >=` are signed
-    or unsigned by C's usual arithmetic conversions on Adder's widths
-    (LANGUAGE.md "Signedness of operations": `-x`, `~x`, `x >> n` have x's
-    type, `a op b` and `a if c else b` the common type, see common_type);
+  "current"  the rules of LANGUAGE.md since 2026-12-07, which the LLVM lane,
+             thumbv7em and adderc follow: an operand narrower than 32 bits is
+             promoted to int32; `a op b` and `a if c else b` are done in the
+             common type of the promoted operands, `-x`, `~x`, `x << n`,
+             `x >> n` in the promoted type of x; an operation in a 32-bit
+             type wraps at 32 bits; the operands of a comparison and of
+             `/ // %` are converted to that type first, which also decides
+             signed or unsigned; an untyped literal takes the other
+             operand's type (an expression of literals only is an int64);
+             an integer -> float conversion is signed or unsigned by the
+             operand's type under these rules.
+  "frozen"   the rules before that date, which the Python seed and the
+             hand-written x86_64 back end keep for ever: arithmetic is done
+             on the 64-bit words and wraps at 64 bits; `/ % >> < <= > >=`
+             are signed or unsigned by the common type of the operands'
+             declared (unpromoted) types.
+
+In both, every generated program is free of undefined behaviour under the
+Adder value model (LANGUAGE.md, docs/cortex_m7.md):
+
+  * every integer value is held in a 64-bit two's-complement word; a load
+    sign- or zero-extends by the declared type, a store truncates to it,
+    and `cast[T](x)` truncates and re-extends;
   * division and modulo truncate towards zero; divisors are never zero and
-    never -1 under a minimum dividend; shift counts are 0..63;
+    never -1 under a minimum dividend (in either rule set); shift counts
+    are 0..63, also for a 32-bit left operand: LANGUAGE.md does not say
+    what a count of 32 or more gives there, and the "current" oracle models
+    what the lanes do (the shift is done on the 64-bit word of the left
+    operand and the result is cut to the type: `u32 << 40` is 0, `i32 >> 40`
+    is 0 or -1);
   * float operations are IEEE; a float is converted to an integer only after
     it is clamped into the target's range;
   * operands are side-effect free (calls inside expressions go to functions
@@ -25,10 +47,18 @@ model (LANGUAGE.md, docs/cortex_m7.md):
 The program prints one line per checked value (a decimal uint64; floats as
 their IEEE bit pattern, any NaN as one canonical pattern).
 
-Usage as a module: `Program(seed, features).render()` -> (adder_src, c_src).
+The generator makes the same random draws in the same order for both rule
+sets, so the Adder text does not depend on the rule set. The C text is built
+once, with the places where the rule sets differ marked (see dual()), and
+resolved for one rule set at the end.
+
+Usage as a module: `Program(seed, features, size, rules).render()` ->
+(adder_src, c_src) for that rule set ("current" by default);
+`Program(...).render_both()` -> (adder_src, c_current, c_frozen).
 """
 
 import random
+import re
 
 INT_TYPES = ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"]
 FLOAT_TYPES = ["float64", "float32"]
@@ -125,15 +155,88 @@ def common_type(a, b):
     return sg if BITS[sg] > BITS[un] else un
 
 
+RULES = ("current", "frozen")
+
+# The static type of an expression of literals only under the current rules:
+# it takes the other operand's promoted type; alone it is an int64.
+U = "untyped"
+
+
+def promote(st):
+    """C's integer promotion (LANGUAGE.md): a type narrower than 32 bits
+    (and bool) becomes int32."""
+    if st == U:
+        return U
+    return "int32" if BITS[st] < 32 else st
+
+
+def common_st(a, b):
+    """The type `a op b` is done in under the current rules: the common type
+    of the promoted types; an untyped operand takes the other one's."""
+    a, b = promote(a), promote(b)
+    if a == U:
+        return b
+    if b == U:
+        return a
+    return common_type(a, b)
+
+
+def st_signed(st):
+    return st == U or is_signed(st)
+
+
+def kwrap(T, body):
+    """C text that cuts the uint64_t `body` to the promoted type T and extends
+    it again (nothing to do for a 64-bit or untyped T)."""
+    if T == U or BITS[T] == 64:
+        return body
+    return f"((uint64_t)({CTYPE[T]})({body}))"
+
+
+def dual(ftmpl, ktmpl, *kids):
+    """C text for both rule sets: ftmpl is the frozen oracle's text, ktmpl the
+    current one's, each with one `@` per sub-expression of `kids`, in the
+    same order. Only the text between the sub-expressions is stored twice
+    (between marker characters), so nesting does not multiply the text;
+    resolve() picks one side."""
+    fs, ks = ftmpl.split("@"), ktmpl.split("@")
+    assert len(fs) == len(ks) == len(kids) + 1, (ftmpl, ktmpl)
+    out = []
+    for i, (f, k) in enumerate(zip(fs, ks)):
+        out.append(f if f == k else f"\x01{f}\x02{k}\x03")
+        if i < len(kids):
+            out.append(kids[i])
+    return "".join(out)
+
+
+_DUAL = re.compile("\x01([^\x01-\x03]*)\x02([^\x01-\x03]*)\x03")
+
+
+def resolve(text, rules):
+    """The C text of one rule set."""
+    g = 2 if rules == "current" else 1
+    out = _DUAL.sub(lambda m: m.group(g), text)
+    assert not re.search("[\x01-\x03]", out)
+    return out
+
+
 class E:
     """A generated expression: Adder text, C text, Adder type.
 
     C text of an integer or bool expression is a uint64_t-valued expression
-    holding the 64-bit word; of a float expression a double/float value."""
-    __slots__ = ("a", "c", "t", "lit")
+    holding the 64-bit word; of a float expression a double/float value.
+    It carries both rule sets (see dual()).
 
-    def __init__(self, a, c, t, lit=None):
+    `t` is the type the generator asked for (the frozen rules' type); `st` is
+    the expression's static type under the current rules (LANGUAGE.md's
+    table: U for an expression of literals only, int32 for an operation on
+    narrow operands, ...). Under the current rules the C text holds the
+    value sign- or zero-extended from `st`."""
+    __slots__ = ("a", "c", "t", "lit", "st")
+
+    def __init__(self, a, c, t, lit=None, st=None):
         self.a, self.c, self.t, self.lit = a, c, t, lit
+        self.st = t if st is None else st
 
 
 class Struct:
@@ -161,7 +264,10 @@ class Func:
 
 
 class Program:
-    def __init__(self, seed, features=None, size=1.0):
+    def __init__(self, seed, features=None, size=1.0, rules="current"):
+        if rules not in RULES:
+            raise ValueError(f"rules must be one of {RULES}")
+        self.rules = rules
         self.r = random.Random(seed)
         self.seed = seed
         self.f = set(ALL_FEATURES if features is None else features)
@@ -243,7 +349,7 @@ class Program:
         if self.chance(0.15) and v >= 0:
             txt = hex(v)
         if bare and 0 <= v < (1 << 31):
-            return E(txt, f"(uint64_t)({cval})", t, lit=v)
+            return E(txt, f"(uint64_t)({cval})", t, lit=v, st=U)
         return E(f"cast[{t}]({txt})", f"(uint64_t)({CTYPE[t]})({cval})", t)
 
     @staticmethod
@@ -466,11 +572,16 @@ class Program:
             # `-x` / `~x` keep x's type (and its 64-bit word is not narrowed)
             e = self.typed(self.int_expr(t, depth - 1))
             op = r.choice(["-", "~"])
+            # current rules: done in the promoted type of x, and wrapped
+            T = promote(e.st)
             if self.chance(0.3):
-                return E(f"cast[{t}]({op}({e.a}))", f"((uint64_t)({CTYPE[t]})({op}({e.c})))", t)
+                return E(f"cast[{t}]({op}({e.a}))",
+                         dual(f"((uint64_t)({CTYPE[t]})({op}(@)))",
+                              f"((uint64_t)({CTYPE[t]})({kwrap(T, f'({op}(@))')}))", e.c), t)
             # (literals only stay untyped: e.lit is not None marks it)
-            return E(f"({op}({e.a}))", f"((uint64_t)({op}({e.c})))", t,
-                     lit=0 if e.lit is not None else None)
+            return E(f"({op}({e.a}))",
+                     dual(f"((uint64_t)({op}(@)))", kwrap(T, f"((uint64_t)({op}(@)))"), e.c), t,
+                     lit=0 if e.lit is not None else None, st=T)
         if k < 0.74:
             # conversion from another integer type
             st = r.choice(INT_TYPES)
@@ -497,8 +608,13 @@ class Program:
             c = self.bool_expr(depth - 1)
             x = self.typed(self.int_expr(t, depth - 1))
             y = self.typed(self.int_expr(t, depth - 1))
-            # a conditional of two arms of type t has type t
-            return E(f"({x.a} if {c.a} else {y.a})", f"((uint64_t)(({c.c}) ? ({x.c}) : ({y.c})))", t)
+            # a conditional of two arms of type t has type t (current rules:
+            # the common type of the arms, each converted to it)
+            T = common_st(x.st, y.st)
+            return E(f"({x.a} if {c.a} else {y.a})",
+                     dual("((uint64_t)((@) ? (@) : (@)))",
+                          f"((uint64_t)((@) ? ({kwrap(T, '(@)')}) : ({kwrap(T, '(@)')})))",
+                          c.c, x.c, y.c), t, st=T)
         if k < 0.93:
             e = self.pure_call(t, depth - 1)
             if e is not None:
@@ -542,20 +658,22 @@ class Program:
             off = r.choice([1, 2, 3])
             # divisor = (d & m) + off, optionally negated (never -1 when signed
             # -- off >= 2 then -- so INT64_MIN / -1 cannot happen)
-            da = f"(({d.a}) & {self.lit_txt(t, m)}) + {self.lit_txt(t, off)}"
+            ma, mst = self.lit_ts(t, m)
+            oa, ost = self.lit_ts(t, off)
+            da = f"(({d.a}) & {ma}) + {oa}"
             dc = f"((({d.c}) & {m}ULL) + {off}ULL)"
+            # (1..130 in any promoted type: the same text for both rule sets)
+            dst = common_st(common_st(d.st, mst), ost)
             if s and r.random() < 0.3:
                 off2 = r.choice([2, 3])
                 da = f"cast[{t}](-((({d.a}) & {self.lit_txt(t, m)}) + {self.lit_txt(t, off2)}))"
                 # the cast is the oracle's too: for int8, -(127 + 3) wraps
                 # to 126 (it can never wrap to 0 or -1)
                 dc = f"((uint64_t)({CTYPE[t]})(-((({d.c}) & {m}ULL) + {off2}ULL)))"
+                dst = t
             cop = "%" if op == "%" else "/"
-            if s:
-                c = f"((uint64_t)((int64_t)({x.c}) {cop} (int64_t)({dc})))"
-            else:
-                c = f"((uint64_t)({x.c}) {cop} (uint64_t)({dc}))"
-            return E(f"({x.a} {op} ({da}))", c, t)
+            T = common_st(x.st, dst)
+            return E(f"({x.a} {op} ({da}))", self.c_div(cop, s, T, x.c, dc), t, st=T)
         if op in ("<<", ">>"):
             x = self.typed(x)
             if r.random() < 0.5:
@@ -564,20 +682,54 @@ class Program:
             else:
                 y = self.int_expr(t, depth - 1)
                 ya, yc = f"(({y.a}) & {self.lit_txt(t, 63)})", f"(({y.c}) & 63ULL)"
+            # current rules: the promoted type of x; the count's type does
+            # not matter (and only its low 6 bits are used here)
+            T = promote(x.st)
             if op == "<<":
-                c = f"((uint64_t)({x.c}) << ({yc}))"
-            elif s:
-                c = f"((uint64_t)((int64_t)({x.c}) >> ({yc})))"
+                c = dual("((uint64_t)(@) << (@))", kwrap(T, "((uint64_t)(@) << (@))"), x.c, yc)
             else:
-                c = f"((uint64_t)({x.c}) >> ({yc}))"
+                c = self.c_shr(s, T, x.c, yc)
             # a shift has its left operand's type: literals only stay untyped
-            return E(f"({x.a} {op} {ya})", c, t, lit=0 if x.lit is not None else None)
+            return E(f"({x.a} {op} {ya})", c, t, lit=0 if x.lit is not None else None, st=T)
         y = self.operand(t, depth)
         if x.lit is not None and y.lit is not None:
             y = self.typed(y)
-        c = f"((uint64_t)({x.c}) {op} (uint64_t)({y.c}))"
-        return E(f"({x.a} {op} {y.a})", c, t,
-                 lit=0 if x.lit is not None and y.lit is not None else None)
+        # current rules: done in the common type, a 32-bit result wrapped
+        T = common_st(x.st, y.st)
+        f = f"((uint64_t)(@) {op} (uint64_t)(@))"
+        return E(f"({x.a} {op} {y.a})", dual(f, kwrap(T, f), x.c, y.c), t,
+                 lit=0 if x.lit is not None and y.lit is not None else None, st=T)
+
+    @staticmethod
+    def c_div(cop, fsigned, T, xc, yc):
+        """C text of `x / y` or `x % y`. Frozen: on the 64-bit words, signed
+        if fsigned. Current: both operands converted to the common type T,
+        signed or unsigned by T, the result wrapped to T."""
+        if fsigned:
+            f = f"((uint64_t)((int64_t)(@) {cop} (int64_t)(@)))"
+        else:
+            f = f"((uint64_t)(@) {cop} (uint64_t)(@))"
+        kc = "(int64_t)" if st_signed(T) else "(uint64_t)"
+        k = kwrap(T, f"((uint64_t)({kc}{kwrap(T, '(@)')} {cop} {kc}{kwrap(T, '(@)')}))")
+        return dual(f, k, xc, yc)
+
+    @staticmethod
+    def c_shr(fsigned, T, xc, yc):
+        """C text of `x >> n`: arithmetic or logical by fsigned (frozen), by
+        x's promoted type T (current)."""
+        sg, un = "((uint64_t)((int64_t)(@) >> (@)))", "((uint64_t)(@) >> (@))"
+        return dual(sg if fsigned else un, kwrap(T, sg if st_signed(T) else un), xc, yc)
+
+    @staticmethod
+    def c_cmp(op, fsigned, x, y):
+        """C text of one comparison `x op y` (without the outer cast).
+        Frozen: the 64-bit words, signed if fsigned. Current: both operands
+        converted to their common type, signed or unsigned by it."""
+        fc = "(int64_t)" if fsigned else "(uint64_t)"
+        T = common_st(x.st, y.st)
+        kc = "(int64_t)" if st_signed(T) else "(uint64_t)"
+        return dual(f"{fc}(@) {op} {fc}(@)",
+                    f"{kc}{kwrap(T, '(@)')} {op} {kc}{kwrap(T, '(@)')}", x.c, y.c)
 
     def mixed_binop(self, t, op, depth):
         """`x op y` with x of type t and y of another integer type: done in
@@ -590,20 +742,14 @@ class Program:
         y = self.int_expr(t2, depth - 1)
         if op == ">>":
             ya, yc = f"(({y.a}) & {self.lit_txt(t2, 63)})", f"(({y.c}) & 63ULL)"
-            if is_signed(t):
-                c = f"((uint64_t)((int64_t)({x.c}) >> ({yc})))"
-            else:
-                c = f"((uint64_t)({x.c}) >> ({yc}))"
+            c = self.c_shr(is_signed(t), promote(x.st), x.c, yc)
             return E(f"cast[{t}]({x.a} >> {ya})", f"((uint64_t)({CTYPE[t]})({c}))", t)
         m = r.choice([1, 3, 7, 127])
         off = r.choice([1, 2, 3])
         ya = f"cast[{t2}]((({y.a}) & {self.lit_txt(t2, m)}) + {self.lit_txt(t2, off)})"
         yc = f"((uint64_t)({CTYPE[t2]})((({y.c}) & {m}ULL) + {off}ULL))"
         cop = "%" if op == "%" else "/"
-        if is_signed(common_type(t, t2)):
-            c = f"((uint64_t)((int64_t)({x.c}) {cop} (int64_t)({yc})))"
-        else:
-            c = f"((uint64_t)({x.c}) {cop} (uint64_t)({yc}))"
+        c = self.c_div(cop, is_signed(common_type(t, t2)), common_st(x.st, t2), x.c, yc)
         return E(f"cast[{t}]({x.a} {op} {ya})", f"((uint64_t)({CTYPE[t]})({c}))", t)
 
     @staticmethod
@@ -614,10 +760,14 @@ class Program:
             return e
         return E(f"cast[{e.t}]({e.a})", e.c, e.t)
 
-    def lit_txt(self, t, v):
+    def lit_ts(self, t, v):
+        """A small literal as Adder text, bare or cast, and its static type."""
         if self.has("bareint") and self.chance(0.5):
-            return str(v)
-        return f"cast[{t}]({v})"
+            return str(v), U
+        return f"cast[{t}]({v})", t
+
+    def lit_txt(self, t, v):
+        return self.lit_ts(t, v)[0]
 
     def float_expr(self, t, depth):
         r = self.r
@@ -643,10 +793,11 @@ class Program:
             # of type st has type st)
             e = self.int_expr(st, depth - 1)
             e = self.cmp_operand(e, st) if self.chance(0.3) else self.typed(e)
-            if is_signed(st):
-                cc = f"(({CTYPE[t]})(int64_t)({e.c}))"
-            else:
-                cc = f"(({CTYPE[t]})(uint64_t)({e.c}))"
+            # (current rules: by the operand's type under those rules; a
+            # narrow unsigned type's operator result is an int32)
+            fc = "(int64_t)" if is_signed(st) else "(uint64_t)"
+            kc = "(int64_t)" if st_signed(e.st) else "(uint64_t)"
+            cc = dual(f"(({CTYPE[t]}){fc}(@))", f"(({CTYPE[t]}){kc}(@))", e.c)
             return E(f"cast[{t}]({e.a})", cc, t)
         if k < 0.82:
             ot = "float32" if t == "float64" else "float64"
@@ -697,19 +848,16 @@ class Program:
             if is_float(t):
                 c = f"((uint64_t)(({x.c}) {op} ({y.c})))"
             elif t2 != t:
-                cast = "(int64_t)" if is_signed(common_type(t, t2)) else "(uint64_t)"
-                c = f"((uint64_t)({cast}({x.c}) {op} {cast}({y.c})))"
+                c = f"((uint64_t)({self.c_cmp(op, is_signed(common_type(t, t2)), x, y)}))"
                 return E(f"({x.a} {op} {y.a})", c, "bool")
-            elif is_signed(t):
-                c = f"((uint64_t)((int64_t)({x.c}) {op} (int64_t)({y.c})))"
             else:
-                c = f"((uint64_t)((uint64_t)({x.c}) {op} (uint64_t)({y.c})))"
+                c = f"((uint64_t)({self.c_cmp(op, is_signed(t), x, y)}))"
             if self.has("chaincmp") and not is_float(t) and r.random() < 0.15:
                 z = self.typed(self.expr(t, max(depth - 1, 0)))
                 op2 = r.choice(["<", "<=", ">", ">=", "==", "!="])
-                cast = "(int64_t)" if is_signed(t) else "(uint64_t)"
-                c = (f"((uint64_t)({cast}({x.c}) {op} {cast}({y.c}) && "
-                     f"{cast}({y.c}) {op2} {cast}({z.c})))")
+                # each link is decided on its own pair
+                c = (f"((uint64_t)({self.c_cmp(op, is_signed(t), x, y)} && "
+                     f"{self.c_cmp(op2, is_signed(t), y, z)}))")
                 return E(f"({x.a} {op} {y.a} {op2} {z.a})", c, "bool")
             return E(f"({x.a} {op} {y.a})", c, "bool")
         if k < 0.8:
@@ -847,15 +995,24 @@ class Program:
                 s = is_signed(common_type(t, t2))
             d = self.int_expr(t2, ed - 1)
             m = r.choice([3, 7, 127])
-            ea = f"cast[{t2}](({d.a}) & {self.lit_txt(t2, m)}) + {self.lit_txt(t2, 2)}"
+            ma = self.lit_txt(t2, m)
+            oa, ost = self.lit_ts(t2, 2)
+            ea = f"cast[{t2}](({d.a}) & {ma}) + {oa}"
             ec = f"((({d.c}) & {m}ULL) + 2ULL)"
             if s:
-                c = f"{tc} = ({ct})((int64_t)({cur}) {op} (int64_t)({ec}));"
+                f = f"@ = ({ct})((int64_t)((uint64_t)(@)) {op} (int64_t)(@));"
             else:
-                c = f"{tc} = ({ct})(({cur}) {op} ({ec}));"
-            self.emit(ind, f"{ta} {op}= {ea}", c)
+                f = f"@ = ({ct})(((uint64_t)(@)) {op} (@));"
+            # current rules: `t = t op v` in the common type of t and v
+            # (v is 2..129 in the promoted type of t2), then cut to t
+            T = common_st(t, common_st(t2, ost))
+            kc = "(int64_t)" if st_signed(T) else "(uint64_t)"
+            k = f"@ = ({ct})({kc}{kwrap(T, '((uint64_t)(@))')} {op} {kc}{kwrap(T, '(@)')});"
+            self.emit(ind, f"{ta} {op}= {ea}", dual(f, k, tc, tc, ec))
             return
         if op in ("<<", ">>"):
+            # the same text for both rule sets: the promoted type of t has
+            # t's sign for every value a t holds, and the store cuts to t
             n = r.randrange(64)
             if op == "<<":
                 c = f"{tc} = ({ct})(({cur}) << {n});"
@@ -865,6 +1022,7 @@ class Program:
                 c = f"{tc} = ({ct})(({cur}) >> {n});"
             self.emit(ind, f"{ta} {op}= {self.lit_txt(t, n)}", c)
             return
+        # (+ - * & | ^: the low bits do not depend on the type it is done in)
         e = self.int_expr(t, ed - 1)
         self.emit(ind, f"{ta} {op}= {e.a}", f"{tc} = ({ct})(({cur}) {op} (uint64_t)({e.c}));")
 
@@ -1365,6 +1523,12 @@ class Program:
                 self.dump_struct(ind, ft, f"{ba}.{fname}", f"{bc}.{fname}")
 
     def render(self):
+        """(adder_src, c_src): the C oracle for this Program's rule set."""
+        a, cur, frozen = self.render_both()
+        return a, (cur if self.rules == "current" else frozen)
+
+    def render_both(self):
+        """(adder_src, c_current, c_frozen)."""
         self.ad += ADDER_PRELUDE.splitlines()
         self.cc += C_PRELUDE.splitlines()
         self.gen_structs()
@@ -1376,7 +1540,10 @@ class Program:
             else:
                 self.gen_func(i, pure=self.r.random() < 0.45)
         self.gen_main()
-        return "\n".join(self.ad) + "\n", "\n".join(self.cc) + "\n"
+        a = "\n".join(self.ad) + "\n"
+        c = "\n".join(self.cc) + "\n"
+        assert not re.search("[\x01-\x03]", a)
+        return a, resolve(c, "current"), resolve(c, "frozen")
 
 
 ADDER_PRELUDE = """\
@@ -1467,6 +1634,7 @@ static float fcl32(float x, float lo, float hi) {
 
 if __name__ == "__main__":
     import sys
+    # gen.py SEED [c [current|frozen]]
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
-    a, c = Program(seed).render()
+    a, c = Program(seed, rules=sys.argv[3] if len(sys.argv) > 3 else "current").render()
     sys.stdout.write(a if (len(sys.argv) < 3 or sys.argv[2] != "c") else c)
