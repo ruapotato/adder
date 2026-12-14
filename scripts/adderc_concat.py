@@ -9,8 +9,9 @@ docs/onboard_compiler.md), as one Adder file.
         [--embed NAME=PATH]... [--size small|large]
 
 OUT.ad is the self-hosted compiler's front end (lexer, parser, ir, cfg,
-regalloc, codegen, ssa: the modules host_ac has, unchanged but for the
-buffer sizes below), the Thumb-2 back end ssa_thumb.ad, the import merging of
+regalloc, codegen, ssa: the modules host_ac has, unchanged but for their
+tables: the large ones on a heap that grows, GROUPS below, the others
+smaller, SMALL), the Thumb-2 back end ssa_thumb.ad, the import merging of
 fused_driver_host_main.ad (without its main and its writers; its
 drv_resolve_module renamed drv_resolve_module_cwd so that adderc_main.ad's, which
 adds the search path, is the one called; its Linux `__syscallN` calls turned
@@ -52,92 +53,152 @@ DRIVER_DROP = ["main", "drv_write_elf", "drv_write_ll", "drv_emit_ck_runtime",
 # The arrays a name sizes are found by their on-disk length: every
 # `X: Array[N, T]` whose N equals the constant's on-disk value and whose name
 # carries the given prefix family.  A constant and its arrays always change
-# together.  The values are what a program of a few thousand lines needs
-# (docs/onboard_compiler.md, "Memory").
+# together.  These are the tables that stay a fixed size; the large ones are
+# in GROUPS below and take what the program needs.
 SMALL = {
-    "lexer.ad": [("MAX_TOKENS", 65536, 20480, r"tok_"),
-                 ("STRBUF_SIZE", 524288, 98304, r"strbuf")],
-    "parser.ad": [("MAX_NODES", 65536, 10240, r"nd_"),
-                  ("P_CONST_MAX", 16384, 2048, r"p_const_")],
+    "parser.ad": [("P_CONST_MAX", 16384, 2048, r"p_const_")],
     "cfg.ad": [("CI_MAX", 16384, 2048, r"ci_"),
                ("BB_MAX", 8192, 512, r"bb_")],
-    "codegen.ad": [("DUP_CAP", 262144, 8192, r"dup_n")],
-    "ssa.ad": [("SSA_VAL_MAX", 65536, 4096, r"sv_"),
-               ("SSA_ARG_MAX", 131072, 8192, r"arg_"),
-               ("SSA_BB_MAX", 1024, 128, r"sb_")],
-    "ssa_thumb.ad": [("TH_IMG_CAP", 1310720, 229376, r"th_img"),
-                     ("TH_VAL_MAX", 65536, 4096, r"th_"),
-                     ("TH_BB_MAX", 1024, 128, r"th_"),
-                     ("TH_CFX_MAX", 32768, 4096, r"th_cfx_"),
-                     ("TH_DFX_MAX", 32768, 4096, r"th_dfx_"),
-                     ("TH_BFX_MAX", 16384, 4096, r"th_bfx_"),
-                     ("TH_CE_MAX", 32768, 4096, r"th_ce_(?:off|len)"),
-                     ("TH_FN_MAX", 8192, 2048, r"th_(?:fn_|ce_lo|ce_hi|wl)"),
+    "codegen.ad": [("DUP_CAP", 262144, 8192, r"dup_n"),
+                   ("PS_AUDIT_MAX", 4096, 256, r"ps_audit_"),
+                   ("MAX_STRUCT_FIELDS", 4096, 1024, r"sf_")],
+    "ssa_thumb.ad": [("TH_FN_MAX", 8192, 2048, r"th_(?:fn_|ce_lo|ce_hi|wl)"),
                      ("TH_GLOB_MAX", 8192, 2048, r"th_goff"),
                      ("TH_RELOC_MAX", 8192, 1024, r"th_reloc")],
-    "fused_driver_host_main.ad": [("DRV_SRC_CAP", 25165824, 196608, r"drv_src"),
-                                  ("DRV_FILE_CAP", 4194304, 98304, r"drv_file"),
-                                  ("DRV_EXP_CAP", 262144, 32768, r"drv_exp_buf"),
+    "fused_driver_host_main.ad": [("DRV_EXP_CAP", 262144, 32768, r"drv_exp_buf"),
                                   ("DRV_DROP_MAX", 16384, 2048, r"drv_drop_"),
                                   ("DRV_PATHS_CAP", 65536, 16384, r"drv_paths")],
 }
 # exact lines that follow from the sizes above
 SMALL_LINES = {
-    # [block * NM_MAX + name]: SSA_BB_MAX * NM_MAX (256)
-    "ssa.ad": [("ssa_curdef: Array[262144, uint32]", "ssa_curdef: Array[32768, uint32]"),
-               ("ssa_incphi: Array[262144, uint32]", "ssa_incphi: Array[32768, uint32]")],
     # [instruction * CI_MAX_USE + k]: CI_MAX * CI_MAX_USE (16)
     "cfg.ad": [("ci_use: Array[262144, uint32]", "ci_use: Array[32768, uint32]")],
+    # the paths of the closure's files, in order
+    "fused_driver_host_main.ad": [
+        ("drv_order_buf: Array[131072, uint8]", "drv_order_buf: Array[16384, uint8]"),
+        ("        while self_path[cp] != 0 and drv_order_pos < 131072 - 1:",
+         "        while self_path[cp] != 0 and drv_order_pos < 16384 - 1:")],
 }
 
+# Tables that take the size the program needs (size small).  Each group is a
+# set of parallel arrays with one capacity, the constant named; the arrays
+# become pointers into one heap (adderc_main.ad: adc_relayout), laid out in
+# the order below, and a group grows when the check that used to refuse the
+# program is reached: that check gets `and adc_grow(G) == 0` (HOOKS).  A
+# group's own arrays stay where they are when it grows; everything above
+# moves up.  So the order is by lifetime: the source text first (the lexer
+# keeps a pointer into it, and nothing below it changes while it is read),
+# the tables of one function and the output image last.
+#   (group, capacity constant, its on-disk value, array names)
+GROUPS = [
+    ("FILE", "DRV_FILE_CAP", 4194304, r"drv_file"),
+    ("SRC", "DRV_SRC_CAP", 25165824, r"drv_src"),
+    ("STR", "STRBUF_SIZE", 524288, r"strbuf"),
+    ("TOK", "MAX_TOKENS", 65536, r"tok_(?:type|line|val_start|val_len|num_val|is_float)"),
+    ("ND", "MAX_NODES", 65536, r"nd_[a-z0-9_]+"),
+    ("CE", "TH_CE_MAX", 32768, r"th_ce_(?:off|len)"),
+    ("CFX", "TH_CFX_MAX", 32768, r"th_cfx_[a-z]+"),
+    ("DFX", "TH_DFX_MAX", 32768, r"th_dfx_[a-z]+"),
+    ("BFX", "TH_BFX_MAX", 16384, r"th_bfx_[a-z]+"),
+    ("SV", "SSA_VAL_MAX", 65536, r"sv_[a-z0-9_]+|thv_[a-z0-9_]+"),
+    ("ARG", "SSA_ARG_MAX", 131072, r"arg_(?:val|pred|next)"),
+    ("BB", "SSA_BB_MAX", 1024, r"sb_[a-z0-9_]+|ssa_curdef|ssa_incphi|thb_[a-z0-9_]+"),
+    ("IMG", "TH_IMG_CAP", 1310720, r"th_img"),
+]
+# Tables whose elements are small numbers, kept in bytes on the device: a
+# token's type (TOK_*: under 256) and its float flag, a node's kind (ND_*) and
+# its volatile flag.  A sixth of the token table, a twelfth of the nodes.
+RETYPE = [("lexer.ad", "tok_type", "uint32", "uint8"),
+          ("lexer.ad", "tok_is_float", "uint32", "uint8"),
+          ("parser.ad", "nd_kind", "uint32", "uint8"),
+          ("parser.ad", "nd_tvol", "uint32", "uint8")]
 
-# Memory used in turns (size small): the merged source and the tokens are
-# dead once the program is parsed, and the code generator's tables (the SSA
-# values, the back end's per-value tables, the image) are needed only after
-# that, so both sets live in one arena, adc_arena (adderc_main.ad calls
-# adc_arena_init at the start and adc_arena_codegen, which zeroes the second
-# set, after parsing).  Each array becomes a pointer into it; indexing a
-# pointer is the same source.
-OVERLAY_FIRST = ["drv_src", "drv_file", "tok_type", "tok_line", "tok_val_start",
-                 "tok_val_len", "tok_num_val", "tok_is_float"]
-OVERLAY_SECOND_RE = r"(sv_[a-z0-9_]*|arg_val|arg_pred|arg_next|ssa_curdef|ssa_incphi|th_img" \
-    r"|th_slot|th_uses|th_kind|th_start|th_end|th_vnext|th_pos_head|th_alloca|th_free|th_active|th_kind_done)"
+
+def retype(mod, text):
+    for m, name, old, new in RETYPE:
+        if m != mod:
+            continue
+        pat = re.compile(r"\n%s: Array\[(\d+), %s\]" % (name, old))
+        text, n = pat.subn(lambda mm: "\n%s: Array[%s, %s]" % (name, mm.group(1), new), text)
+        if n != 1:
+            raise SystemExit("[adderc_concat] %s: expected one %s array of %s" % (mod, name, old))
+    return text
+
+
+# the checks that become growth: (module, the line as it is (with the line
+# before it where it is not the only one), and|or, group)
+HOOKS = [
+    ("lexer.ad", "    if tok_count >= MAX_TOKENS:", "and", "TOK"),
+    ("lexer.ad", "    if strbuf_pos < STRBUF_SIZE - 1:", "or", "STR"),
+    ("parser.ad", "    if nd_count >= MAX_NODES:", "and", "ND"),
+    ("ssa.ad", "    if sv_count >= SSA_VAL_MAX:", "and", "SV"),
+    ("ssa.ad", "    if sb_count >= SSA_BB_MAX:", "and", "BB"),
+    ("ssa.ad", "    if arg_count >= SSA_ARG_MAX:", "and", "ARG"),
+    ("ssa_thumb.ad", "    if TH_HDR + th_len + 2 > TH_IMG_CAP:", "and", "IMG"),
+    ("ssa_thumb.ad", "    if th_cfx_n >= TH_CFX_MAX:", "and", "CFX"),
+    ("ssa_thumb.ad", "    if th_dfx_n >= TH_DFX_MAX:", "and", "DFX"),
+    ("ssa_thumb.ad", "    if th_bfx_n >= TH_BFX_MAX:", "and", "BFX"),
+    ("ssa_thumb.ad", "    if th_ce_n >= TH_CE_MAX:", "and", "CE"),
+    ("fused_driver_host_main.ad", "def drv_src_put(c: uint8):\n    if drv_src_len < DRV_SRC_CAP - 1:", "or", "SRC"),
+]
 ESIZE = {"uint8": 1, "int8": 1, "uint16": 2, "int16": 2, "uint32": 4, "int32": 4,
          "uint64": 8, "int64": 8}
 
 
-def overlay(text):
-    sets = ([], [])
-    def repl(m, which):
-        name, n, ty = m.group(1), int(m.group(2)), m.group(3)
-        sets[which].append((name, n * ESIZE[ty], ty))
-        return "\n%s: Ptr[%s] = cast[Ptr[%s]](0)" % (name, ty, ty)
-    for name in OVERLAY_FIRST:
-        text, k = re.subn(r"\n(%s): Array\[(\d+), (\w+)\]" % name, lambda m: repl(m, 0), text)
-        if k != 1:
-            raise SystemExit("[adderc_concat] overlay: %s declared %d times" % (name, k))
-    text = re.sub(r"\n%s: Array\[(\d+), (\w+)\]" % OVERLAY_SECOND_RE,
-                  lambda m: repl(m, 1), text)
-    src = ["\n# generated by scripts/adderc_concat.py: arrays used in turns (see overlay())\n"]
-    offs = []
-    size = 0
-    for which in (0, 1):
-        o = 0
-        for name, nb, ty in sets[which]:
-            offs.append((name, o, ty))
-            o = (o + nb + 7) & ~7
-        size = max(size, o)
-        if which == 0:
-            first = o
-    second = o
-    src.append("ADC_ARENA: uint32 = %d\nadc_arena: Array[%d, uint64]\n\n" % (size, size // 8))
-    src.append("def adc_arena_init():\n    a: uint64 = cast[uint64](&adc_arena[0])\n")
-    for name, o, ty in offs:
-        src.append("    %s = cast[Ptr[%s]](a + %d)\n" % (name, ty, o))
-    src.append("\n\n# the code generator's tables start as zeros, as in .bss\n")
-    src.append("def adc_arena_codegen():\n    i: uint32 = 0\n    while i < %d:\n"
-               "        adc_arena[i] = 0\n        i = i + 1\n" % (second // 8))
-    return text, "".join(src), first, second
+def hook(mod, text):
+    for m, line, how, grp in HOOKS:
+        if m != mod:
+            continue
+        if text.count("\n" + line + "\n") != 1:
+            raise SystemExit("[adderc_concat] %s: expected one '%s'" % (mod, line.strip()))
+        g = [x[0] for x in GROUPS].index(grp)
+        if how == "and":        # a refusal: refuse only when the group cannot grow
+            repl = "%s and adc_grow(%d) == 0:" % (line[:-1], g)
+        else:                   # room to write: or make room
+            repl = "%s or adc_grow(%d) != 0:" % (line[:-1], g)
+        text = text.replace("\n" + line + "\n", "\n" + repl + "\n")
+    return text
+
+
+def groups(whole):
+    """The arrays of GROUPS as pointers, and the generated module that names
+    them to adc_relayout."""
+    arrs = []                   # (name, group index, bytes per unit of capacity, type)
+    for gi, (gname, const, disk, names) in enumerate(GROUPS):
+        line = "\n%s: uint32 = %d" % (const, disk)
+        if whole.count(line) != 1:
+            raise SystemExit("[adderc_concat] expected one '%s'" % line.strip())
+        whole = whole.replace(line, "\n%s: uint32 = 0" % const)
+        found = []
+
+        def repl(m, gi=gi, disk=disk, found=found):
+            name, n, ty = m.group(1), int(m.group(2)), m.group(3)
+            if n % disk != 0:
+                raise SystemExit("[adderc_concat] %s[%d] is not sized by %d" % (name, n, disk))
+            found.append((name, gi, (n // disk) * ESIZE[ty], ty))
+            return "\n%s: Ptr[%s] = cast[Ptr[%s]](0)" % (name, ty, ty)
+        whole = re.sub(r"\n(%s): Array\[(\d+), (\w+)\]" % names, repl, whole)
+        if not found:
+            raise SystemExit("[adderc_concat] group %s has no arrays" % gname)
+        arrs += found
+    src = ["\n# generated by scripts/adderc_concat.py: the tables that grow (see GROUPS)\n"]
+    src.append("ADC_NARR: uint32 = %d\nADC_NGRP: uint32 = %d\n" % (len(arrs), len(GROUPS)))
+    src.append("adc_off: Array[%d, uint32]\nadc_unit: Array[%d, uint32]\nadc_grp: Array[%d, uint32]\n"
+               % (len(arrs), len(arrs), len(arrs)))
+    src.append("adc_cap: Array[%d, uint32]\n\n" % len(GROUPS))
+    src.append("def adc_tables():\n")
+    for i, (name, gi, unit, ty) in enumerate(arrs):
+        src.append("    adc_unit[%d] = %d\n    adc_grp[%d] = %d\n" % (i, unit, i, gi))
+    src.append("\n\ndef adc_setptr(i: uint32, a: uint64):\n")
+    for i, (name, gi, unit, ty) in enumerate(arrs):
+        src.append("    %s i == %d:\n        %s = cast[Ptr[%s]](a)\n" % ("if" if i == 0 else "elif", i, name, ty))
+    src.append("\n\ndef adc_setcap(g: uint32, n: uint32):\n")
+    for gi, (gname, const, disk, names) in enumerate(GROUPS):
+        src.append("    %s g == %d:\n        %s = n\n" % ("if" if gi == 0 else "elif", gi, const))
+    src.append("\n\n")
+    for gi, (gname, const, disk, names) in enumerate(GROUPS):
+        src.append("ADC_G_%s: uint32 = %d\n" % (gname, gi))
+    return whole, "".join(src)
 
 
 def resize(mod, text, table):
@@ -247,6 +308,9 @@ def main(argv):
                 if text.count("\n" + old) != 1:
                     raise SystemExit("[adderc_concat] %s: expected one '%s'" % (mod, old))
                 text = text.replace("\n" + old, "\n" + new)
+        if size == "small":
+            text = hook(mod, text)
+            text = retype(mod, text)
         text = strip_compiler_imports(text)
         text = re.sub(r"__syscall(\d)\(", r"adcx_sys\1(", text)
         chunks.append("\n# ===== begin %s =====\n%s\n# ===== end %s =====\n" % (mod, text, mod))
@@ -256,8 +320,17 @@ def main(argv):
     if drv.count("\ndef drv_resolve_module(") != 1:
         raise SystemExit("[adderc_concat] fused_driver_host_main.ad: drv_resolve_module not found")
     drv = drv.replace("\ndef drv_resolve_module(", "\ndef drv_resolve_module_cwd(")
+    # comments are not copied into the merged text (adderc_main.ad's drv_copy_comment)
+    if drv.count("\ndef drv_copy_comment(") != 1:
+        raise SystemExit("[adderc_concat] fused_driver_host_main.ad: drv_copy_comment not found")
+    drv = drv.replace("\ndef drv_copy_comment(", "\ndef drv_copy_comment_whole(")
     drv = resize("fused_driver_host_main.ad", drv, table)
     if size == "small":
+        drv = hook("fused_driver_host_main.ad", drv)
+        for old, new in SMALL_LINES["fused_driver_host_main.ad"]:
+            if drv.count("\n" + old) != 1:
+                raise SystemExit("[adderc_concat] driver: expected one '%s'" % old.strip())
+            drv = drv.replace("\n" + old, "\n" + new)
         # drv_process_file's list of a file's imports, on the stack of every
         # level of the walk: 4 KB of names instead of 32 KB
         for old, new in (("    imp_names_buf: Array[32768, uint8]\n", "    imp_names_buf: Array[4096, uint8]\n"),
@@ -274,11 +347,15 @@ def main(argv):
     chunks.append(files_module(embeds, board, fp64))
     whole = "".join(chunks)
     if size == "small":
-        whole, arena, first, second = overlay(whole)
-        whole += arena
+        whole, gen = groups(whole)
+        whole += gen
     else:
-        whole += ("\ndef adc_arena_init():\n    return\n\n"
-                  "def adc_arena_codegen():\n    return\n")
+        # fixed tables (the PC's sizes): nothing grows
+        whole += ("\nADC_NARR: uint32 = 0\nADC_NGRP: uint32 = 1\nadc_off: Array[1, uint32]\n"
+                  "adc_unit: Array[1, uint32]\nadc_grp: Array[1, uint32]\nadc_cap: Array[1, uint32]\n\n"
+                  "def adc_tables():\n    return\n\n\ndef adc_setptr(i: uint32, a: uint64):\n    return\n\n\n"
+                  "def adc_setcap(g: uint32, n: uint32):\n    return\n\n\n"
+                  + "".join("ADC_G_%s: uint32 = %d\n" % (g[0], i) for i, g in enumerate(GROUPS)))
     chunks = [whole]
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, "w") as f:

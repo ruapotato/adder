@@ -13,7 +13,7 @@ takes on each board) is Hamnix Micro's `docs/onboard-compiler.md`.
 | `adder/adderc/adderc_main.ad` | the driver: options, the module search path, errors as `FILE:LINE: error: ...` |
 | `adder/adderc/adderc_prelude.ad` | Adder functions the code calls for what Thumb-2 has no instruction for: 64-bit division and remainder, 64-bit integer <-> float64 |
 | `adder/adderc/adderc_softfp.ad` | with `--fp32`, all of float64 in software (compiled with the program only then) |
-| `scripts/adderc_concat.py` | the whole compiler as one Adder file, its buffers sized for the device |
+| `scripts/adderc_concat.py` | the whole compiler as one Adder file, its large tables on a heap that grows (below) |
 | `scripts/adderc_host.sh` | adderc built for the PC (LLVM lane for x86-64, `scripts/adderc_host_sys.c`) |
 
 ## The language
@@ -73,8 +73,34 @@ note with the board's name, `PT_GNU_STACK`, the heap after .bss);
 
 ## Memory on the device
 
-`scripts/adderc_concat.py --size small` (the default): the token, node, SSA
-and back-end tables sized for programs of a few thousand lines, and the
-merged source and tokens sharing one arena with the code generator's tables
-(the first are dead when the second are needed). 3.36 MB of .bss in all.
-`--size large` keeps the on-disk sizes.
+`scripts/adderc_concat.py --size small` (the default) builds the compiler
+for a device. Its large tables are not arrays of a fixed size there: each
+group of parallel arrays with one capacity (`GROUPS` in the script: the file
+being read, the merged text, the names, the tokens, the syntax nodes, the
+call graph and the fixups, one function's SSA values, operands and blocks,
+the output image) becomes pointers into one heap, one group after another,
+and takes the size the program needs. Where the compiler used to refuse a
+program because a table was full (`if tok_count >= MAX_TOKENS:` and the
+like: `HOOKS` in the script, each checked to be there exactly once), the
+group grows first (`adc_grow` in `adderc_main.ad`): a quarter larger (the
+tokens and the nodes a sixteenth), the arrays above it moved up, the new
+part zeroed. A group's own arrays never move when it grows, so the order is
+by lifetime: the text first (the lexer keeps a pointer into it), then names,
+tokens, nodes, and the code generator's tables last. When the program is
+parsed, the text and the tokens are given back and the nodes move down
+(`adc_before_codegen`). Comments are not copied into the merged text (every
+line keeps its number), and a token's type and a node's kind are bytes.
+
+The heap is the program's own block, grown with `hmicro_heap`
+(Hamnix Micro's `user/rt/rt.ad`; the PC build has a reservation in
+`scripts/adderc_host_sys.c`, which `ADDERC_HEAP_MAX=BYTES` makes as small as
+a device's). `adderc -v` says how much a compile took: 517 KB for a program
+of a hundred lines with Hamnix Micro's run-time (7,200 tokens, 3,200 nodes),
+2.1 MB for Hamnix Micro's `ls` (36,000 tokens, 18,500 nodes). What the heap
+cannot hold is refused with "out of memory: the program is too large to
+compile here". The tables that stay fixed (`SMALL` in the script: struct
+fields, globals, functions, one function's names) are about 1 MB of .bss;
+before 2026-12-14 everything was fixed, 3.36 MB, and 20,480 tokens was the
+limit.
+
+`--size large` keeps the on-disk sizes and nothing grows.

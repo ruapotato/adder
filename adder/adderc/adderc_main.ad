@@ -27,6 +27,10 @@ extern def sys_read(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
 extern def sys_close(fd: int32) -> int32
 extern def sys_exit(code: uint64)
+# this program's heap, made at least `bytes` long: where it starts (the same
+# every time), 0 when there is no memory (Hamnix Micro: user/rt/rt.ad, the
+# block grows with hmicro_brk; the PC: scripts/adderc_host_sys.c)
+extern def hmicro_heap(bytes: uint64) -> uint64
 
 # ---- the Linux system calls of the import-merging driver ----------------
 # open=2 read=0 write=1 close=3 readlink=89 exit=60; files adderc carries are
@@ -79,13 +83,233 @@ def adcx_sys3(nr: uint64, a0: uint64, a1: uint64, a2: uint64) -> int64:
                 o[j] = d[adcx_pos[k] + j]
                 j = j + 1
             adcx_pos[k] = adcx_pos[k] + n
+            adc_file_filled(a1, a2, cast[int64](n))
             return cast[int64](n)
-        return sys_read(cast[int32](a0), cast[Ptr[uint8]](a1), a2)
+        rr: int64 = sys_read(cast[int32](a0), cast[Ptr[uint8]](a1), a2)
+        adc_file_filled(a1, a2, rr)
+        return rr
     if nr == 1:
         return sys_write(cast[int32](a0), cast[Ptr[uint8]](a1), a2)
     if nr == 89:
         return -22                    # readlink: no symbolic links
     return -38
+
+
+# ---- memory ---------------------------------------------------------------
+# The large tables (scripts/adderc_concat.py, GROUPS: the text being read, the
+# tokens, the syntax nodes, one function's SSA values, the output image, ...)
+# are pointers into one heap, one group of parallel arrays after another, and
+# take the size the program being compiled needs: a group grows when its
+# table is full (adc_grow, called where the compiler used to refuse the
+# program), and the text and the tokens are given back once the program is
+# parsed.  The heap is the program's own block, which the kernel lets grow
+# (hmicro_heap); what a compile takes is the largest it reached (-v says).
+adc_base: uint64 = 0
+adc_top: uint32 = 0                 # bytes of the heap in use
+adc_peak: uint32 = 0
+adc_oom: uint32 = 0                 # a table could not grow: no memory
+adc_want: Array[32, uint32]         # adc_relayout: the capacities asked for
+
+
+def adc_bytes(i: uint32, cap: uint32) -> uint32:
+    return (adc_unit[i] * cap + 7) & 0xFFFFFFF8
+
+
+# Give every group the capacity adc_want[] says.  All of them at least what
+# they are (the arrays move up, the highest first, and the new part of each is
+# zeroed, as .bss was) or all at most (they move down, the lowest first).
+# Returns 0 when there is no memory; nothing has changed then.
+def adc_relayout() -> uint32:
+    up: uint32 = 0
+    down: uint32 = 0
+    g: uint32 = 0
+    while g < ADC_NGRP:
+        if adc_want[g] > adc_cap[g]:
+            up = 1
+        elif adc_want[g] < adc_cap[g]:
+            down = 1
+        g = g + 1
+    if up == down:
+        return 1 - up                 # nothing to do; both ways is a bug here
+    total: uint32 = 0
+    i: uint32 = 0
+    while i < ADC_NARR:
+        total = total + adc_bytes(i, adc_want[adc_grp[i]])
+        i = i + 1
+    if up != 0:
+        b: uint64 = hmicro_heap(cast[uint64](total))
+        if b == 0:
+            adc_oom = 1
+            return 0
+        adc_base = b
+        no: uint32 = total
+        i = ADC_NARR
+        while i > 0:
+            i = i - 1
+            ob: uint32 = adc_bytes(i, adc_cap[adc_grp[i]])
+            nb: uint32 = adc_bytes(i, adc_want[adc_grp[i]])
+            no = no - nb
+            if no != adc_off[i] and ob != 0:
+                src: Ptr[uint64] = cast[Ptr[uint64]](adc_base + cast[uint64](adc_off[i]))
+                dst: Ptr[uint64] = cast[Ptr[uint64]](adc_base + cast[uint64](no))
+                k: uint32 = ob / 8
+                while k > 0:
+                    k = k - 1
+                    dst[k] = src[k]
+            if nb > ob:
+                z: Ptr[uint64] = cast[Ptr[uint64]](adc_base + cast[uint64](no + ob))
+                k2: uint32 = 0
+                while k2 < (nb - ob) / 8:
+                    z[k2] = 0
+                    k2 = k2 + 1
+            adc_off[i] = no
+            adc_setptr(i, adc_base + cast[uint64](no))
+    else:
+        no2: uint32 = 0
+        i = 0
+        while i < ADC_NARR:
+            nb2: uint32 = adc_bytes(i, adc_want[adc_grp[i]])
+            if no2 != adc_off[i] and nb2 != 0:
+                src2: Ptr[uint64] = cast[Ptr[uint64]](adc_base + cast[uint64](adc_off[i]))
+                dst2: Ptr[uint64] = cast[Ptr[uint64]](adc_base + cast[uint64](no2))
+                k3: uint32 = 0
+                while k3 < nb2 / 8:
+                    dst2[k3] = src2[k3]
+                    k3 = k3 + 1
+            adc_off[i] = no2
+            adc_setptr(i, adc_base + cast[uint64](no2))
+            no2 = no2 + nb2
+            i = i + 1
+    g = 0
+    while g < ADC_NGRP:
+        if adc_cap[g] != adc_want[g]:
+            adc_cap[g] = adc_want[g]
+            adc_setcap(g, adc_want[g])
+        g = g + 1
+    adc_top = total
+    if total > adc_peak:
+        adc_peak = total
+    return 1
+
+
+def adc_resize(g: uint32, cap: uint32) -> uint32:
+    k: uint32 = 0
+    while k < ADC_NGRP:
+        adc_want[k] = adc_cap[k]
+        k = k + 1
+    adc_want[g] = cap
+    return adc_relayout()
+
+
+# The smallest step a group grows by (and its first size)
+def adc_step(g: uint32) -> uint32:
+    if g == ADC_G_FILE or g == ADC_G_IMG or g == ADC_G_STR:
+        return 16384
+    if g == ADC_G_SRC:
+        return 32768
+    if g == ADC_G_TOK:
+        return 4096
+    if g == ADC_G_ND:
+        return 2048
+    if g == ADC_G_SV:
+        return 1024
+    if g == ADC_G_ARG:
+        return 2048
+    if g == ADC_G_BB:
+        return 32
+    return 512
+
+
+# Group g is full: make it a quarter larger (at least its step).  Returns 1
+# when it grew, 0 when there is no memory (or the tables are of a fixed
+# size: --size large), and the caller refuses the program as it always did.
+def adc_grow(g: uint32) -> uint32:
+    if ADC_NARR == 0 or adc_oom != 0:
+        return 0
+    st: uint32 = adc_step(g)
+    add: uint32 = adc_cap[g] / 4
+    if g == ADC_G_ND or g == ADC_G_TOK:
+        add = adc_cap[g] / 16       # the largest tables: in small steps
+    if add < st:
+        add = st
+    return adc_resize(g, adc_cap[g] + add)
+
+
+# A read into the file buffer that filled it: the file may be longer (the
+# driver reads until its buffer is full and would cut the file there)
+def adc_file_filled(buf: uint64, count: uint64, got: int64):
+    if ADC_NARR == 0 or got <= 0 or cast[uint64](got) != count:
+        return
+    lo: uint64 = cast[uint64](&drv_file[0])
+    if buf >= lo and buf + count == lo + cast[uint64](DRV_FILE_CAP):
+        adc_grow(ADC_G_FILE)
+
+
+def adc_init() -> uint32:
+    if ADC_NARR == 0:
+        return 1
+    adc_tables()
+    k: uint32 = 0
+    while k < ADC_NGRP:
+        adc_want[k] = 0
+        k = k + 1
+    adc_want[ADC_G_FILE] = adc_step(ADC_G_FILE)
+    adc_want[ADC_G_SRC] = adc_step(ADC_G_SRC)
+    adc_want[ADC_G_STR] = adc_step(ADC_G_STR)
+    return adc_relayout()
+
+
+# Before the lexer runs on n bytes of text: room for the names and the tokens
+# of a text this long, so that they seldom have to grow (and move)
+def adc_before_lex(n: uint32) -> uint32:
+    if ADC_NARR == 0:
+        return 1
+    k: uint32 = 0
+    while k < ADC_NGRP:
+        adc_want[k] = adc_cap[k]
+        k = k + 1
+    if adc_want[ADC_G_STR] < n / 4 + 8192:
+        adc_want[ADC_G_STR] = n / 4 + 8192
+    adc_want[ADC_G_TOK] = n / 5 + 1024
+    adc_want[ADC_G_ND] = adc_step(ADC_G_ND)
+    return adc_relayout()
+
+
+# The program is parsed: the text and the tokens go, the nodes move down, and
+# the code generator's tables start at their first sizes
+def adc_before_codegen() -> uint32:
+    if ADC_NARR == 0:
+        return 1
+    k: uint32 = 0
+    while k < ADC_NGRP:
+        adc_want[k] = adc_cap[k]
+        k = k + 1
+    adc_want[ADC_G_FILE] = 0
+    adc_want[ADC_G_SRC] = 0
+    adc_want[ADC_G_TOK] = 0
+    if adc_want[ADC_G_ND] > nd_count + 256:
+        adc_want[ADC_G_ND] = nd_count + 256
+    if adc_want[ADC_G_STR] > strbuf_pos + 4096:
+        adc_want[ADC_G_STR] = strbuf_pos + 4096
+    if adc_relayout() == 0:
+        return 0
+    k = 0
+    while k < ADC_NGRP:
+        adc_want[k] = adc_cap[k]
+        if adc_want[k] == 0 and k != ADC_G_FILE and k != ADC_G_SRC and k != ADC_G_TOK:
+            adc_want[k] = adc_step(k)
+        k = k + 1
+    return adc_relayout()
+
+
+# The driver's comment copier (scripts/adderc_concat.py renames that one):
+# a comment is not copied into the merged text at all.  Its line stays (the
+# newline is the caller's), so every line keeps its number.
+def drv_copy_comment(i: uint32) -> uint32:
+    p: uint32 = i
+    while p < drv_file_len and drv_file[p] != 10:
+        p = p + 1
+    return p
 
 
 # ---- messages -------------------------------------------------------------
@@ -246,8 +470,16 @@ def adc_set_board(s: Ptr[uint8]):
 adc_out: Array[1024, uint8]
 
 
+def adc_no_memory() -> int32:
+    adc_puts("adderc: out of memory: the program is too large to compile here (")
+    adc_putu(adc_top / 1024)
+    adc_puts(" KB of tables in use)\n")
+    return 3
+
+
 def main(argc: int32, argv: Ptr[uint64]) -> int32:
-    adc_arena_init()
+    if adc_init() == 0:
+        return adc_no_memory()
     inp: Ptr[uint8] = cast[Ptr[uint8]](0)
     outp: Ptr[uint8] = cast[Ptr[uint8]](0)
     verbose: uint32 = 0
@@ -357,26 +589,38 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     drv_merge_ordered()
     n2: uint32 = drv_src_len
     if drv_src_over != 0:
+        if adc_oom != 0:
+            return adc_no_memory()
         adc_puts("adderc: the program and its imports are larger than the compiler's buffer\n")
         return 3
     drv_src[n2] = 0
+    if adc_before_lex(n2) == 0:
+        return adc_no_memory()
 
     p_llvm_lane = 1
     lex_init(&drv_src[0], n2)
     if lex_tokenize() < 0:
+        if adc_oom != 0:
+            return adc_no_memory()
         adc_error_at(lex_err_line, cast[Ptr[uint8]](lex_err_text()))
         adc_puts("\n")
         return 1
     parser_init()
     prog: uint32 = parse_program()
     if p_err != 0:
+        if adc_oom != 0:
+            return adc_no_memory()
         adc_error_at(p_err_line, "parse error\n")
         return 1
-    adc_arena_codegen()
+    n_tok: uint32 = tok_count
+    if adc_before_codegen() == 0:
+        return adc_no_memory()
     th_bail_fn = 0
     th_emit_program(prog)
     if cg_err == 0:
         th_link()
+    if cg_err != 0 and adc_oom != 0:
+        return adc_no_memory()
     if cg_err != 0:
         l: uint32 = 0
         if th_bail_fn != 0:
@@ -440,8 +684,13 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
         adc_puts(" functions; ")
         adc_putu(drv_order_count)
         adc_puts(" files, ")
-        adc_putu(tok_count)
+        adc_putu(n_tok)
         adc_puts(" tokens, ")
         adc_putu(nd_count)
-        adc_puts(" nodes\n")
+        adc_puts(" nodes")
+        if ADC_NARR != 0:
+            adc_puts("; ")
+            adc_putu((adc_peak + 1023) / 1024)
+            adc_puts(" KB of tables")
+        adc_puts("\n")
     return 0

@@ -819,23 +819,23 @@ def th_emit_builtin(bi: uint32):
 # Per-function state
 # =======================================================================
 TH_NONE: uint32 = 0xFFFFFFFF
-TH_VAL_MAX: uint32 = 65536        # = SSA_VAL_MAX (ssa.ad)
-TH_BB_MAX: uint32 = 1024          # = SSA_BB_MAX
-th_slot: Array[65536, uint32]     # frame offset of value v's slot, TH_NONE: none
-th_uses: Array[65536, uint32]     # number of uses of v
-th_kind: Array[65536, uint32]     # what is known of v: 0 nothing, 1 high word 0, 2 high word = sign of low
-th_start: Array[65536, uint32]    # live interval [start, end] (linear positions)
-th_end: Array[65536, uint32]
-th_vnext: Array[65536, uint32]    # values starting at the same position (linear scan)
-th_pos_head: Array[65536, uint32]
-th_alloca: Array[65536, uint32]   # frame offset of an SVO_ALLOCA's memory
-th_blk_off: Array[1024, uint32]   # code offset of each block
-th_bstart: Array[1024, uint32]    # first linear position of each block
-th_bend: Array[1024, uint32]      # last
-th_bmark: Array[1024, uint32]     # liveness walk: last value that marked the block
-th_bwl: Array[1024, uint32]       # liveness walk: block worklist
-th_free: Array[65536, uint32]     # free slot offsets (linear scan)
-th_active: Array[65536, uint32]   # values holding a slot (linear scan)
+# per-value tables (thv_*: as many as SSA_VAL_MAX) and per-block tables (thb_*:
+# SSA_BB_MAX); scripts/adderc_concat.py sizes them with ssa.ad's
+thv_slot: Array[65536, uint32]     # frame offset of value v's slot, TH_NONE: none
+thv_uses: Array[65536, uint32]     # number of uses of v
+thv_kind: Array[65536, uint32]     # what is known of v: 0 nothing, 1 high word 0, 2 high word = sign of low
+thv_start: Array[65536, uint32]    # live interval [start, end] (linear positions)
+thv_end: Array[65536, uint32]
+thv_vnext: Array[65536, uint32]    # values starting at the same position (linear scan)
+thv_pos_head: Array[65536, uint32]
+thv_alloca: Array[65536, uint32]   # frame offset of an SVO_ALLOCA's memory
+thb_blk_off: Array[1024, uint32]   # code offset of each block
+thb_bstart: Array[1024, uint32]    # first linear position of each block
+thb_bend: Array[1024, uint32]      # last
+thb_bmark: Array[1024, uint32]     # liveness walk: last value that marked the block
+thb_bwl: Array[1024, uint32]       # liveness walk: block worklist
+thv_free: Array[65536, uint32]     # free slot offsets (linear scan)
+thv_active: Array[65536, uint32]   # values holding a slot (linear scan)
 th_nactive: uint32 = 0
 th_nfree: uint32 = 0
 th_maxpos: uint32 = 0
@@ -910,8 +910,8 @@ def th_operands(v: uint32):
 
 
 def th_extend(v: uint32, upto: uint32):
-    if v != 0 and th_end[v] < upto:
-        th_end[v] = upto
+    if v != 0 and thv_end[v] < upto:
+        thv_end[v] = upto
 
 
 # Mark value v live into block b and, walking predecessors, every block on a
@@ -921,24 +921,24 @@ def th_live_in(v: uint32, b: uint32):
     if b == db:
         return
     n: uint32 = 0
-    if th_bmark[b] != v:
-        th_bmark[b] = v
-        th_bwl[n] = b
+    if thb_bmark[b] != v:
+        thb_bmark[b] = v
+        thb_bwl[n] = b
         n = n + 1
     while n > 0:
         n = n - 1
-        x: uint32 = th_bwl[n]
-        if th_start[v] > th_bstart[x]:
-            th_start[v] = th_bstart[x]
-        th_extend(v, th_bend[x])
+        x: uint32 = thb_bwl[n]
+        if thv_start[v] > thb_bstart[x]:
+            thv_start[v] = thb_bstart[x]
+        th_extend(v, thb_bend[x])
         pl: uint32 = sb_pred_head[x]
         while pl != 0:
             p: uint32 = pl_bid[pl]
             # live out of p
-            th_extend(v, th_bend[p])
-            if p != db and th_bmark[p] != v:
-                th_bmark[p] = v
-                th_bwl[n] = p
+            th_extend(v, thb_bend[p])
+            if p != db and thb_bmark[p] != v:
+                thb_bmark[p] = v
+                thb_bwl[n] = p
                 n = n + 1
             pl = pl_next[pl]
 
@@ -950,17 +950,17 @@ def th_allocate():
     i: uint32 = 0
     while i < sb_rpo_n:
         bid: uint32 = sb_rpo[i]
-        th_bstart[bid] = pos
-        th_bmark[bid] = 0
+        thb_bstart[bid] = pos
+        thb_bmark[bid] = 0
         v: uint32 = sb_first_val[bid]
         while v != 0:
-            th_start[v] = pos
-            th_end[v] = pos
+            thv_start[v] = pos
+            thv_end[v] = pos
             pos = pos + 1
             v = sv_next[v]
-        th_bend[bid] = pos - 1
-        if th_bend[bid] < th_bstart[bid]:
-            th_bend[bid] = th_bstart[bid]
+        thb_bend[bid] = pos - 1
+        if thb_bend[bid] < thb_bstart[bid]:
+            thb_bend[bid] = thb_bstart[bid]
         i = i + 1
     th_maxpos = pos
     # uses: extend each operand's interval to the use; across blocks, walk.
@@ -977,12 +977,12 @@ def th_allocate():
                     u: uint32 = arg_val[node]
                     pb: uint32 = arg_pred[node]
                     if u != 0 and th_is_remat(u) == 0:
-                        th_extend(u, th_bend[pb])
+                        th_extend(u, thb_bend[pb])
                         th_live_in(u, pb)
                         # live out of pb: covered by th_extend
-                    th_extend(w, th_bend[pb])
-                    if th_start[w] > th_bend[pb]:
-                        th_start[w] = th_bend[pb]
+                    th_extend(w, thb_bend[pb])
+                    if thv_start[w] > thb_bend[pb]:
+                        thv_start[w] = thb_bend[pb]
                     node = arg_next[node]
             else:
                 th_operands(w)
@@ -990,7 +990,7 @@ def th_allocate():
                 while k < th_nopnd:
                     u2: uint32 = th_opnd[k]
                     if u2 != 0 and th_is_remat(u2) == 0:
-                        th_extend(u2, th_start[w])
+                        th_extend(u2, thv_start[w])
                         th_live_in(u2, bid2)
                     k = k + 1
             w = sv_next[w]
@@ -998,43 +998,43 @@ def th_allocate():
     # linear scan over 8-byte slots
     p: uint32 = 0
     while p <= th_maxpos:
-        th_pos_head[p] = 0
+        thv_pos_head[p] = 0
         p = p + 1
     v2: uint32 = sv_count
     while v2 > 1:
         v2 = v2 - 1
-        th_slot[v2] = TH_NONE
+        thv_slot[v2] = TH_NONE
         if th_op_defines(sv_op[v2]) != 0 and th_is_remat(v2) == 0 and sv_block[v2] != 0:
-            if th_uses[v2] != 0 or sv_op[v2] == SVO_PHI:
-                th_vnext[v2] = th_pos_head[th_start[v2]]
-                th_pos_head[th_start[v2]] = v2
+            if thv_uses[v2] != 0 or sv_op[v2] == SVO_PHI:
+                thv_vnext[v2] = thv_pos_head[thv_start[v2]]
+                thv_pos_head[thv_start[v2]] = v2
     th_nfree = 0
     th_nactive = 0
     th_nslots = 0
     p = 1
     while p < th_maxpos:
-        v3: uint32 = th_pos_head[p]
+        v3: uint32 = thv_pos_head[p]
         while v3 != 0:
             # expire
             a: uint32 = 0
             while a < th_nactive:
-                o: uint32 = th_active[a]
-                if th_end[o] < p:
-                    th_free[th_nfree] = th_slot[o]
+                o: uint32 = thv_active[a]
+                if thv_end[o] < p:
+                    thv_free[th_nfree] = thv_slot[o]
                     th_nfree = th_nfree + 1
                     th_nactive = th_nactive - 1
-                    th_active[a] = th_active[th_nactive]
+                    thv_active[a] = thv_active[th_nactive]
                 else:
                     a = a + 1
             if th_nfree > 0:
                 th_nfree = th_nfree - 1
-                th_slot[v3] = th_free[th_nfree]
+                thv_slot[v3] = thv_free[th_nfree]
             else:
-                th_slot[v3] = th_nslots * 8
+                thv_slot[v3] = th_nslots * 8
                 th_nslots = th_nslots + 1
-            th_active[th_nactive] = v3
+            thv_active[th_nactive] = v3
             th_nactive = th_nactive + 1
-            v3 = th_vnext[v3]
+            v3 = thv_vnext[v3]
         p = p + 1
 
 
@@ -1100,7 +1100,7 @@ def th_ld(v: uint32, rlo: uint32, rhi: uint32):
             th_frame_ld(rhi, po + 4)
         return
     if op == SVO_ALLOCA:
-        th_add_const(rlo, R_SP, th_alloca[v])
+        th_add_const(rlo, R_SP, thv_alloca[v])
         if rhi < 16:
             th_movw(rhi, 0)
         return
@@ -1120,7 +1120,7 @@ def th_ld(v: uint32, rlo: uint32, rhi: uint32):
         if rhi < 16:
             th_movw(rhi, 0)
         return
-    so: uint32 = th_slot[v]
+    so: uint32 = thv_slot[v]
     if so == TH_NONE:
         th_fail("internal: a value without a slot", sv_ast[v])
         return
@@ -1130,7 +1130,7 @@ def th_ld(v: uint32, rlo: uint32, rhi: uint32):
 
 
 def th_st(v: uint32, rlo: uint32, rhi: uint32):
-    so: uint32 = th_slot[v]
+    so: uint32 = thv_slot[v]
     if so == TH_NONE:
         return                        # no use
     th_frame_st(rlo, so)
@@ -1161,7 +1161,7 @@ def th_need_fp64(v: uint32):
         th_fail("float64 arithmetic needs a double-precision FPU (this board's has single precision only)", sv_ast[v])
 
 
-# Facts about v's high word that the code may use (th_kind)
+# Facts about v's high word that the code may use (thv_kind)
 def th_kind_of(v: uint32) -> uint32:
     if v == 0:
         return 1
@@ -1175,7 +1175,7 @@ def th_kind_of(v: uint32) -> uint32:
         if (x >> 31) == 0x1FFFFFFFF:
             return 2
         return 0
-    return th_kind[v]
+    return thv_kind[v]
 
 
 # what is known of v's high word, computed once per value in RPO order
@@ -1211,7 +1211,7 @@ def th_compute_kind(v: uint32) -> uint32:
         node: uint32 = sv_arg_head[v]
         while node != 0:
             u: uint32 = arg_val[node]
-            if u != 0 and sv_op[u] != SVO_CONST and (sv_block[u] == 0 or th_kind_done[u] == 0):
+            if u != 0 and sv_op[u] != SVO_CONST and (sv_block[u] == 0 or thv_kind_done[u] == 0):
                 return 0
             k = k & th_kind_of(u)
             node = arg_next[node]
@@ -1219,7 +1219,7 @@ def th_compute_kind(v: uint32) -> uint32:
     return 0
 
 
-th_kind_done: Array[65536, uint32]   # th_kind[v] is computed
+thv_kind_done: Array[65536, uint32]   # thv_kind[v] is computed
 
 
 # =======================================================================
@@ -1947,7 +1947,7 @@ def th_edge_copies(pred: uint32, succ: uint32):
     k: uint32 = 0
     p = sb_first_val[succ]
     while p != 0 and sv_op[p] == SVO_PHI:
-        if th_slot[p] != TH_NONE:
+        if thv_slot[p] != TH_NONE:
             inc: uint32 = 0
             node: uint32 = sv_arg_head[p]
             while node != 0:
@@ -1965,7 +1965,7 @@ def th_edge_copies(pred: uint32, succ: uint32):
     k = 0
     p = sb_first_val[succ]
     while p != 0 and sv_op[p] == SVO_PHI:
-        if th_slot[p] != TH_NONE:
+        if thv_slot[p] != TH_NONE:
             th_frame_ld(0, th_tmp_base + 8 * k)
             th_frame_ld(1, th_tmp_base + 8 * k + 4)
             th_st(p, 0, 1)
@@ -2035,9 +2035,9 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
     # uses, kinds, the outgoing-argument area, stack arrays
     v: uint32 = 1
     while v < sv_count:
-        th_uses[v] = 0
-        th_kind[v] = 0
-        th_kind_done[v] = 0
+        thv_uses[v] = 0
+        thv_kind[v] = 0
+        thv_kind_done[v] = 0
         v = v + 1
     th_out_area = 16                  # the prelude calls take two 8-byte slots
     nphimax: uint32 = 1
@@ -2052,22 +2052,22 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
                 node: uint32 = sv_arg_head[w]
                 while node != 0:
                     if arg_val[node] != 0:
-                        th_uses[arg_val[node]] = th_uses[arg_val[node]] + 1
+                        thv_uses[arg_val[node]] = thv_uses[arg_val[node]] + 1
                     node = arg_next[node]
             else:
                 th_operands(w)
                 k: uint32 = 0
                 while k < th_nopnd:
                     if th_opnd[k] != 0:
-                        th_uses[th_opnd[k]] = th_uses[th_opnd[k]] + 1
+                        thv_uses[th_opnd[k]] = thv_uses[th_opnd[k]] + 1
                     k = k + 1
             if sv_op[w] == SVO_CALL and 8 * sv_argn[w] > th_out_area:
                 th_out_area = 8 * sv_argn[w]
             if sv_op[w] == SVO_CALL and sv_argn[w] > 64:
                 th_fail("a call with more than 64 arguments", sv_ast[w])
                 return 0
-            th_kind[w] = th_compute_kind(w)
-            th_kind_done[w] = 1
+            thv_kind[w] = th_compute_kind(w)
+            thv_kind_done[w] = 1
             w = sv_next[w]
         if nph > nphimax:
             nphimax = nph
@@ -2083,7 +2083,7 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
         w2: uint32 = sb_first_val[bb2]
         while w2 != 0:
             if sv_op[w2] == SVO_ALLOCA:
-                th_alloca[w2] = off
+                thv_alloca[w2] = off
                 asz: uint32 = cast[uint32](sv_imm[w2])
                 if asz == 0:
                     asz = 1
@@ -2094,8 +2094,8 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
     # slot offsets were relative to the slot area
     v = 1
     while v < sv_count:
-        if th_slot[v] != TH_NONE:
-            th_slot[v] = th_slot[v] + th_slot_base
+        if thv_slot[v] != TH_NONE:
+            thv_slot[v] = thv_slot[v] + th_slot_base
         v = v + 1
     # prologue
     th_push_r4_lr()
@@ -2109,7 +2109,7 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
     bi = 0
     while bi < sb_rpo_n and cg_err == 0:
         bb3: uint32 = sb_rpo[bi]
-        th_blk_off[bb3] = th_len
+        thb_blk_off[bb3] = th_len
         nxt: uint32 = 0
         if bi + 1 < sb_rpo_n:
             nxt = sb_rpo[bi + 1]
@@ -2125,7 +2125,7 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
     # branches
     f: uint32 = 0
     while f < th_bfx_n:
-        tgt: uint32 = th_blk_off[th_bfx_bid[f]]
+        tgt: uint32 = thb_blk_off[th_bfx_bid[f]]
         if th_bfx_cond[f] == 15:
             th_patch_b(th_bfx_at[f], tgt, 0)
         else:
@@ -2192,6 +2192,15 @@ def th_mark_live(i: uint32):
             e = e + 1
 
 
+def th_ce_add(off: uint32, len_: uint32):
+    if th_ce_n >= TH_CE_MAX:
+        th_fail("too many calls for the compiler's tables", 0)
+        return
+    th_ce_off[th_ce_n] = off
+    th_ce_len[th_ce_n] = len_
+    th_ce_n = th_ce_n + 1
+
+
 def th_record_callees(fi: uint32):
     th_ce_lo[fi] = th_ce_n
     v: uint32 = 1
@@ -2202,10 +2211,8 @@ def th_record_callees(fi: uint32):
             nm = nd_a[sv_ast[v]]
         elif o == SVO_FUNCADDR:
             nm = sv_ast[v]
-        if nm != 0 and th_ce_n < TH_CE_MAX:
-            th_ce_off[th_ce_n] = nd_name_off[nm]
-            th_ce_len[th_ce_n] = nd_name_len[nm]
-            th_ce_n = th_ce_n + 1
+        if nm != 0:
+            th_ce_add(nd_name_off[nm], nd_name_len[nm])
         v = v + 1
     th_ce_hi[fi] = th_ce_n
 
@@ -2538,6 +2545,8 @@ def th_link() -> uint32:
     heap_at: uint32 = (bss_at + th_bss_len + 15) & 0xFFFFFFF0
     heap_end: uint32 = heap_at + th_heap_size
     total: uint32 = hdr + bss_at
+    while total > TH_IMG_CAP and adc_grow(ADC_G_IMG) != 0:
+        pass
     if total > TH_IMG_CAP:
         th_fail("the program is larger than the compiler's image buffer", 0)
         return 1
