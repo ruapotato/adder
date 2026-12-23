@@ -29,11 +29,13 @@
 # keeps the address of .data in r7.
 #
 # Calling convention (only code this back end wrote ever calls code it wrote,
-# so it is its own): every argument in an 8-byte slot at [sp], [sp+8], ... of
-# the caller (the callee finds them above its saved registers), the result in
-# r0:r1 (a float's bits too).  A caller writes the high word of an argument
-# only when the function it calls reads it (th_fn_phi; a call through a
-# pointer writes them all).  Every function saves the registers of r4..r11
+# so it is its own): the result in r0:r1 (a float's bits too); a function
+# only called by its name takes its parameters 0-3 whose high word it does
+# not read in r0-r3 (th_rmask_of), every other argument is in an 8-byte slot
+# at [sp], [sp+8], ... of the caller (the callee finds them above its saved
+# registers).  A caller writes the high word of an argument only when the
+# function it calls reads it (th_fn_mask; a call through a pointer writes
+# them all).  Every function saves the registers of r4..r11
 # it uses and lr, and keeps sp fixed after its prologue: the slots, the phi
 # temporaries, the stack arrays and the outgoing arguments are one frame.  The few routines that are not
 # Adder (the system-call instruction, the heap bounds, the atomics) are
@@ -182,9 +184,34 @@ def th_movt(rd: uint32, imm: uint32):
 
 # rd = a 32-bit constant, flags untouched
 def th_mov32(rd: uint32, v: uint32):
+    kr: uint32 = th_kreg(v)
+    if kr != 0xFF:
+        th_qmov(rd, kr)
+        return
     th_movw(rd, v & 0xFFFF)
     if (v >> 16) != 0:
         th_movt(rd, v >> 16)
+
+
+# Constants a function keeps in a register of its own (th_hot_globals): the
+# register that holds the word v, 0xFF: none (and none outside a function's
+# body, before its prologue has set them)
+TH_KR_MAX: uint32 = 4
+th_kr_val: Array[4, uint32]
+th_kr_reg: Array[4, uint32]
+th_kr_n: uint32 = 0
+th_kr_on: uint32 = 0
+
+
+def th_kreg(v: uint32) -> uint32:
+    if th_kr_on == 0:
+        return 0xFF
+    i: uint32 = 0
+    while i < th_kr_n:
+        if th_kr_val[i] == v:
+            return th_kr_reg[i]
+        i = i + 1
+    return 0xFF
 
 
 # data-processing, register: rd = rn OP rm (shift type/amount on rm); s sets flags
@@ -323,6 +350,10 @@ def th_add_const(rd: uint32, rn: uint32, v: uint32):
     if v < 4096:
         if v != 0 or rd != rn:
             th_addw(rd, rn, v)
+        return
+    kr: uint32 = th_kreg(v)
+    if kr != 0xFF:
+        th_dp(DP_ADD, 0, rd, rn, kr)
         return
     th_mov32(R_IP, v)
     th_dp(DP_ADD, 0, rd, rn, R_IP)
@@ -634,6 +665,10 @@ def th_qaddi(rd: uint32, rn: uint32, v: uint32):
     if m != TH_NONE:
         th_dpm(DP_SUB, 0, rd, rn, m)
         return
+    kr: uint32 = th_kreg(v)
+    if kr != 0xFF:
+        th_qadd(rd, rn, kr)
+        return
     th_mov32(R_IP, v)
     th_qadd(rd, rn, R_IP)
 
@@ -719,6 +754,10 @@ def th_qcmpi(rn: uint32, v: uint32):
     m = th_modimm(0 - v)
     if m != TH_NONE:
         th_dpm(DP_ADD, 1, 15, rn, m)              # CMN rn, #const
+        return
+    kr: uint32 = th_kreg(v)
+    if kr != 0xFF:
+        th_qcmp(rn, kr)
         return
     th_mov32(R_IP, v)
     th_qcmp(rn, R_IP)
@@ -933,7 +972,9 @@ th_fn_nlen: Array[8192, uint32]
 th_fn_live: Array[8192, uint32]   # reached from the entry point
 th_fn_hnext: Array[8192, uint32]
 th_fn_phi: Array[8192, uint32]     # bit k: the function reads the high word of parameter k
-th_fn_phi_ok: Array[8192, uint32]  # bit 0: th_fn_phi is known; bit 1: the address is taken
+th_fn_phi_ok: Array[8192, uint32]  # bit 0: th_fn_phi is known; bit 1: the address is taken;
+                                   # bit 2: parameters 0-3 in r0-r3 (th_rmask_of);
+                                   # bit 3: th_fn_phi is final (th_fn_mask)
 th_fn_n: uint32 = 0
 TH_HT: uint32 = 4096
 th_fn_ht: Array[4096, uint32]     # name hash -> 1 + first function index
@@ -965,6 +1006,19 @@ def th_name_eq(o1: uint32, l1: uint32, o2: uint32, l2: uint32) -> uint32:
         if strbuf[o1 + i] != strbuf[o2 + i]:
             return 0
         i = i + 1
+    return 1
+
+
+# does the name (off, len) begin with adc_rt_ (the prelude's functions)?
+def th_rt_name(off: uint32, len_: uint32) -> uint32:
+    pre: Ptr[uint8] = "adc_rt_"
+    if len_ < 7:
+        return 0
+    k: uint32 = 0
+    while k < 7:
+        if strbuf[off + k] != pre[k]:
+            return 0
+        k = k + 1
     return 1
 
 
@@ -1778,6 +1832,50 @@ def th_mark_nhi(u: uint32):
         th_nhi_changed = 1
 
 
+# The parameters of function fi (index in th_fn_*) that come in registers:
+# bit k (k < 4) for parameter k in rk, a parameter whose high word the
+# function does not read, when the function is called by its name alone
+# (th_fn_phi_ok bit 2; the others, and the high words, in the 8-byte slots)
+def th_rmask_of(fi: uint32) -> uint32:
+    if (th_fn_phi_ok[fi] & 4) == 0:
+        return 0
+    return (0xFFFFFFFF - th_fn_mask(fi)) & 15
+
+
+# th_fn_phi of function fi as a caller sees it, which is then final: pass A's
+# (th_param_mask) until the function itself is compiled, when its analysis
+# (th_analyse) tells which parameters it keeps as two words, if no caller
+# has needed it before (one later in the source, or the function itself)
+def th_fn_mask(fi: uint32) -> uint32:
+    th_fn_phi_ok[fi] = th_fn_phi_ok[fi] | 8
+    return th_fn_phi[fi]
+
+
+# The same for the function a call goes to (0: through a pointer, or a
+# function that takes all in slots)
+def th_call_rmask(v: uint32) -> uint32:
+    if sv_b[v] != 0:
+        return 0
+    callee: uint32 = nd_a[sv_ast[v]]
+    fi: uint32 = th_fn_find(nd_name_off[callee], nd_name_len[callee])
+    if fi == 0:
+        return 0
+    return th_rmask_of(fi - 1)
+
+
+# the parameters of the function being compiled that come in registers
+th_cur_rmask: uint32 = 0
+
+
+# Is v a parameter that comes in its caller's slot (not in a register)?
+def th_stack_param(v: uint32) -> uint32:
+    if sv_op[v] != SVO_PARAM:
+        return 0
+    if sv_aux[v] < 4 and ((th_cur_rmask >> sv_aux[v]) & 1) != 0:
+        return 0
+    return 1
+
+
 # Does the function named (off, len) read the high word of its parameter k?
 # (th_fn_phi: one bit a parameter, set in pass A; unknown functions do)
 def th_callee_needs_hi(v: uint32, k: uint32) -> uint32:
@@ -1789,7 +1887,7 @@ def th_callee_needs_hi(v: uint32, k: uint32) -> uint32:
         return 1
     if th_fn_node[fi - 1] == 0 or th_fn_phi_ok[fi - 1] == 0:
         return 1
-    if ((th_fn_phi[fi - 1] >> k) & 1) != 0:
+    if ((th_fn_mask(fi - 1) >> k) & 1) != 0:
         return 1
     return 0
 
@@ -1985,7 +2083,7 @@ def th_trivial_phi(v: uint32) -> uint32:
 
 
 th_gref: uint32 = 0               # uses of global addresses in the function
-th_calls: uint32 = 0              # the function calls something (or may: a division, a conversion)
+th_calls: uint32 = 0              # 1: the function calls something; 2: also may call the prelude (a division, a conversion)
 
 
 # The order the blocks are laid out in (into sb_rpo): reverse postorder of a
@@ -2307,12 +2405,14 @@ def th_fold_into(v: uint32, bb: uint32):
     if op == SVO_GLOBALADDR:
         th_gref = th_gref + thv_uses[v]
         return
-    if op == SVO_CALL or op == SVO_I2F or op == SVO_F2I:
+    if op == SVO_CALL and th_calls == 0:
         th_calls = 1
+    elif op == SVO_I2F or op == SVO_F2I:
+        th_calls = 2
     elif op == SVO_BINOP and th_is_float(v) == 0 and (sv_aux[v] == BINOP_DIV or sv_aux[v] == BINOP_IDIV or sv_aux[v] == BINOP_MOD):
-        th_calls = 1
+        th_calls = 2
     elif th_fp64 == 0 and (th_is_float(v) != 0 or op == SVO_FCMP or op == SVO_FPTRUNC):
-        th_calls = 1
+        th_calls = 2
     if op == SVO_BINOP and sv_aux[v] == BINOP_ADD and th_is_float(v) == 0:
         if thv_uses[v] != 0 and thv_uses[v] == thv_ause[v] and th_flag(v, TF_WIDE) == 0:
             thv_f[v] = thv_f[v] | TF_FOLD
@@ -2440,6 +2540,66 @@ def th_unread_after(ph: uint32, v: uint32) -> uint32:
     return 1
 
 
+# Does a value after v in v's block read x?
+def th_read_after(x: uint32, v: uint32) -> uint32:
+    w: uint32 = sv_next[v]
+    while w != 0:
+        if thv_al[w] == 0 and (thv_f[w] & (TF_DEAD | TF_FOLD)) == 0 and sv_op[w] != SVO_PHI:
+            th_operands(w)
+            k: uint32 = 0
+            while k < th_nopnd:
+                if th_opnd[k] == x:
+                    return 1
+                k = k + 1
+        w = sv_next[w]
+    return 0
+
+
+# Does a phi of block b other than `not_` read x on the edge from pred (0: from
+# any edge)?
+def th_phis_read(b: uint32, not_: uint32, pred: uint32, x: uint32) -> uint32:
+    q: uint32 = sb_first_val[b]
+    while q != 0 and sv_op[q] == SVO_PHI:
+        if q != not_ and th_phi_live(q) != 0:
+            node: uint32 = sv_arg_head[q]
+            while node != 0:
+                if thb_live[arg_pred[node]] != 0 and (pred == 0 or arg_pred[node] == pred):
+                    th_nopnd = 0
+                    th_opnd_add(arg_val[node])
+                    k: uint32 = 0
+                    while k < th_nopnd:
+                        if th_opnd[k] == x:
+                            return 1
+                        k = k + 1
+                node = arg_next[node]
+        q = sv_next[q]
+    return 0
+
+
+# May phi j (of block J, whose one use is phi ph of block H, on the edge from J,
+# which only branches to H) live in ph's registers?  Each edge into J goes on to
+# H alone, and the copies on it are on that edge alone: what writes j's
+# registers there writes ph's when nothing reads ph after it, and on the way
+# to H nothing does: no value of J, no other phi of J (on any edge), no other
+# phi of H on the edge from J.  (A join phi, as in `if c: x = a else: x = b`
+# inside a loop over x: then no move on the back edge.)
+def th_share_ok(j: uint32, ph: uint32) -> uint32:
+    jb: uint32 = sv_block[j]
+    hb: uint32 = sv_block[ph]
+    if jb == hb or th_join_phi(hb) != 0 or thv_uses[j] != 1:
+        return 0
+    if th_has_place(j) == 0 or th_has_place(ph) == 0 or th_flag(j, TF_WIDE) != th_flag(ph, TF_WIDE):
+        return 0
+    t: uint32 = sb_last_val[jb]
+    if t == 0 or sv_op[t] != SVO_BR or sv_a[t] != hb:
+        return 0
+    if th_read_after(ph, j) != 0:
+        return 0
+    if th_phis_read(jb, j, 0, ph) != 0 or th_phis_read(hb, ph, jb, ph) != 0:
+        return 0
+    return 1
+
+
 # May two-word value v be computed in the registers of the two-word value o,
 # which is read for the last time at v's place p?  An integer operation of
 # which o is an operand (its code reads each word of o before it writes the
@@ -2526,6 +2686,12 @@ def th_allocate():
                                 # nowhere else: it may be computed in the phi's place
                                 if sv_block[u] == pb and thv_uses[u] == 1 and sv_op[u] != SVO_PHI and sv_op[sb_last_val[pb]] == SVO_BR:
                                     thv_ause[u] = w
+                                # a phi of pb that flows into this one alone may
+                                # live in its registers (th_share_ok); this phi
+                                # then keeps them up to the edge
+                                if sv_block[u] == pb and sv_op[u] == SVO_PHI and th_share_ok(u, w) != 0:
+                                    thv_ause[u] = w
+                                    th_extend(w, thb_bend[pb])
                             th_extend(w, thb_bend[pb])
                             if thv_start[w] > thb_bend[pb]:
                                 thv_start[w] = thb_bend[pb]
@@ -2543,6 +2709,13 @@ def th_allocate():
                         k = k + 1
                 w = sv_next[w]
         i = i + 1
+    # a parameter that comes in a register is moved out of it at the entry,
+    # before anything else (th_emit_body): it is live from there
+    w9: uint32 = sb_first_val[sb_entry]
+    while w9 != 0:
+        if sv_op[w9] == SVO_PARAM and th_stack_param(w9) == 0:
+            thv_start[w9] = 1
+        w9 = sv_next[w9]
     p: uint32 = 0
     while p < th_maxpos:
         thv_pos_head[p] = 0
@@ -2570,7 +2743,7 @@ def th_allocate():
                 o: uint32 = thv_active[a]
                 if thv_end[o] < p:
                     th_release(o)
-                    if thv_slot[o] != TH_NONE and sv_op[o] != SVO_PARAM:
+                    if thv_slot[o] != TH_NONE and th_stack_param(o) == 0:
                         thv_free[th_nfree] = thv_slot[o]
                         th_nfree = th_nfree + 1
                     th_nactive = th_nactive - 1
@@ -2581,6 +2754,33 @@ def th_allocate():
             if th_flag(v3, TF_WIDE) != 0:
                 need = 2
             ph: uint32 = thv_ause[v3]
+            if ph != 0 and sv_op[v3] == SVO_PHI:
+                # (th_share_ok) a phi in the registers of the phi it flows into
+                if th_rlo(ph) != 0xFF and (thv_f[ph] & TF_BORROW) == 0:
+                    thv_reg[v3] = thv_reg[ph]
+                    thv_f[v3] = thv_f[v3] | TF_BORROW
+                    thv_f[ph] = thv_f[ph] | TF_PIN
+                    thv_active[th_nactive] = v3
+                    th_nactive = th_nactive + 1
+                    v3 = thv_vnext[v3]
+                    continue
+                ph = 0
+            if ph != 0 and sv_op[ph] == SVO_PHI and thv_ause[ph] != 0 and sv_op[thv_ause[ph]] == SVO_PHI:
+                # into a phi that lives (or will) in the registers of the phi
+                # h it flows into: h may not be read after v3 either
+                h: uint32 = thv_ause[ph]
+                if (thv_f[ph] & TF_BORROW) != 0:
+                    if th_read_after(h, v3) != 0:
+                        ph = 0
+                elif thv_start[ph] > thv_start[v3] and th_rlo(h) != 0xFF and (thv_f[h] & TF_BORROW) == 0 and th_flag(h, TF_WIDE) == th_flag(v3, TF_WIDE) and th_read_after(h, v3) == 0 and th_unread_after(ph, v3) != 0:
+                    # ph has not begun: it will take h's registers
+                    thv_reg[v3] = thv_reg[h]
+                    thv_f[v3] = thv_f[v3] | TF_BORROW
+                    thv_f[h] = thv_f[h] | TF_PIN
+                    thv_active[th_nactive] = v3
+                    th_nactive = th_nactive + 1
+                    v3 = thv_vnext[v3]
+                    continue
             if ph != 0 and th_has_place(ph) != 0 and thv_al[ph] == 0 and th_rlo(ph) != 0xFF and th_flag(ph, TF_WIDE) == th_flag(v3, TF_WIDE) and thv_start[ph] < thv_start[v3] and (thv_luse[ph] <= thv_start[v3] or th_unread_after(ph, v3) != 0):
                 # the phi's old value is not read after this point, and its
                 # register is the phi's until the edge: compute v3 there
@@ -2652,7 +2852,7 @@ def th_allocate():
                 if best != 0:
                     th_release(best)
                     thv_reg[best] = 0xFFFF
-                    if sv_op[best] != SVO_PARAM:
+                    if th_stack_param(best) == 0:
                         thv_slot[best] = th_nslots * 8
                         th_nslots = th_nslots + 1
             if th_nfree_regs() >= need:
@@ -2661,7 +2861,7 @@ def th_allocate():
                 if need == 2:
                     r2 = th_take_reg()
                 thv_reg[v3] = r1 | (r2 << 8)
-            elif sv_op[v3] != SVO_PARAM:
+            elif th_stack_param(v3) == 0:
                 if th_nfree > 0:
                     th_nfree = th_nfree - 1
                     thv_slot[v3] = thv_free[th_nfree]
@@ -2707,6 +2907,33 @@ th_gr_n: uint32 = 0
 th_gc_key: Array[16, uint32]      # candidates: key, weight, a value
 th_gc_w: Array[16, uint32]
 th_gc_val: Array[16, uint32]
+th_gc_k: Array[16, uint32]        # 0: a global, 1: a constant word (key: the word)
+
+
+# Is the word v a constant that costs MOVW and MOVT wherever it is used (no
+# immediate form of it, its complement or its negation, nor ADDW/SUBW's)?
+def th_dear(v: uint32) -> uint32:
+    if v < 4096 or (0 - v) < 4096:
+        return 0
+    if th_modimm(v) != TH_NONE or th_modimm(0xFFFFFFFF - v) != TH_NONE or th_modimm(0 - v) != TH_NONE:
+        return 0
+    return 1
+
+
+# a candidate of kind k with key `key`, weight wt (th_hot_globals)
+def th_gc_add(nc: uint32, k: uint32, key: uint32, wt: uint32, w: uint32) -> uint32:
+    c: uint32 = 0
+    while c < nc and (th_gc_key[c] != key or th_gc_k[c] != k):
+        c = c + 1
+    if c == nc and nc < 16:
+        th_gc_key[c] = key
+        th_gc_k[c] = k
+        th_gc_w[c] = 0
+        th_gc_val[c] = w
+        nc = nc + 1
+    if c < nc:
+        th_gc_w[c] = th_gc_w[c] + wt
+    return nc
 
 
 def th_gkey(v: uint32) -> uint32:
@@ -2729,6 +2956,7 @@ def th_greg(v: uint32) -> uint32:
 
 def th_hot_globals():
     th_gr_n = 0
+    th_kr_n = 0
     spare: uint32 = 0xFF0 & (0xFFFFFFFF - th_rused)
     if th_gbase != 0:
         spare = spare & (0xFFFFFFFF - (1 << R_GB))
@@ -2774,25 +3002,23 @@ def th_hot_globals():
         if thb_live[b2] != 0:
             w: uint32 = sb_first_val[b2]
             while w != 0:
+                wt: uint32 = thv_uses[w]
+                if thb_bmark[i] != 0:
+                    wt = wt * 16
                 if sv_op[w] == SVO_GLOBALADDR and thv_uses[w] != 0:
-                    wt: uint32 = thv_uses[w]
-                    if thb_bmark[i] != 0:
-                        wt = wt * 16
-                    key: uint32 = th_gkey(w)
-                    c: uint32 = 0
-                    while c < nc and th_gc_key[c] != key:
-                        c = c + 1
-                    if c == nc and nc < 16:
-                        th_gc_key[c] = key
-                        th_gc_w[c] = 0
-                        th_gc_val[c] = w
-                        nc = nc + 1
-                    if c < nc:
-                        th_gc_w[c] = th_gc_w[c] + wt
+                    nc = th_gc_add(nc, 0, th_gkey(w), wt, w)
+                elif (sv_op[w] == SVO_CONST or sv_op[w] == SVO_FCONST) and thv_uses[w] != 0 and thv_al[w] == 0:
+                    # a constant named in a loop that costs two instructions
+                    # each time (each word: the high one when it is read)
+                    cb: uint64 = th_cbits(w)
+                    if th_dear(cast[uint32](cb & 0xFFFFFFFF)) != 0:
+                        nc = th_gc_add(nc, 1, cast[uint32](cb & 0xFFFFFFFF), wt, w)
+                    if (thv_f[w] & TF_NHI) != 0 and th_dear(cast[uint32](cb >> 32)) != 0:
+                        nc = th_gc_add(nc, 1, cast[uint32](cb >> 32), wt, w)
                 w = sv_next[w]
         i = i + 1
     # the heaviest first, while there is a register
-    while th_gr_n < TH_GR_MAX:
+    while th_gr_n + th_kr_n < TH_GR_MAX + TH_KR_MAX:
         best: uint32 = 16
         c2: uint32 = 0
         while c2 < nc:
@@ -2806,12 +3032,19 @@ def th_hot_globals():
             r = r + 1
         if r == 12:
             return
-        spare = spare & (0xFFFFFFFF - (1 << r))
-        th_rused = th_rused | (1 << r)
-        th_gr_key[th_gr_n] = th_gc_key[best]
-        th_gr_reg[th_gr_n] = r
-        th_gr_val[th_gr_n] = th_gc_val[best]
-        th_gr_n = th_gr_n + 1
+        if th_gc_k[best] == 0 and th_gr_n < TH_GR_MAX:
+            th_gr_key[th_gr_n] = th_gc_key[best]
+            th_gr_reg[th_gr_n] = r
+            th_gr_val[th_gr_n] = th_gc_val[best]
+            th_gr_n = th_gr_n + 1
+            spare = spare & (0xFFFFFFFF - (1 << r))
+            th_rused = th_rused | (1 << r)
+        elif th_gc_k[best] == 1 and th_kr_n < TH_KR_MAX:
+            th_kr_val[th_kr_n] = th_gc_key[best]
+            th_kr_reg[th_kr_n] = r
+            th_kr_n = th_kr_n + 1
+            spare = spare & (0xFFFFFFFF - (1 << r))
+            th_rused = th_rused | (1 << r)
         th_gc_w[best] = 0
 
 
@@ -2857,7 +3090,7 @@ def th_lo(v: uint32, sc: uint32) -> uint32:
         return sc
     if th_rlo(r) != 0xFF:
         return th_rlo(r)
-    if op == SVO_PARAM:
+    if th_stack_param(r) != 0:
         th_frame_ld(sc, th_param_off(sv_aux[r]))
         return sc
     so: uint32 = thv_slot[r]
@@ -2892,7 +3125,7 @@ def th_hi(v: uint32, sc: uint32, lo: uint32) -> uint32:
     if th_rlo(r) != 0xFF:
         th_fail("internal: half a value in a register", sv_ast[r])
         return sc
-    if op == SVO_PARAM:
+    if th_stack_param(r) != 0:
         th_frame_ld(sc, th_param_off(sv_aux[r]) + 4)
         return sc
     th_frame_ld(sc, thv_slot[r] + 4)
@@ -3277,6 +3510,8 @@ def th_emit_value(v: uint32):
         return
     wide: uint32 = th_flag(v, TF_WIDE)
     if op == SVO_PARAM:
+        if th_stack_param(v) == 0:
+            return                    # (th_emit_body moved it at the entry)
         if th_rlo(v) != 0xFF:
             th_frame_ld(th_rlo(v), th_param_off(sv_aux[v]))
             if th_rhi(v) != 0xFF:
@@ -3788,8 +4023,10 @@ def th_narrow_op(aux: uint32, d: uint32, ra: uint32, bconst: uint32, c: uint32, 
             if k >= 2 and k < 32:
                 th_dp_sh(DP_RSB, 0, d, ra, ra, SH_LSL, k)
                 return
-            th_qmovi(R_IP, c)
-            rb = R_IP
+            rb = th_kreg(c)
+            if rb == 0xFF:
+                th_qmovi(R_IP, c)
+                rb = R_IP
         th_qmul(d, ra, rb)
         return
     dop: uint32 = DP_AND
@@ -3815,8 +4052,10 @@ def th_narrow_op(aux: uint32, d: uint32, ra: uint32, bconst: uint32, c: uint32, 
         if m != TH_NONE and aux == BINOP_BIT_OR:
             th_dpm(DP_ORN, 0, d, ra, m)
             return
-        th_qmovi(R_IP, c)
-        rb = R_IP
+        rb = th_kreg(c)
+        if rb == 0xFF:
+            th_qmovi(R_IP, c)
+            rb = R_IP
     th_qalu(dop, d, ra, rb)
 
 
@@ -4265,7 +4504,11 @@ def th_emit_call(v: uint32):
         node = arg_next[node]
     i: uint32 = 0
     zr: uint32 = 0xFF                 # a register that holds 0, once one is made
+    rm: uint32 = th_call_rmask(v)
     while i < n and i < 64:
+        if i < 4 and ((rm >> i) & 1) != 0:
+            i = i + 1
+            continue
         lo: uint32 = th_lo(ca[i], 0)
         th_frame_st(lo, 8 * i)
         if th_callee_needs_hi(v, i) != 0:
@@ -4278,6 +4521,12 @@ def th_emit_call(v: uint32):
             else:
                 hi: uint32 = th_hi(ca[i], 1, lo)
                 th_frame_st(hi, 8 * i + 4)
+        i = i + 1
+    # then the ones in r0-r3 (making one in rk touches no other of r0-r3)
+    i = 0
+    while i < n and i < 4:
+        if ((rm >> i) & 1) != 0:
+            th_qmov(i, th_lo(ca[i], i))
         i = i + 1
     if sv_b[v] != 0:
         t: uint32 = th_lo(sv_b[v], R_IP)
@@ -4538,6 +4787,23 @@ def th_join_cmp(bb: uint32) -> uint32:
     return 0
 
 
+# Does the edge pred -> b need code for b's phis (th_edge_copies writes
+# nothing when each phi's incoming value is the phi or is already in its
+# registers: a phi that lives in the registers of the phi it flows into)?
+def th_edge_phis(pred: uint32, b: uint32) -> uint32:
+    p: uint32 = sb_first_val[b]
+    while p != 0 and sv_op[p] == SVO_PHI:
+        if th_phi_live(p) != 0:
+            u: uint32 = th_res(th_phi_in(p, pred))
+            if u != p:
+                if u == 0 or th_rlo(p) == 0xFF or th_is_remat(u) != 0 or th_rlo(u) != th_rlo(p) or th_phi_read(p, pred) != 0:
+                    return 1
+                if th_flag(p, TF_WIDE) != 0 and th_rhi(u) != th_rhi(p):
+                    return 1
+        p = sv_next[p]
+    return 0
+
+
 def th_has_phis(b: uint32) -> uint32:
     p: uint32 = sb_first_val[b]
     while p != 0 and sv_op[p] == SVO_PHI:
@@ -4788,7 +5054,7 @@ def th_emit_term(v: uint32, bb: uint32, next_bb: uint32):
         if zr >= 8 and zr != 15:
             th_qcmpi(zr, 0)           # (no CBZ for a high register)
             zr = 15
-        if th_has_phis(tb) == 0 and th_has_phis(fb) == 0:
+        if th_edge_phis(bb, tb) == 0 and th_edge_phis(bb, fb) == 0:
             if fb == next_bb:
                 th_fall(fb)
                 th_branch_z(tb, cond, zr)
@@ -4883,6 +5149,7 @@ def th_fall(b: uint32):
 
 def th_emit_body():
     # prologue
+    th_kr_on = 0
     th_push(th_push_mask)
     th_qsp(1, th_frame)
     if th_gbase != 0:
@@ -4892,6 +5159,23 @@ def th_emit_body():
     while gi < th_gr_n:
         th_gaddr(th_gr_reg[gi], th_gr_val[gi])
         gi = gi + 1
+    th_kr_on = 0
+    gi = 0
+    while gi < th_kr_n:
+        th_mov32(th_kr_reg[gi], th_kr_val[gi])
+        gi = gi + 1
+    th_kr_on = 1
+    # the parameters that come in r0-r3 to their places
+    w0: uint32 = sb_first_val[sb_entry]
+    while w0 != 0:
+        if sv_op[w0] == SVO_PARAM and th_stack_param(w0) == 0 and th_has_place(w0) != 0:
+            if th_flag(w0, TF_WIDE) != 0:
+                th_fail("internal: a parameter of two words in a register", sv_ast[w0])
+            if th_rlo(w0) != 0xFF:
+                th_qmov(th_rlo(w0), sv_aux[w0])
+            else:
+                th_frame_st(sv_aux[w0], thv_slot[w0])
+        w0 = sv_next[w0]
     th_bfx_n = 0
     th_nlabel = 0
     bi: uint32 = 0
@@ -4922,12 +5206,24 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
     fi0: uint32 = th_fn_find(nd_name_off[fn], nd_name_len[fn])
     if fi0 != 0 and (th_fn_phi_ok[fi0 - 1] & 2) == 0 and th_ret_zs(fn) != 0:
         th_ret_lo = 1
+    th_cur_rmask = 0
     ssa_build_domtree()
     if sb_rpo_n == 0:
         th_fail("internal: a function with no blocks", fn)
         return 0
     th_order()
     th_analyse()
+    # the parameters whose high word it reads, if no caller needed them yet
+    if fi0 != 0 and (th_fn_phi_ok[fi0 - 1] & 9) == 1:
+        m: uint32 = 0
+        w9: uint32 = sb_first_val[sb_entry]
+        while w9 != 0:
+            if sv_op[w9] == SVO_PARAM and sv_aux[w9] < 32 and th_flag(w9, TF_WIDE) != 0:
+                m = m | (1 << sv_aux[w9])
+            w9 = sv_next[w9]
+        th_fn_phi[fi0 - 1] = m
+    if fi0 != 0:
+        th_cur_rmask = th_rmask_of(fi0 - 1)
     # a function that names globals three times or more keeps the address of
     # .data in r7
     th_gbase = 0
@@ -4938,7 +5234,7 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
     # the frame: outgoing arguments, the phi temporaries, the slots, the
     # stack arrays (each 8-byte aligned)
     th_out_area = 0
-    if th_calls != 0:
+    if th_calls > 1:
         th_out_area = 16              # the prelude calls take two 8-byte slots
     nphimax: uint32 = 0
     bi: uint32 = 0
@@ -4951,8 +5247,13 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
                 if sv_op[w] == SVO_PHI and th_phi_live(w) != 0 and th_phi_tmp(w) != 0:
                     nph = nph + 1
                 if sv_op[w] == SVO_CALL:
-                    if 8 * sv_argn[w] > th_out_area:
-                        th_out_area = 8 * sv_argn[w]
+                    # (up to the last argument in a slot)
+                    na: uint32 = sv_argn[w]
+                    rmw: uint32 = th_call_rmask(w)
+                    while na > 0 and na <= 4 and ((rmw >> (na - 1)) & 1) != 0:
+                        na = na - 1
+                    if 8 * na > th_out_area:
+                        th_out_area = 8 * na
                     if sv_argn[w] > 64:
                         th_fail("a call with more than 64 arguments", sv_ast[w])
                         return 0
@@ -5017,6 +5318,7 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
     th_pass = 2
     th_emit_body()
     th_pass = 0
+    th_kr_on = 0
     # branches
     f: uint32 = 0
     while f < th_bfx_n:
@@ -5105,9 +5407,9 @@ def th_ce_add(off: uint32, len_: uint32):
     th_ce_n = th_ce_n + 1
 
 
-# Which parameters' high words does the function (its SSA just built) read?
-# A parameter of a 32-bit type or narrower is cut to its type at the entry:
-# that reads its low word only, and a caller need not write the high one.
+# Which parameters' high words may the function (its SSA just built) read?
+# Any parameter an operation reads but a narrowing to 32 bits or less (what
+# the analysis finds is fewer: th_fn_mask)
 th_pmask: uint32 = 0
 
 
@@ -5144,9 +5446,9 @@ def th_param_mask() -> uint32:
     return th_pmask
 
 
+# Pass A for function fi (its SSA just built): the functions it calls, and
+# which of its parameters' high words it may read (th_fn_phi)
 def th_record_callees(fi: uint32):
-    th_fn_phi[fi] = th_param_mask()
-    th_fn_phi_ok[fi] = 1
     th_ce_lo[fi] = th_ce_n
     v: uint32 = 1
     while v < sv_count:
@@ -5163,6 +5465,8 @@ def th_record_callees(fi: uint32):
                 th_ce_add(nd_name_off[nm], nd_name_len[nm])
         v = v + 1
     th_ce_hi[fi] = th_ce_n
+    th_fn_phi[fi] = th_param_mask()
+    th_fn_phi_ok[fi] = 1
 
 
 def th_emit_program(prog: uint32):
@@ -5223,6 +5527,19 @@ def th_emit_program(prog: uint32):
             if ka != 0:
                 th_fn_phi_ok[ka - 1] = th_fn_phi_ok[ka - 1] | 2
         e0 = e0 + 1
+    # parameters in registers for a function only ever called by its name
+    # from Adder code: not one whose address is taken, not the entry point
+    # or main, which the start code calls, not the prelude's (adc_rt_*), which
+    # the code calls for an operation with the arguments in slots, not a
+    # name of a builtin routine
+    f9: uint32 = 0
+    while f9 < th_fn_n:
+        if th_fn_node[f9] != 0 and th_fn_phi_ok[f9] == 1:
+            o9: uint32 = th_fn_noff[f9]
+            l9: uint32 = th_fn_nlen[f9]
+            if th_name_is(o9, l9, "main") == 0 and th_name_is(o9, l9, "hmicro_crt_start") == 0 and th_builtin_for(o9, l9) == TH_BI_NONE and th_rt_name(o9, l9) == 0:
+                th_fn_phi_ok[f9] = 5
+        f9 = f9 + 1
     # where every global is (the code names them by their offset from .data):
     # the literal a global pointer is set to is a global of its own, made now
     g0: uint32 = 0

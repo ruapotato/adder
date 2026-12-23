@@ -75,13 +75,23 @@ a loop computes for its phi is computed in the phi's register (`i = i + 1`
 is one `ADDS`), also when the phi is read further on in the layout but not
 after that value in its block (an `if`/`else` that ends in a join); a phi
 of two words takes the registers of its first incoming value, and a
-two-word result those of a two-word operand read for the last time. r0 to
-r3 and r12 are scratch. A function that names globals three times or more
+two-word result those of a two-word operand read for the last time. A phi
+where an `if`/`else` joins inside a loop, that flows into the loop's phi
+alone, lives in the loop phi's registers when nothing reads the old value
+on the way to the loop's test (`th_share_ok`: no value of the join block,
+no other phi of it or of the loop's header on that edge, nothing after the
+arm's value in its block), so each arm computes its value there and the
+branch back has no moves (Collatz's `n = n / 2` / `n = 3 * n + 1`); a
+conditional branch whose edge has no copies left goes straight to its
+target. r0 to r3 and r12 are scratch. A function that names globals three times or more
 keeps the address of .data in r7 and reaches them with `[r7, #offset]` (the
 small globals are laid out first); else an address is `MOVW`/`MOVT`/`ADD
 pc`. A global named in a loop gets a register of its own for its address,
 set in the prologue, when the allocator left one of r4..r11 unused in the
-whole function (up to four). Phis are copies on the edges, done as one
+whole function (up to four), and so does a constant named in a loop that
+would cost `MOVW` and `MOVT` at each use (CRC-32's `0xEDB88320`, a word of a
+64-bit one): the operations take that register, a copy of it is one `MOV`
+(`th_kreg`; up to four). Phis are copies on the edges, done as one
 parallel move. A block that only branches on a phi (what `a and b` leaves
 behind) is branched past by the predecessors that know the answer, and the
 last compare of such a condition is done in its own block's branch; a
@@ -109,12 +119,21 @@ The 16-bit encodings are used wherever they exist, and each function is
 emitted twice: once with every branch long, then with the branches that
 turned out near in their 16-bit form (they only come nearer).
 
-Calling convention: every argument an 8-byte slot at the caller's sp, the
-result in r0:r1; the caller writes an argument's high word only when the
-function called reads it (`th_fn_phi`: a parameter of a 32-bit type is cut
-at the entry and its high word never read); a function saves the registers
-of r4..r11 it uses and lr, and keeps sp fixed after its prologue. Only code
-adderc wrote calls code adderc wrote; the Hamnix Micro routines that are not
+Calling convention: the result in r0:r1. A function only ever called by
+its name (its address not taken; not `main` or `hmicro_crt_start`, which
+the entry point calls, nor the prelude's `adc_rt_*`, which the code calls
+for an operation) takes each of its parameters 0 to 3 whose high word it
+does not read in r0 to r3 (`th_rmask_of`); every other argument, and every
+argument of a call through a pointer, is an 8-byte slot at the caller's
+sp, whose high word the caller writes only when the function called reads
+it (`th_fn_phi`). Which high words a function reads: until it is compiled,
+any parameter an operation reads but a narrowing to 32 bits (pass A); when
+it is compiled before any caller needed that (callees come first in most
+sources), the parameters its own analysis keeps as two words, so a pointer
+used only as an address goes in a register too (`th_fn_mask`). The
+outgoing area is as large as the last argument in a slot. A function saves
+the registers of r4..r11 it uses and lr, and keeps sp fixed after its
+prologue. Only code adderc wrote calls code adderc wrote; the Hamnix Micro routines that are not
 Adder (`hmicro_syscall`, the heap bounds, the stack size, the atomics) and the
 entry point are machine code in the back end (`th_emit_builtin`,
 `th_emit_start`). 64-bit division and the 64-bit integer <-> float64
@@ -130,7 +149,8 @@ counted):
 |--|--|--|
 | adderc, a stack slot per value (before 2026-12-14) | 19,980 bytes | 45,752,035 |
 | adderc, registers (2026-12-14) | 2,492 bytes | 5,866,795 |
-| adderc, 2026-12-22 (the above) | 2,232 bytes | 3,682,902 |
+| adderc, 2026-12-22 | 2,232 bytes | 3,682,902 |
+| adderc, 2026-12-23 (the above) | 2,128 bytes | 3,319,122 |
 | LLVM lane, clang -O2 (with its run-time) | 11,488 bytes of text | 2,457,869 |
 | LLVM lane, clang -Oz | 5,376 bytes of text | 3,161,210 |
 
@@ -140,6 +160,11 @@ Per part (each part's instructions; 2026-12-14 -> 2026-12-22, and clang
 443,075 (372,078); string search 604,210 -> 383,627 (168,764); 64-bit LCG
 694,897 -> 449,442 (197,776); Collatz 2,536,820 -> 1,311,492 (882,736);
 matrix 77,132 -> 63,405 (21,481); structs 103,958 -> 82,287 (40,265).
+2026-12-23, each step after the one before: join phis in the loop phi's
+registers 3,682,902 -> 3,422,880 (Collatz 1,311,492 -> 1,120,170, sieve
+211,483 -> 188,969, CRC-32 369,269 -> 336,501, structs 82,287 -> 72,721);
+arguments in r0-r3 -> 3,351,932 (recursion 443,075 -> 372,232, clang's
+372,078); constants in registers -> 3,319,122 (CRC-32 336,497 -> 303,687).
 
 The executable (`th_link`): ELF32, everything PC-relative, globals laid out
 again at their natural alignment, `R_ARM_RELATIVE` for data words that hold

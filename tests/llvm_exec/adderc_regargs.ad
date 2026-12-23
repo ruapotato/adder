@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adderc's calls with arguments in registers (ssa_thumb.ad, 2026-12-23): a
+# function only ever called by its name takes parameters 0-3 whose high
+# word it does not read in r0-r3 (th_rmask_of), which it reads from pass A's
+# analysis; the rest, and every argument of a call through a pointer, in the
+# 8-byte slots.  One to six parameters, 64-bit ones among 32-bit ones,
+# pointers, a function whose address is taken called both ways, recursion
+# and mutual recursion, a function called before it is defined, arguments
+# that are constants, addresses of globals and of locals, results of other
+# calls, values in slots (many live at once), an unused parameter, float32
+# and float64 parameters, parameters kept in slots in the function (more
+# values than registers), parameters whose address is taken.  The
+# answers are the thumbv7em LLVM lane's.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+
+g_n: uint32 = 10
+g_arr: Array[64, int32]
+
+
+# a loop's test taken along by the branch back: phis, a value from outside,
+# a constant; a loop that runs no turn
+g_a: Array[16, uint32]
+g_v: uint64 = 7
+
+
+def one(x: uint32) -> uint32:
+    return x * 3 + 1
+
+
+def two(a: uint32, b: int32) -> int32:
+    return cast[int32](a) - b * 2
+
+
+def three(a: uint64, b: uint32, c: uint64) -> uint64:
+    return a * 1000003 + cast[uint64](b) + (c >> 3)
+
+
+def four(p: Ptr[uint32], n: uint32, k: uint32, unused: uint32) -> uint32:
+    s: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        s = s + p[i] * k
+        i = i + 1
+    return s
+
+
+def six(a: uint32, b: uint32, c: uint32, d: uint32, e: uint32, f: uint64) -> uint64:
+    return cast[uint64](a) + cast[uint64](b) * 10 + cast[uint64](c) * 100 + cast[uint64](d) * 1000 + cast[uint64](e) * 10000 + f * 100000
+
+
+def later(x: uint32, y: uint32) -> uint32:
+    return defined_after(x, y) + 1
+
+
+def defined_after(x: uint32, y: uint32) -> uint32:
+    return x * y
+
+
+def is_even(n: uint32) -> uint32:
+    if n == 0:
+        return 1
+    return is_odd(n - 1)
+
+
+def is_odd(n: uint32) -> uint32:
+    if n == 0:
+        return 0
+    return is_even(n - 1)
+
+
+def ack(m: uint32, n: uint32) -> uint32:
+    if m == 0:
+        return n + 1
+    if n == 0:
+        return ack(m - 1, 1)
+    return ack(m - 1, ack(m, n - 1))
+
+
+def by_ptr(a: uint32, b: uint32) -> uint32:
+    return a * 7 + b
+
+
+def call_it(g: Fn[uint32, uint32, uint32], a: uint32, b: uint32) -> uint32:
+    return g(a, b)
+
+
+def fl(a: float32, b: uint32, c: float64) -> uint32:
+    return cast[uint32](a * 4.0) + b + cast[uint32](c * 2.0)
+
+
+def setp(p: Ptr[uint32], v: uint32):
+    p[0] = v
+
+
+# many values live across calls: the parameters and the arguments in slots
+def crowded(a: uint32, b: uint32, c: uint32, d: uint32) -> uint32:
+    e: uint32 = one(a)
+    f: uint32 = one(b)
+    g: uint32 = one(c)
+    h: uint32 = one(d)
+    i: uint32 = one(e + f)
+    j: uint32 = one(g + h)
+    k: uint32 = one(i + j)
+    l: uint32 = one(k + a)
+    m: uint32 = one(l + b)
+    n: uint32 = two(m + c, cast[int32](d))
+    return a + b + c + d + e + f + g + h + i + j + k + l + m + n
+
+
+# the parameters live longest: they go to slots when the registers run out
+def crowded2(a: uint32, b: uint32, c: uint32, d: uint32) -> uint32:
+    e: uint32 = one(7)
+    f: uint32 = one(e)
+    g: uint32 = one(f)
+    h: uint32 = one(g)
+    i: uint32 = one(h)
+    j: uint32 = one(i)
+    k: uint32 = one(j)
+    l: uint32 = one(k)
+    m: uint32 = one(l)
+    n: uint32 = n_sum(e, f, g, h) + n_sum(i, j, k, l) + m
+    return n * 3 + d * 1000 + c * 100 + b * 10 + a
+
+
+def n_sum(a: uint32, b: uint32, c: uint32, d: uint32) -> uint32:
+    return a + b + c + d
+
+
+# parameters whose address is taken (stored to memory at the entry)
+def addr_param(a: uint8, b: uint32, c: uint16, d: int8) -> uint32:
+    p: Ptr[uint8] = &a
+    q: Ptr[uint16] = &c
+    r: Ptr[int8] = &d
+    return cast[uint32](p[0]) + b * 3 + cast[uint32](q[0]) * 5 + cast[uint32](cast[int32](r[0]) + 1000)
+
+
+def main() -> int32:
+    pr(cast[uint64](one(5)))
+    pr(cast[uint64](cast[uint32](two(10, -4))))
+    pr(three(0x123456789, 77, 0xFFFFFFFF00))
+    pr(three(g_v, one(2), g_v * 3))
+    i: uint32 = 0
+    while i < 16:
+        g_a[i] = i * i
+        i = i + 1
+    pr(cast[uint64](four(&g_a[0], 16, 3, 99)))
+    pr(cast[uint64](four(&g_a[4], 8, one(1), 0)))
+    pr(six(1, 2, 3, 4, 5, 6))
+    pr(six(one(1), one(2), one(3), one(4), one(5), g_v))
+    pr(cast[uint64](later(6, 7)))
+    pr(cast[uint64](is_even(31)))
+    pr(cast[uint64](is_odd(31)))
+    pr(cast[uint64](ack(2, 3)))
+    pr(cast[uint64](by_ptr(3, 4)))
+    pr(cast[uint64](call_it(by_ptr, 5, 6)))
+    pr(cast[uint64](fl(1.5, 10, 2.25)))
+    loc: uint32 = 0
+    setp(&loc, 1234)
+    pr(cast[uint64](loc))
+    pr(cast[uint64](crowded(1, 2, 3, 4)))
+    pr(cast[uint64](crowded2(1, 2, 3, 4)))
+    pr(cast[uint64](addr_param(200, 7, 60000, -5)))
+    return 0

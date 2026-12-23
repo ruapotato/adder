@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adderc's join phis (ssa_thumb.ad, 2026-12-23): a phi where an if/else in a
+# loop joins (`if c: x = a else: x = b` on the loop's own x), that flows into
+# the loop's phi alone, lives in that phi's registers when nothing reads the
+# old x on the way to the loop's test (th_share_ok), and what each arm
+# computes for it is computed there.  The cases where it may not: the old x
+# read after the if, read later in an arm that computed the new x (either arm), taken by
+# another phi of the loop (x, y = new, x) or of the join (two values joined,
+# one of them the old x); join phis in a chain (an if inside an if), one arm
+# leaving x as it is, a call in an arm, 64-bit and 32-bit values, a loop
+# phi spilled.  The answers are the thumbv7em LLVM lane's.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+
+g_sink: uint32 = 0
+
+
+def bump(x: uint32) -> uint32:
+    g_sink = g_sink + x
+    return x + 3
+
+
+# both arms computed in the loop phi's registers (64-bit)
+def collatz(n: uint64) -> uint32:
+    steps: uint32 = 0
+    while n != 1:
+        if (n & 1) == 0:
+            n = n / 2
+        else:
+            n = 3 * n + 1
+        steps = steps + 1
+    return steps
+
+
+# one arm leaves the count as it is (32-bit)
+def count_odd(n: uint32) -> uint32:
+    c: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        if (i * 7 + (i >> 2)) % 3 != 0:
+            c = c + 1
+            k: uint32 = 0
+            while k < 3:
+                k = k + 1
+            c = c + k
+        i = i + 1
+    return c
+
+
+# the old x read after the if: x may not share
+def old_after(n: uint32) -> uint64:
+    x: uint64 = 5
+    s: uint64 = 0
+    i: uint32 = 0
+    while i < n:
+        old: uint64 = x
+        if (x & 3) == 1:
+            x = x * 3 + 7
+        else:
+            x = x + 0x100000001
+        s = s * 31 + old
+        i = i + 1
+    return s + x
+
+
+# the old x read in the arm after the new x is computed
+def old_in_arm(n: uint32) -> uint32:
+    x: uint32 = 9
+    s: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        if (x & 1) == 1:
+            nx: uint32 = x * 5 + 1
+            s = s + x
+            x = nx
+        else:
+            x = x >> 1
+        i = i + 1
+    return s * 1000 + x
+
+
+# the same in the other arm (laid out after the join phi began)
+def old_in_else(n: uint32) -> uint32:
+    x: uint32 = 9
+    s: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        if (x & 1) == 0:
+            x = x >> 1
+        else:
+            nx: uint32 = x * 5 + 1
+            s = s + x
+            x = nx
+        i = i + 1
+    return s * 1000 + x
+
+
+# the old a taken by the loop's other phi (a, b = new, a)
+def pairs(n: uint32) -> uint64:
+    a: uint64 = 1
+    b: uint64 = 2
+    i: uint32 = 0
+    while i < n:
+        na: uint64 = 0
+        if (i & 1) == 0:
+            na = a + b
+        else:
+            na = a * 3 - b
+        b = a
+        a = na
+        i = i + 1
+    return a * 7 + b
+
+
+# two values joined, one of them the old a
+def two_join(n: uint32) -> uint32:
+    a: uint32 = 3
+    b: uint32 = 4
+    i: uint32 = 0
+    while i < n:
+        if ((a + i) & 2) != 0:
+            b = a
+            a = a + 5
+        else:
+            a = a * 3 + b
+        i = i + 1
+    return a * 13 + b
+
+
+# an if inside an if: join phis in a chain
+def chain(n: uint32) -> uint32:
+    x: uint32 = 1
+    i: uint32 = 0
+    while i < n:
+        if (i & 1) == 0:
+            if (i & 2) == 0:
+                x = x * 3 + 1
+            else:
+                x = x ^ 0x55
+        else:
+            x = x + i
+        i = i + 1
+    return x
+
+
+# a call in an arm
+def with_call(n: uint32) -> uint32:
+    x: uint32 = 2
+    i: uint32 = 0
+    while i < n:
+        if (i % 3) == 0:
+            x = bump(x)
+        else:
+            x = x * 2 + 1
+        i = i + 1
+    return x + g_sink
+
+
+# many values live at once: the loop phis may be spilled
+def crowded(n: uint32) -> uint64:
+    a: uint64 = 1
+    b: uint64 = 2
+    c: uint64 = 3
+    d: uint64 = 4
+    e: uint32 = 5
+    f: uint32 = 6
+    i: uint32 = 0
+    while i < n:
+        if (a & 1) == 0:
+            a = a / 2 + b
+        else:
+            a = a * 3 + c
+        if (e & 1) == 0:
+            e = e + f
+        else:
+            e = e * 5
+        b = b + d
+        c = c ^ a
+        f = f + e
+        i = i + 1
+    return a + b + c + d + cast[uint64](e) + cast[uint64](f)
+
+
+# a loop of floats
+def fsum(n: uint32) -> uint32:
+    x: float32 = 1.0
+    i: uint32 = 0
+    while i < n:
+        if (i & 1) == 0:
+            x = x * 1.5
+        else:
+            x = x - 0.25
+        i = i + 1
+    return cast[uint32](x * 100.0)
+
+
+def main() -> int32:
+    pr(cast[uint64](collatz(27)))
+    pr(cast[uint64](collatz(97)))
+    pr(cast[uint64](count_odd(100)))
+    pr(old_after(40))
+    pr(cast[uint64](old_in_arm(30)))
+    pr(cast[uint64](old_in_else(30)))
+    pr(pairs(50))
+    pr(cast[uint64](two_join(33)))
+    pr(cast[uint64](chain(40)))
+    pr(cast[uint64](with_call(20)))
+    pr(crowded(30))
+    pr(cast[uint64](fsum(12)))
+    return 0
