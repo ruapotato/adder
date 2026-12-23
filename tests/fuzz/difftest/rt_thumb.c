@@ -39,6 +39,23 @@ void sys_exit(int64_t code)
     for (;;) { }
 }
 
+/* Any Linux system call with up to four word arguments (the fixtures'
+ * signal handlers: tests/llvm_exec/adderc_aapcs_signal). */
+__attribute__((naked)) int64_t linux_syscall(int64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    /* nr r0:r1, a0 r2:r3, a1..a3 at [sp], [sp+8], [sp+16] (64-bit each) */
+    __asm__ volatile(
+        "push {r7, lr}\n"
+        "mov  r7, r0\n"
+        "mov  r0, r2\n"
+        "ldr  r1, [sp, #8]\n"
+        "ldr  r2, [sp, #16]\n"
+        "ldr  r3, [sp, #24]\n"
+        "svc  #0\n"
+        "asrs r1, r0, #31\n"
+        "pop  {r7, pc}\n");
+}
+
 extern int64_t main(void);
 
 void _start(void) __attribute__((naked, noreturn));

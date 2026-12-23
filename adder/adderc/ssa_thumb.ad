@@ -28,14 +28,19 @@
 # take the 16-bit form.  A function that names globals three times or more
 # keeps the address of .data in r7.
 #
-# Calling convention (only code this back end wrote ever calls code it wrote,
-# so it is its own): the result in r0:r1 (a float's bits too); a function
-# only called by its name takes its parameters 0-3 whose high word it does
-# not read in r0-r3 (th_rmask_of), every other argument is in an 8-byte slot
-# at [sp], [sp+8], ... of the caller (the callee finds them above its saved
-# registers).  A caller writes the high word of an argument only when the
-# function it calls reads it (th_fn_mask; a call through a pointer writes
-# them all).  Every function saves the registers of r4..r11
+# Calling conventions.  A function whose address is taken may be called by
+# code this back end did not write (the kernel calls a note handler and a
+# thread's function; a pointer may come from anywhere): it follows the
+# AAPCS, hard-float, with the LLVM lane's types, and so does every call to
+# it, by its name or through a pointer (th_fn_ap, th_emit_call_ap).  Every
+# other function only code this back end wrote calls, so it has its own:
+# the result in r0:r1 (a float's bits too); a function only called by its
+# name takes its parameters 0-3 whose high word it does not read in r0-r3
+# (th_rmask_of), every other argument is in an 8-byte slot at [sp], [sp+8],
+# ... of the caller (the callee finds them above its saved registers).  A
+# caller writes the high word of an argument only when the function it
+# calls reads it (th_fn_mask; a call through a pointer writes them all).
+# Every function saves the registers of r4..r11
 # it uses and lr, and keeps sp fixed after its prologue: the slots, the phi
 # temporaries, the stack arrays and the outgoing arguments are one frame.  The few routines that are not
 # Adder (the system-call instruction, the heap bounds, the atomics) are
@@ -1080,6 +1085,7 @@ TH_BI_LX_OPEN: uint32 = 11        # (Linux format) sys_open(path) read-only
 TH_BI_LX_CLOSE: uint32 = 12       # (Linux format) sys_close(fd)
 TH_BI_LX_OPENW: uint32 = 13       # (Linux format) sys_open_write(path)
 TH_BI_START: uint32 = 14          # the entry point (both formats)
+TH_BI_LX_SYSCALL: uint32 = 15     # (Linux format) linux_syscall(nr, a0, a1, a2, a3) -> int64
 
 
 def th_builtin_for(off: uint32, len_: uint32) -> uint32:
@@ -1111,6 +1117,8 @@ def th_builtin_for(off: uint32, len_: uint32) -> uint32:
         return TH_BI_LX_OPENW
     if th_name_is(off, len_, "sys_close") != 0:
         return TH_BI_LX_CLOSE
+    if th_name_is(off, len_, "linux_syscall") != 0:
+        return TH_BI_LX_SYSCALL
     return TH_BI_NONE
 
 
@@ -1236,6 +1244,20 @@ def th_emit_builtin(bi: uint32):
         return
     if bi == TH_BI_LX_CLOSE:
         th_bi_linux(6, 1)
+        return
+    if bi == TH_BI_LX_SYSCALL:
+        # any Linux system call with up to four word arguments (the fixtures'
+        # signal handlers: tests/llvm_exec/adderc_aapcs_signal)
+        th_e16(0xB480)                # push {r7}
+        th_ldst(LD_W, 7, R_SP, 4)
+        k: uint32 = 0
+        while k < 4:
+            th_ldst(LD_W, k, R_SP, 12 + 8 * k)
+            k = k + 1
+        th_svc0()
+        th_e16(0xBC80)                # pop {r7}
+        th_shi(SH_ASR, 1, 0, 31)
+        th_bx_lr()
         return
 
 
@@ -1867,10 +1889,118 @@ def th_call_rmask(v: uint32) -> uint32:
 th_cur_rmask: uint32 = 0
 
 
+# ---- the AAPCS, for a function code other than adderc's may call ----------
+# A function whose address is taken (th_fn_phi_ok bit 1) may be called by
+# code adderc did not write: the kernel calls a note handler and a thread's
+# function, and a pointer may come from anywhere.  Such a function takes its
+# parameters and gives its result as the AAPCS says, in its VFP variant (the
+# LLVM lane's code is built hard-float, eabihf), with the LLVM lane's types:
+# an integer or a pointer is one 64-bit word (i64), a float32 a float, a
+# float64 a double.  So a word goes in r0:r1, then r2:r3, then on the stack
+# at the next 8-byte boundary; a float in the lowest free one of s0-s15, a
+# double in the lowest free pair d0-d7 (a float may fill the half a double
+# skipped); once a float or a double finds no register, it and every later
+# one go on the stack (4 bytes for a float); the result in r0:r1, s0 or d0.
+# Every call to such a function, by its name or through a pointer, passes
+# its arguments so (th_emit_call_ap).  The place of an argument:
+TH_AP_CORE: uint32 = 0x10000      # | the first of the pair: r0 or r2
+TH_AP_S: uint32 = 0x20000         # | the s register
+TH_AP_D: uint32 = 0x30000         # | the d register
+# (else the offset from the caller's sp)
+th_ap_ncrn: uint32 = 0            # the next core register
+th_ap_sfree: uint32 = 0           # s0-s15 still free (a bit each)
+th_ap_nsaa: uint32 = 0            # the next stack offset
+
+
+def th_ap_start():
+    th_ap_ncrn = 0
+    th_ap_sfree = 0xFFFF
+    th_ap_nsaa = 0
+
+
+# the place of the next argument: fw 0 a 64-bit word, 4 a float32, 8 a float64
+def th_ap_next(fw: uint32) -> uint32:
+    o: uint32 = 0
+    if fw == 4:
+        s: uint32 = 0
+        while s < 16:
+            if ((th_ap_sfree >> s) & 1) != 0:
+                th_ap_sfree = th_ap_sfree & (0xFFFFFFFF - (1 << s))
+                return TH_AP_S | s
+            s = s + 1
+        o = th_ap_nsaa
+        th_ap_nsaa = th_ap_nsaa + 4
+        return o
+    if fw == 8:
+        d: uint32 = 0
+        while d < 8:
+            if ((th_ap_sfree >> (2 * d)) & 3) == 3:
+                th_ap_sfree = th_ap_sfree & (0xFFFFFFFF - (3 << (2 * d)))
+                return TH_AP_D | d
+            d = d + 1
+        th_ap_sfree = 0
+    elif th_ap_ncrn < 4:
+        o = th_ap_ncrn
+        th_ap_ncrn = th_ap_ncrn + 2
+        return TH_AP_CORE | o
+    th_ap_nsaa = (th_ap_nsaa + 7) & 0xFFFFFFF8
+    o = th_ap_nsaa
+    th_ap_nsaa = th_ap_nsaa + 8
+    return o
+
+
+# fw of a value as an argument or a result (the LLVM lane's type of it)
+def th_ap_fw(v: uint32) -> uint32:
+    if v != 0 and sv_type[v] == SVT_F32:
+        return 4
+    if v != 0 and sv_type[v] == SVT_F64:
+        return 8
+    return 0
+
+
+# Does function fi (index in th_fn_*) follow the AAPCS?
+def th_fn_ap(fi: uint32) -> uint32:
+    if th_fn_node[fi] != 0 and (th_fn_phi_ok[fi] & 2) != 0:
+        return 1
+    return 0
+
+
+# ... the function call v goes to (every call through a pointer)
+def th_call_ap(v: uint32) -> uint32:
+    if sv_b[v] != 0:
+        return 1
+    callee: uint32 = nd_a[sv_ast[v]]
+    fi: uint32 = th_fn_find(nd_name_off[callee], nd_name_len[callee])
+    if fi == 0:
+        return 0
+    return th_fn_ap(fi - 1)
+
+
+# the function being compiled follows the AAPCS; the place of each parameter
+th_cur_ap: uint32 = 0
+th_ap_ploc: Array[64, uint32]
+
+
+def th_ap_params(fn: uint32) -> uint32:
+    th_ap_start()
+    p: uint32 = nd_a[fn]
+    k: uint32 = 0
+    while p != 0:
+        if nd_kind[p] == ND_PARAM and k < 64:
+            th_ap_ploc[k] = th_ap_next(type_float_width(nd_a[p]))
+        k = k + 1                     # (ssa_build_function's index)
+        p = nd_next[p]
+    return k
+
+
 # Is v a parameter that comes in its caller's slot (not in a register)?
 def th_stack_param(v: uint32) -> uint32:
     if sv_op[v] != SVO_PARAM:
         return 0
+    if th_cur_ap != 0:
+        if sv_aux[v] < 64 and th_ap_ploc[sv_aux[v]] >= TH_AP_CORE:
+            return 0
+        return 1
     if sv_aux[v] < 4 and ((th_cur_rmask >> sv_aux[v]) & 1) != 0:
         return 0
     return 1
@@ -2886,6 +3016,8 @@ def th_frame_st(rt: uint32, off: uint32):
 
 
 def th_param_off(idx: uint32) -> uint32:
+    if th_cur_ap != 0:
+        return th_frame + 4 * th_npush + th_ap_ploc[idx]
     return th_frame + 4 * th_npush + 8 * idx
 
 
@@ -4491,6 +4623,110 @@ def th_emit_asm(v: uint32):
         th_fail("asm_volatile: adderc knows nop, dmb, dsb, isb, wfi, wfe, sev and bkpt only", n)
 
 
+# Parameter w of an AAPCS function from the register it came in to its
+# place (th_emit_body): vfp 0 the ones in r0-r3, 1 the ones in s0-s15 / d0-d7
+# (after the others: through r0 and r1)
+def th_ap_param_in(w: uint32, vfp: uint32):
+    loc: uint32 = th_ap_ploc[sv_aux[w]]
+    kind: uint32 = loc & 0xFFFF0000
+    r: uint32 = loc & 0xFFFF
+    wide: uint32 = th_flag(w, TF_WIDE)
+    if kind == TH_AP_CORE and vfp == 0:
+        if th_rlo(w) != 0xFF:
+            th_qmov(th_rlo(w), r)
+            if wide != 0:
+                th_qmov(th_rhi(w), r + 1)
+        else:
+            th_frame_st(r, thv_slot[w])
+            if wide != 0:
+                th_frame_st(r + 1, thv_slot[w] + 4)
+        return
+    if kind == TH_AP_CORE or vfp == 0:
+        return
+    if kind == TH_AP_S:
+        th_vmov_r_s(0, r)
+    else:
+        th_vmov_rr_d(0, 1, r)
+    if th_rlo(w) != 0xFF:
+        th_qmov(th_rlo(w), 0)
+        if wide != 0:
+            th_qmov(th_rhi(w), 1)
+    else:
+        th_frame_st(0, thv_slot[w])
+        if wide != 0:
+            th_frame_st(1, thv_slot[w] + 4)
+
+
+# the bytes of stack the arguments of AAPCS call v take
+def th_ap_out(v: uint32) -> uint32:
+    th_ap_start()
+    node: uint32 = sv_arg_head[v]
+    while node != 0:
+        th_ap_next(th_ap_fw(arg_val[node]))
+        node = arg_next[node]
+    return (th_ap_nsaa + 7) & 0xFFFFFFF8
+
+
+# A call to an AAPCS function (th_call_ap): the arguments on the stack
+# first, then those in s0-s15 / d0-d7 (through r0, r1), then r0-r3, each
+# made with no other of r0-r3 touched; a float result from s0 / d0 to r0:r1
+def th_emit_call_ap(v: uint32, ca: Ptr[uint32], n: uint32):
+    loc: Array[64, uint32]
+    th_ap_start()
+    i: uint32 = 0
+    while i < n:
+        loc[i] = th_ap_next(th_ap_fw(ca[i]))
+        i = i + 1
+    zr: uint32 = 0xFF
+    i = 0
+    while i < n:
+        if loc[i] < TH_AP_CORE:
+            lo: uint32 = th_lo(ca[i], 0)
+            th_frame_st(lo, loc[i])
+            if th_ap_fw(ca[i]) != 4 and th_callee_needs_hi(v, i) != 0:
+                rr: uint32 = th_res(ca[i])
+                if th_vz(ca[i]) <= 32 and (rr == 0 or sv_op[rr] != SVO_CONST or (th_cbits(rr) >> 32) == 0) and (rr == 0 or sv_op[rr] != SVO_FCONST):
+                    if zr == 0xFF:
+                        th_qmovi(3, 0)
+                        zr = 3
+                    th_frame_st(zr, loc[i] + 4)
+                else:
+                    hi: uint32 = th_hi(ca[i], 1, lo)
+                    th_frame_st(hi, loc[i] + 4)
+        i = i + 1
+    i = 0
+    while i < n:
+        k: uint32 = loc[i] & 0xFFFF0000
+        if k == TH_AP_S:
+            th_vmov_s_r(loc[i] & 0xFFFF, th_lo(ca[i], 0))
+        elif k == TH_AP_D:
+            dl: uint32 = th_lo(ca[i], 0)
+            dh: uint32 = 1                # (a high word nobody reads: any)
+            if th_callee_needs_hi(v, i) != 0:
+                dh = th_hi(ca[i], 1, dl)
+            th_vmov_d_rr(loc[i] & 0xFFFF, dl, dh)
+        i = i + 1
+    i = 0
+    while i < n:
+        if (loc[i] & 0xFFFF0000) == TH_AP_CORE:
+            r: uint32 = loc[i] & 0xFFFF
+            th_qmov(r, th_lo(ca[i], r))
+            if th_callee_needs_hi(v, i) != 0:
+                th_qmov(r + 1, th_hi(ca[i], r + 1, r))
+        i = i + 1
+    if sv_b[v] != 0:
+        th_blx(th_lo(sv_b[v], R_IP))
+    else:
+        callee: uint32 = nd_a[sv_ast[v]]
+        th_call_fixup(0, nd_name_off[callee], nd_name_len[callee], sv_ast[v])
+        th_e32(0xF000, 0xD000)
+    if sv_type[v] == SVT_F32:
+        th_vmov_r_s(0, 0)
+    elif sv_type[v] == SVT_F64:
+        th_vmov_rr_d(0, 1, 0)
+    th_st(v, 0, 1)
+
+
 def th_emit_call(v: uint32):
     callnode: uint32 = sv_ast[v]
     n: uint32 = sv_argn[v]
@@ -4502,6 +4738,9 @@ def th_emit_call(v: uint32):
             ca[idx] = arg_val[node]
         idx = idx - 1
         node = arg_next[node]
+    if th_call_ap(v) != 0:
+        th_emit_call_ap(v, &ca[0], n)
+        return
     i: uint32 = 0
     zr: uint32 = 0xFF                 # a register that holds 0, once one is made
     rm: uint32 = th_call_rmask(v)
@@ -5086,6 +5325,13 @@ def th_emit_term(v: uint32, bb: uint32, next_bb: uint32):
         else:
             th_qmovi(0, 0)
             th_qmovi(1, 0)
+        if th_cur_ap != 0:
+            # (the AAPCS: a float's result in s0, a double's in d0; r0:r1 too)
+            rfw: uint32 = type_float_width(nd_b[th_cur_fn])
+            if rfw == 4:
+                th_vmov_s_r(0, 0)
+            elif rfw == 8:
+                th_vmov_d_rr(0, 0, 1)
         th_epilogue()
         return
 
@@ -5169,12 +5415,21 @@ def th_emit_body():
     w0: uint32 = sb_first_val[sb_entry]
     while w0 != 0:
         if sv_op[w0] == SVO_PARAM and th_stack_param(w0) == 0 and th_has_place(w0) != 0:
-            if th_flag(w0, TF_WIDE) != 0:
-                th_fail("internal: a parameter of two words in a register", sv_ast[w0])
-            if th_rlo(w0) != 0xFF:
-                th_qmov(th_rlo(w0), sv_aux[w0])
+            if th_cur_ap != 0:
+                th_ap_param_in(w0, 0)
             else:
-                th_frame_st(sv_aux[w0], thv_slot[w0])
+                if th_flag(w0, TF_WIDE) != 0:
+                    th_fail("internal: a parameter of two words in a register", sv_ast[w0])
+                if th_rlo(w0) != 0xFF:
+                    th_qmov(th_rlo(w0), sv_aux[w0])
+                else:
+                    th_frame_st(sv_aux[w0], thv_slot[w0])
+        w0 = sv_next[w0]
+    # (the AAPCS: then those in s0-s15 / d0-d7, through r0 and r1)
+    w0 = sb_first_val[sb_entry]
+    while w0 != 0 and th_cur_ap != 0:
+        if sv_op[w0] == SVO_PARAM and th_stack_param(w0) == 0 and th_has_place(w0) != 0:
+            th_ap_param_in(w0, 1)
         w0 = sv_next[w0]
     th_bfx_n = 0
     th_nlabel = 0
@@ -5207,6 +5462,12 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
     if fi0 != 0 and (th_fn_phi_ok[fi0 - 1] & 2) == 0 and th_ret_zs(fn) != 0:
         th_ret_lo = 1
     th_cur_rmask = 0
+    th_cur_ap = 0
+    if fi0 != 0 and th_fn_ap(fi0 - 1) != 0:
+        th_cur_ap = 1
+        if th_ap_params(fn) > 64:
+            th_fail("a function whose address is taken with more than 64 parameters", fn)
+            return 0
     ssa_build_domtree()
     if sb_rpo_n == 0:
         th_fail("internal: a function with no blocks", fn)
@@ -5246,7 +5507,10 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
             while w != 0:
                 if sv_op[w] == SVO_PHI and th_phi_live(w) != 0 and th_phi_tmp(w) != 0:
                     nph = nph + 1
-                if sv_op[w] == SVO_CALL:
+                if sv_op[w] == SVO_CALL and th_call_ap(w) != 0:
+                    if th_ap_out(w) > th_out_area:
+                        th_out_area = th_ap_out(w)
+                elif sv_op[w] == SVO_CALL:
                     # (up to the last argument in a slot)
                     na: uint32 = sv_argn[w]
                     rmw: uint32 = th_call_rmask(w)
@@ -5346,6 +5610,28 @@ def th_emit_function(fn: uint32, entry: uint32) -> uint32:
 # (argc, argv, envp) in r0:r1, r2:r3 and [sp] (AAPCS, user/rt/rt.ad
 # hmicro_crt_start); Linux enters a static program with nothing to pass.
 def th_emit_start():
+    root: Ptr[uint8] = "main"
+    if th_format == TH_FMT_HMX:
+        root = "hmicro_crt_start"
+    rk: uint32 = th_fn_find(th_intern(root), drv_cstrlen(root))
+    if rk != 0 and th_fn_ap(rk - 1) != 0:
+        # (its address is taken: the AAPCS.  Hamnix Micro's kernel starts a
+        # program with argc, argv in r0:r1, r2:r3 and envp at [sp], as that
+        # call wants; Linux's main gets zeros)
+        if th_format == TH_FMT_LINUX:
+            th_subw(R_SP, R_SP, 16)
+            th_movw(R_IP, 0)
+            k: uint32 = 0
+            while k < 4:
+                th_qmovi(k, 0)
+                th_ldst(ST_W, R_IP, R_SP, 4 * k)
+                k = k + 1
+        th_call_named(root, 0)
+        if th_format == TH_FMT_LINUX:
+            th_movw(7, 248)
+            th_svc0()
+        th_e16(0xE7FE)
+        return
     if th_format == TH_FMT_HMX:
         th_ldst(LD_W, R_IP, R_SP, 0)  # envp (low word)
         th_subw(R_SP, R_SP, 24)
@@ -5526,6 +5812,12 @@ def th_emit_program(prog: uint32):
             ka: uint32 = th_fn_find(th_ce_off[e0], th_ce_len[e0] & 0x7FFFFFFF)
             if ka != 0:
                 th_fn_phi_ok[ka - 1] = th_fn_phi_ok[ka - 1] | 2
+            # (such a function follows the AAPCS, th_fn_ap: not the machine
+            # code routines and the prelude's, which code calls with the
+            # arguments in slots)
+            if (ka == 0 and th_builtin_for(th_ce_off[e0], th_ce_len[e0] & 0x7FFFFFFF) != TH_BI_NONE) or th_rt_name(th_ce_off[e0], th_ce_len[e0] & 0x7FFFFFFF) != 0:
+                th_fail_name("the address of a routine adderc writes itself cannot be taken", 0, th_ce_off[e0], th_ce_len[e0] & 0x7FFFFFFF)
+                return
         e0 = e0 + 1
     # parameters in registers for a function only ever called by its name
     # from Adder code: not one whose address is taken, not the entry point

@@ -129,7 +129,9 @@ inside the range of the type it stands for, so the LLVM lane's refusal
 
 The `mixsign` feature mixes two integer types in `/ % >> < <= > >=` and
 `/= %=`; `arrinit` initialises local arrays from lists (the rest is
-zero); unary and conditional results and operator results are used
+zero); `fnptr` has main call about a third of its calls through a
+`Fn[...]` pointer (its own random draws: the program is otherwise the one
+without it; off in the native profile); unary and conditional results and operator results are used
 unwrapped, returns are mostly not cast, and float places get `op=` with
 a value of either float width.
 

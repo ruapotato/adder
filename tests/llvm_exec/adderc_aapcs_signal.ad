@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A function called from outside the program's own code takes its
+# arguments as the AAPCS says, as the LLVM lane's code does: here the Linux
+# kernel (qemu-arm) calls signal handlers, as Hamnix Micro's kernel calls a
+# note handler or a thread's function.  The integer model makes each
+# parameter a 64-bit word: r0:r1 the first, r2:r3 the second.  A handler
+# with SA_SIGINFO gets (sig, info, uc) in r0, r1, r2: its first parameter's
+# low word is the signal and its high word the siginfo's address, its
+# second's low word the ucontext's (128 bytes above the siginfo in the
+# signal frame).  One without SA_SIGINFO gets the signal in r0.  Before
+# 2026-12-23 adderc read such a function's arguments from stack slots.
+# lanes: thumb
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+extern def linux_syscall(nr: int64, a0: uint64, a1: uint64, a2: uint64, a3: uint64) -> int64
+
+class SigAct:
+    handler: uint32
+    flags: uint32
+    restorer: uint32
+    mask0: uint32
+    mask1: uint32
+
+_digs: Array[32, uint8]
+got_sig: uint64 = 0
+got_signo: int64 = 0
+got_gap: uint64 = 0
+got_plain: int64 = 0
+got_calls: uint32 = 0
+
+
+def pd(v: int64):
+    n: uint64 = 0
+    neg: uint32 = 0
+    if v < 0:
+        neg = 1
+        n = cast[uint64](0 - v)
+    else:
+        n = cast[uint64](v)
+    i: uint32 = 31
+    _digs[i] = 10
+    while True:
+        i = i - 1
+        _digs[i] = cast[uint8](48 + n % 10)
+        n = n / 10
+        if n == 0:
+            break
+    if neg != 0:
+        i = i - 1
+        _digs[i] = 45
+    sys_write(1, &_digs[i], cast[uint64](32 - i))
+
+
+def on_info(a: uint64, b: uint64):
+    got_sig = a & 0xFFFFFFFF
+    info: Ptr[int32] = cast[Ptr[int32]](a >> 32)
+    got_signo = cast[int64](info[0])
+    got_gap = (b & 0xFFFFFFFF) - (a >> 32)
+    got_calls = got_calls + 1
+
+
+def on_plain(sig: int32):
+    got_plain = cast[int64](sig)
+    got_calls = got_calls + 10
+
+
+def handle(sig: uint64, h: uint64, flags: uint32) -> int64:
+    sa: SigAct
+    sa.handler = cast[uint32](h)
+    sa.flags = flags
+    sa.restorer = 0
+    sa.mask0 = 0
+    sa.mask1 = 0
+    return linux_syscall(174, sig, cast[uint64](&sa), 0, 8)      # rt_sigaction
+
+
+def main() -> int32:
+    pid: uint64 = cast[uint64](linux_syscall(20, 0, 0, 0, 0))   # getpid
+    pd(handle(10, cast[uint64](&on_info), 4))                   # SIGUSR1, SA_SIGINFO
+    pd(handle(12, cast[uint64](&on_plain), 0))                  # SIGUSR2
+    pd(linux_syscall(37, pid, 10, 0, 0))                        # kill
+    pd(linux_syscall(37, pid, 12, 0, 0))
+    pd(cast[int64](got_sig))
+    pd(got_signo)
+    pd(cast[int64](got_gap))
+    pd(got_plain)
+    pd(cast[int64](got_calls))
+    return 0

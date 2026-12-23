@@ -104,6 +104,8 @@ ALL_FEATURES = [
     "cabi",         # some functions are `extern "C" def` (LLVM lane; the seed refuses them)
     "mixsign",      # `/ % >> < <= > >=` (and /= %= >>=) on operands of two integer types
     "arrinit",      # local arrays initialised from a list (`= [a, b]`; the rest is zero)
+    "fnptr",        # main calls some functions through a Fn[...] pointer (its own draws:
+                    # the program is otherwise the same as without it)
 ]
 
 # Feature sets that keep programs inside one lane's accepted subset.
@@ -116,7 +118,7 @@ PROFILES = {
     # (kept for old command lines: the seed's uint64 <-> float limit is fixed)
     "seed": [],
     "native": ["ternary", "f32global", "localfarr", "ptrfloat", "forarr",
-               "float32", "structarr", "nested", "arrfield", "manyargs"],
+               "float32", "structarr", "nested", "arrfield", "manyargs", "fnptr"],
 }
 
 INT_MIN = {t: (-(1 << (BITS[t] - 1)) if t[0] == "i" else 0) for t in INT_TYPES}
@@ -269,6 +271,7 @@ class Program:
             raise ValueError(f"rules must be one of {RULES}")
         self.rules = rules
         self.r = random.Random(seed)
+        self.rp = random.Random(seed * 2654435761 + 12345)   # fnptr's draws
         self.seed = seed
         self.f = set(ALL_FEATURES if features is None else features)
         self.size = size
@@ -1481,8 +1484,24 @@ class Program:
                 args_a, args_c = aa
                 name = self.uid("r")
                 t = f.ret
-                self.emit(1, f"{name}: {t} = {f.name}({', '.join(args_a)})",
-                          f"{CTYPE[t]} {name} = {f.name}({', '.join(args_c)});")
+                callee = f.name
+                if self.has("fnptr") and self.rp.random() < 0.35:
+                    # through a pointer (named fp<id>: uid() would shift the
+                    # other names)
+                    callee = f"fp{name}"
+                    ta, tc = [], []
+                    for _, pt in f.params:
+                        if isinstance(pt, tuple):
+                            et = pt[2]
+                            ta.append(f"Ptr[{et.name}]" if pt[1] == "sptr" else f"Ptr[{et}]")
+                            tc.append(f"struct {et.name} *" if pt[1] == "sptr" else f"{CTYPE[et]} *")
+                        else:
+                            ta.append(pt)
+                            tc.append(CTYPE[pt])
+                    self.emit(1, f"{callee}: Fn[{', '.join([t] + ta)}] = {f.name}",
+                              f"{CTYPE[t]} (*{callee})({', '.join(tc) or 'void'}) = {f.name};")
+                self.emit(1, f"{name}: {t} = {callee}({', '.join(args_a)})",
+                          f"{CTYPE[t]} {name} = {callee}({', '.join(args_c)});")
                 self.print_e(1, self.load_scalar(name, name, t))
         self.stmts(1, self.r.randint(3, max(3, int(10 * self.size))), 2)
         # dump all global state

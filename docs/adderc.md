@@ -119,13 +119,34 @@ The 16-bit encodings are used wherever they exist, and each function is
 emitted twice: once with every branch long, then with the branches that
 turned out near in their 16-bit form (they only come nearer).
 
-Calling convention: the result in r0:r1. A function only ever called by
+Calling conventions. A function whose address is taken may be called by
+code adderc did not write (Hamnix Micro's kernel calls a note handler with
+(ureg, msg) in r0-r3 and a thread's function with its argument in r0:r1;
+a pointer may come from anywhere), so it follows the AAPCS as the LLVM
+lane's code does: hard-float, with the LLVM lane's types (an integer or a
+pointer an i64): words in r0:r1, r2:r3, then on the stack at 8-byte
+boundaries; a float32 in the lowest free of s0-s15, a float64 in the lowest
+free pair d0-d7 (a float32 may fill the half a float64 skipped), and once
+one finds no register it and every later one on the stack (4 bytes for a
+float32); the result in r0:r1, s0 or d0 (`th_fn_ap`, `th_ap_next`). Every
+call to it, by its name or through a pointer, passes its arguments so
+(`th_emit_call_ap`): those on the stack first, then the VFP ones through
+r0 and r1, then r0-r3, each made touching no other of r0-r3; it takes the
+parameters that come in registers to their places after its prologue, the
+core ones first (`th_ap_param_in`). Taking the address of a machine-code
+routine or of the prelude's is an error (code calls them with slots); an
+entry point whose address is taken is called the AAPCS way (2026-12-23;
+before, such a function read its arguments from slots: tests/llvm_exec/
+adderc_aapcs_signal, where qemu-arm's Linux calls signal handlers, and
+adderc_aapcs_ptr).
+
+Every other function is called only by code adderc wrote, so it has its
+own convention: the result in r0:r1. A function only ever called by
 its name (its address not taken; not `main` or `hmicro_crt_start`, which
 the entry point calls, nor the prelude's `adc_rt_*`, which the code calls
 for an operation) takes each of its parameters 0 to 3 whose high word it
-does not read in r0 to r3 (`th_rmask_of`); every other argument, and every
-argument of a call through a pointer, is an 8-byte slot at the caller's
-sp, whose high word the caller writes only when the function called reads
+does not read in r0 to r3 (`th_rmask_of`); every other argument is an
+8-byte slot at the caller's sp, whose high word the caller writes only when the function called reads
 it (`th_fn_phi`). Which high words a function reads: until it is compiled,
 any parameter an operation reads but a narrowing to 32 bits (pass A); when
 it is compiled before any caller needed that (callees come first in most
@@ -133,7 +154,7 @@ sources), the parameters its own analysis keeps as two words, so a pointer
 used only as an address goes in a register too (`th_fn_mask`). The
 outgoing area is as large as the last argument in a slot. A function saves
 the registers of r4..r11 it uses and lr, and keeps sp fixed after its
-prologue. Only code adderc wrote calls code adderc wrote; the Hamnix Micro routines that are not
+prologue. The Hamnix Micro routines that are not
 Adder (`hmicro_syscall`, the heap bounds, the stack size, the atomics) and the
 entry point are machine code in the back end (`th_emit_builtin`,
 `th_emit_start`). 64-bit division and the 64-bit integer <-> float64
