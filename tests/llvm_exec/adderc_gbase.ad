@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adderc: a global named in a loop has its address kept in a register the
+# function leaves unused, set once in its prologue (ssa_thumb.ad
+# th_hot_globals, 2026-12-22); with and without r7 holding .data, arrays far
+# from the start of .data (an offset over 4095), an array of structures, a
+# function with no register to spare.  A register of r8-r11 set to an
+# address had its ADD rd, pc encoded as r0's (th_add_pc), found by this test.
+# The answers are the thumbv7em LLVM lane's.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+
+# small globals first, then arrays that lie far from the start of .data
+# (an offset over 4095), named in loops: the address of each kept in a
+# register the function does not otherwise use, set once at its start
+gsmall: uint32 = 3
+gpad: Array[5000, uint8]
+gwords: Array[300, uint32]
+gbytes: Array[300, uint8]
+
+
+class Rec:
+    a: int32
+    b: uint16
+    c: uint8
+
+
+grecs: Array[40, Rec]
+
+
+def fill(n: uint32):
+    i: uint32 = 0
+    while i < n:
+        gwords[i] = i * 2654435761
+        gbytes[i] = cast[uint8](i ^ 0x5A)
+        i = i + 1
+
+
+def mix(n: uint32) -> uint32:
+    s: uint32 = gsmall
+    i: uint32 = 0
+    while i < n:
+        s = (s << 5) + s + gwords[i] + cast[uint32](gbytes[i]) + cast[uint32](gpad[i])
+        if i > 2:
+            s = s ^ gwords[i - 3]
+        i = i + 1
+    return s + gwords[0] + gwords[n - 1]
+
+
+def recs() -> int64:
+    i: int32 = 0
+    while i < 40:
+        grecs[i].a = i * 1000 - 7000
+        grecs[i].b = cast[uint16](i * 3000)
+        grecs[i].c = cast[uint8](i * 7)
+        i = i + 1
+    t: int64 = 0
+    i = 0
+    while i < 40:
+        p: Ptr[Rec] = &grecs[i]
+        t = t * 3 + cast[int64](p.a) + cast[int64](p.b) - cast[int64](p.c)
+        i = i + 1
+    return t
+
+
+# a global named once, outside any loop
+def once() -> uint32:
+    return gwords[7] + cast[uint32](gbytes[299])
+
+
+# many values live at once: no register left over
+def busy(n: uint32) -> uint32:
+    a: uint32 = 1
+    b: uint32 = 2
+    c: uint32 = 3
+    d: uint32 = 4
+    e: uint32 = 5
+    f: uint32 = 6
+    i: uint32 = 0
+    while i < n:
+        a = a + gwords[i]
+        b = b ^ a
+        c = c + b * 3
+        d = d - c
+        e = e + (d >> 3)
+        f = f ^ (e << 1)
+        gbytes[i] = cast[uint8](a + b + c + d + e + f)
+        i = i + 1
+    return a + b + c + d + e + f + cast[uint32](gbytes[n - 1])
+
+
+def main() -> int32:
+    gpad[4999] = 9
+    gpad[3] = 4
+    fill(300)
+    pr(cast[uint64](mix(300)))
+    pr(cast[uint64](mix(4)))
+    pr(cast[uint64](recs()))
+    pr(cast[uint64](once()))
+    pr(cast[uint64](busy(300)))
+    pr(cast[uint64](gpad[4999]))
+    return 0

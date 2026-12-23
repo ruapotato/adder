@@ -148,7 +148,7 @@ Three checks keep that arrangement sound:
   lane's language, the same answers (its execution fixtures and the
   differential fuzzer, lane `adderc`). Values in registers (a linear
   scan), 32-bit operations where a value is one word, 16-bit encodings:
-  smaller than clang -O2's code, about half its speed. See
+  smaller than clang -O2's code, about two thirds of its speed. See
   [`docs/adderc.md`](docs/adderc.md).
 
 ### Targets

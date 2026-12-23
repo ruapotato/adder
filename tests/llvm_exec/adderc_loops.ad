@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adderc's loops (ssa_thumb.ad, 2026-12-22): the branch back to a loop's test
+# takes the test along (th_rotate); blocks every branch goes past are not
+# emitted (th_mark_refs) and a branch to a block that only branches on goes
+# on to its target (th_past_empty); a value the same around nested loops is
+# one value (the trivial phis to a fixed point); a value computed for a phi
+# alone in a block that only goes to the phi's block is computed in the
+# phi's registers when the phi is not read after it there, though it is read
+# further on (th_unread_after); a two-word phi takes the registers of its
+# first value (th_pair_ok).  Loops on `and` / `or`, nested loops, a loop left
+# by return, a loop on a variable, 64-bit values through an if/else in a
+# loop, phis that swap.  The answers are the thumbv7em LLVM lane's.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+
+g_n: uint32 = 10
+g_arr: Array[64, int32]
+
+
+# a loop's test taken along by the branch back: phis, a value from outside,
+# a constant; a loop that runs no turn
+def count_up(n: uint32, step: uint32) -> uint32:
+    s: uint32 = 0
+    i: uint32 = 0
+    while i < n:
+        s = s + i * step
+        i = i + step
+    return s
+
+
+# `and` / `or` in a loop's test (blocks that only branch on a phi are gone
+# past); a loop's exit block with nothing in it
+def search(lo: int32, hi: int32, want: int32) -> int32:
+    i: int32 = lo
+    while i < hi and g_arr[i] != want:
+        i = i + 1
+    j: int32 = hi - 1
+    while j >= lo and (g_arr[j] == want or g_arr[j] < 0):
+        j = j - 1
+    return i * 1000 + j
+
+
+# nested loops with values the same all through (a phi in each header, each
+# the copy of the one outside)
+def nested(a: uint32, b: uint32, c: uint32) -> uint32:
+    t: uint32 = 0
+    i: uint32 = 0
+    while i < a:
+        j: uint32 = 0
+        while j < b:
+            k: uint32 = 0
+            while k < c:
+                t = t + (i ^ j) + k * a + b
+                k = k + 1
+            j = j + 1
+        i = i + 1
+    return t
+
+
+# a loop left by return, a loop on a constant, a loop whose test is a
+# variable (not a compare)
+def first_zero(p: Ptr[int32], n: int32) -> int32:
+    i: int32 = 0
+    while 1 == 1:
+        if i >= n:
+            return -1
+        if p[i] == 0:
+            return i
+        i = i + 1
+    return -2
+
+
+def flagloop(n: uint32) -> uint32:
+    more: bool = n > 0
+    c: uint32 = 0
+    while more:
+        c = c + 3
+        more = c < n
+    return c
+
+
+# 64-bit values carried around a loop through an if/else (the join phi takes
+# the register of its first value, the second is made in it)
+def collatz(n0: uint64) -> uint64:
+    n: uint64 = n0
+    steps: uint64 = 0
+    big: uint64 = 0
+    while n != 1:
+        if (n & 1) == 0:
+            n = n / 2
+        else:
+            n = 3 * n + 1
+        if n > big:
+            big = n
+        steps = steps + 1
+    return steps * 1000000000 + big
+
+
+# phis that swap, and a phi read by another on the same edge
+def fibpair(n: uint32) -> uint64:
+    a: uint64 = 0
+    b: uint64 = 1
+    i: uint32 = 0
+    while i < n:
+        t: uint64 = a + b
+        a = b
+        b = t
+        i = i + 1
+    return a ^ (b << 7)
+
+
+def swap32(n: uint32) -> uint32:
+    x: uint32 = 1
+    y: uint32 = 2
+    z: uint32 = 3
+    while n > 0:
+        t: uint32 = x
+        x = y
+        y = z
+        z = t + x
+        n = n - 1
+    return x * 10000 + y * 100 + z
+
+
+def main() -> int32:
+    k: int32 = 0
+    while k < 64:
+        g_arr[k] = (k * 7) % 11 - 2
+        k = k + 1
+    pr(cast[uint64](count_up(g_n, 1)))
+    pr(cast[uint64](count_up(g_n, 3)))
+    pr(cast[uint64](count_up(0, 3)))
+    pr(cast[uint64](search(0, 64, 5)))
+    pr(cast[uint64](search(10, 20, 99)))
+    pr(cast[uint64](search(5, 5, 0)))
+    pr(cast[uint64](nested(3, 4, 5)))
+    pr(cast[uint64](nested(0, 4, 5)))
+    pr(cast[uint64](first_zero(&g_arr[0], 64)))
+    pr(cast[uint64](first_zero(&g_arr[3], 2)))
+    pr(cast[uint64](flagloop(10)))
+    pr(cast[uint64](flagloop(0)))
+    pr(collatz(27))
+    pr(collatz(1))
+    pr(collatz(0x10000000001))
+    pr(fibpair(90))
+    pr(cast[uint64](swap32(17)))
+    return 0

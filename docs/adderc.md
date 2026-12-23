@@ -57,19 +57,53 @@ Per function, a few passes over the SSA values before any code is written
   the branch that uses it (`CMP` + `Bcc`, or `CBZ`/`CBNZ`), a sum that is
   only an address in the load or store (`[rn, #imm]`, `[rn, rm, LSL #k]`,
   `[sp, #imm]` for a stack array), a constant as an immediate.
+* **a stack slot written once** at the entry and otherwise only read whole
+  (8 bytes: what the front end makes of a pointer parameter that is indexed,
+  `p[i]`) is not used: its loads are the value stored (`th_promote`).
+* a phi whose incoming values are all one value, to a fixed point (a value
+  the same around nested loops has a phi in each header).
+* **the result of a call** of an Adder function of a narrow integer type
+  (`uint8` to `int32`, `bool`) is known to be that type's value: the front
+  end cuts it at each return. Such a function writes only r0 unless its
+  address is taken (a call through a pointer reads r0:r1).
 
 Then a **linear scan** over the live intervals gives each value a register,
 r4 to r11 (two for a two-word value), while there is one, else a stack
 slot; when none is free the value that lives longest goes to a slot. A
 value read for the last time gives its register to the result, and the value
 a loop computes for its phi is computed in the phi's register (`i = i + 1`
-is one `ADDS`). r0 to r3 and r12 are scratch. A function that names globals
-three times or more keeps the address of .data in r7 and reaches them with
-`[r7, #offset]` (the small globals are laid out first); else an address is
-`MOVW`/`MOVT`/`ADD pc`. Phis are copies on the edges, done as one parallel
-move. A block that only branches on a phi (what `a and b` leaves behind) is
-branched past by the predecessors that know the answer, and the last
-compare of such a condition is done in its own block's branch.
+is one `ADDS`), also when the phi is read further on in the layout but not
+after that value in its block (an `if`/`else` that ends in a join); a phi
+of two words takes the registers of its first incoming value, and a
+two-word result those of a two-word operand read for the last time. r0 to
+r3 and r12 are scratch. A function that names globals three times or more
+keeps the address of .data in r7 and reaches them with `[r7, #offset]` (the
+small globals are laid out first); else an address is `MOVW`/`MOVT`/`ADD
+pc`. A global named in a loop gets a register of its own for its address,
+set in the prologue, when the allocator left one of r4..r11 unused in the
+whole function (up to four). Phis are copies on the edges, done as one
+parallel move. A block that only branches on a phi (what `a and b` leaves
+behind) is branched past by the predecessors that know the answer, and the
+last compare of such a condition is done in its own block's branch; a
+branch to a block with no code and no phis goes on to where that block
+goes, and a block no branch goes to any more is not emitted. **The branch
+back to a loop's test takes the test along** (the test block holds only
+phis and the compare, and its targets have no phis): after the copies on
+the edge the latch compares and branches to the body itself, so a turn of
+the loop takes one branch, not two.
+
+**Two-word values** (`uint64`, `int64`, and an address that is not known
+to fit in 32 bits) are computed in their own registers: add, subtract and
+the logical operations with an immediate for each word when both have one,
+or with a one-word operand whose high word is made inside the operation
+(`ADC dh, ah, #0`, `ADC dh, ah, bl, ASR #31`); a multiplication is `UMULL`
+and one `MLA` for each high word that is not known to be 0 (a constant
+below 2^32, a one-word value); a shift by a constant, and an unsigned
+division by a power of two, are two or three instructions on the words; a
+compare with a constant is `CMP` + `CMPEQ` or `CMP` + `SBCS` with
+immediates (`a > c` as `a >= c + 1`). Shifts by a variable, the
+multiplication of two values whose registers overlap the result's, and the
+operations without an immediate go through r0..r3 as before.
 
 The 16-bit encodings are used wherever they exist, and each function is
 emitted twice: once with every branch long, then with the branches that
@@ -87,16 +121,25 @@ entry point are machine code in the back end (`th_emit_builtin`,
 conversions are the prelude's functions; floats are computed in the VFP
 registers but kept in core registers between operations.
 
-Measured 2026-12-14 (`scripts/adderc_bench.sh`, `tests/adderc_bench/bench.ad`:
-a sieve, a sort, CRC-32, recursion, a string search, 64-bit arithmetic, a
-matrix product, a struct array; qemu-arm, instructions counted):
+Measured with `scripts/adderc_bench.sh` (`tests/adderc_bench/bench.ad`: a
+sieve, a sort, CRC-32, recursion, a string search, 64-bit arithmetic,
+Collatz steps, a matrix product, a struct array; qemu-arm, instructions
+counted):
 
 | | code | instructions |
 |--|--|--|
-| adderc before (a stack slot per value) | 19,980 bytes | 45,752,035 |
-| adderc now | 2,492 bytes | 5,866,795 |
+| adderc, a stack slot per value (before 2026-12-14) | 19,980 bytes | 45,752,035 |
+| adderc, registers (2026-12-14) | 2,492 bytes | 5,866,795 |
+| adderc, 2026-12-22 (the above) | 2,232 bytes | 3,682,902 |
 | LLVM lane, clang -O2 (with its run-time) | 11,488 bytes of text | 2,457,869 |
 | LLVM lane, clang -Oz | 5,376 bytes of text | 3,161,210 |
+
+Per part (each part's instructions; 2026-12-14 -> 2026-12-22, and clang
+-O2's): sieve 316,751 -> 211,483 (265,459); sort 611,352 -> 368,810
+(263,264); CRC-32 443,099 -> 369,269 (246,040); recursion 478,563 ->
+443,075 (372,078); string search 604,210 -> 383,627 (168,764); 64-bit LCG
+694,897 -> 449,442 (197,776); Collatz 2,536,820 -> 1,311,492 (882,736);
+matrix 77,132 -> 63,405 (21,481); structs 103,958 -> 82,287 (40,265).
 
 The executable (`th_link`): ELF32, everything PC-relative, globals laid out
 again at their natural alignment, `R_ARM_RELATIVE` for data words that hold

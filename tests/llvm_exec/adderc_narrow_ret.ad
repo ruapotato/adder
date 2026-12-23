@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# adderc: the result of a function of a narrow integer type (uint8 to int32,
+# bool) is that type's value, cut at each return by the front end, so its
+# caller knows the high word from the type, and the function sets only r0
+# unless it is called through a pointer (its address taken: the caller of a
+# pointer reads r0:r1) (ssa_thumb.ad th_ret_zs, th_ret_lo, 2026-12-22).  The
+# answers are the thumbv7em LLVM lane's.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_digs: Array[32, uint8]
+
+
+def pr(val: uint64):
+    nd: int64 = 0
+    v: uint64 = val
+    _digs[31] = cast[uint8](10)
+    if v == cast[uint64](0):
+        _digs[30] = cast[uint8](48)
+        nd = 1
+    while v > cast[uint64](0):
+        q: uint64 = v / cast[uint64](10)
+        _digs[30 - nd] = cast[uint8](v - q * cast[uint64](10) + cast[uint64](48))
+        nd = nd + 1
+        v = q
+    sys_write(1, &_digs[31 - nd], cast[uint64](nd + 1))
+
+
+g: uint32 = 200
+gs: int32 = -5
+
+
+# results of a narrow integer type: the caller knows their high word from the
+# type, and the function writes only r0 unless it is called through a pointer
+def r_u8(x: uint32) -> uint8:
+    return cast[uint8](x + g)
+
+
+def r_i8(x: int32) -> int8:
+    return cast[int8](x * 3 + gs)
+
+
+def r_u16(x: uint32) -> uint16:
+    return cast[uint16](x * 1000)
+
+
+def r_i16(x: int32) -> int16:
+    return cast[int16](x * -1000)
+
+
+def r_u32(x: uint32) -> uint32:
+    return x * 0x10001 + g
+
+
+def r_i32(x: int32) -> int32:
+    return x * -70000 + gs
+
+
+def r_bool(x: uint32) -> bool:
+    return x > g
+
+
+def r_i32_var(x: int32) -> int32:
+    y: int32 = x - 2147483647
+    return y
+
+
+def r_u64(x: uint32) -> uint64:
+    return cast[uint64](x) << 33
+
+
+def through(f: Fn[uint32, uint32], x: uint32) -> uint64:
+    return cast[uint64](f(x))
+
+
+def through_i(f: Fn[int32, int32], x: int32) -> int64:
+    return cast[int64](f(x))
+
+
+def main() -> int32:
+    pr(cast[uint64](r_u8(100)))
+    pr(cast[uint64](cast[int64](r_i8(50))))
+    pr(cast[uint64](cast[int64](r_i8(-50))))
+    pr(cast[uint64](r_u16(77)))
+    pr(cast[uint64](cast[int64](r_i16(40))))
+    pr(cast[uint64](r_u32(0x12345)))
+    pr(cast[uint64](cast[int64](r_i32(40000))))
+    pr(cast[uint64](cast[int64](r_i32(-3))))
+    pr(cast[uint64](r_bool(201)))
+    pr(cast[uint64](r_bool(200)))
+    pr(cast[uint64](cast[int64](r_i32_var(-5))))
+    pr(r_u64(5))
+    s: uint64 = cast[uint64](r_u32(3)) * cast[uint64](r_u32(0xFFFF))
+    pr(s)
+    t: int64 = cast[int64](r_i32(30000)) * cast[int64](r_i32(-30000))
+    pr(cast[uint64](t))
+    pr(through(r_u32, 0x7FFF))
+    pr(cast[uint64](through_i(r_i32, 12345)))
+    return 0
