@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A string literal stored in a variable that is not a pointer is an error
+# (it stored the address of the text, cut to the type).
+# rules: current
+# expect-error: string literal stored in a variable that is not a pointer
+def main() -> int32:
+    x: int32 = "str"
+    return x

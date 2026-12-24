@@ -916,6 +916,31 @@ where `name` is a variable of any other type (`running()` for
 address held in an integer, put it in a `Fn` variable first:
 `f: Fn[int32] = cast[Fn[int32]](addr)`, then `f()`.)
 
+**Names and declarations: what is refused** (LLVM lane and adderc, since
+2026-12-24; each of these compiled before):
+
+* A name that is no local, parameter, global or function is `undefined name
+  'x'`, with the line it stands on. (The thumbv7em target and adderc, which
+  have no other backend to pass a function to. It was "a construct outside
+  the LLVM-lane subset ... SSA bail reason=4", at the function's first line.)
+* `from a.b import x` or `import a.b` where neither `a/b.ad` nor
+  `a/b/__init__.ad` exists is an error that names the module, the importing
+  file and the line. (It was passed over, so a misspelt module compiled as
+  long as nothing of it was used. The native lanes keep the seed's rule.)
+* Names are function-scoped. Declaring a name again with the **same** type
+  (`i: uint32 = 0` in two branches) is the same variable and legal;
+  declaring it again with **another** type (`x: int32` and later
+  `x: uint64`, or a local with a parameter's name and another type) is an
+  error: it was two variables in one slot.
+* A string literal stored in a variable that is not a pointer
+  (`x: int32 = "str"`, `x = "a"` for `x: uint8`) is an error: it stored the
+  text's address, cut to the type. Write `cast[...]`, or declare a
+  `Ptr[uint8]`.
+
+`ADDER_STRICT_REPORT=1` in the environment makes host_ac list the places
+of the last three rules (`[host_ac] STRICT: ...`) and compile as before:
+for looking at a tree before it is built with the rules.
+
 And null-check before invoking (cast `0` to the matching `Fn[…]` type):
 
 ```python

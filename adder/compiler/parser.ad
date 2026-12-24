@@ -1748,11 +1748,11 @@ def parse_primary() -> uint32:
                     break
                 k: uint32 = parse_expression()
                 expect(TOK_COLON)
-                v: uint32 = parse_expression()
+                dv: uint32 = parse_expression()
                 nd_next[ktail] = k
                 ktail = k
-                nd_next[vtail] = v
-                vtail = v
+                nd_next[vtail] = dv
+                vtail = dv
                 count = count + 1
             expect(TOK_RBRACE)
             id: uint32 = node_new(ND_DICT_LIT)

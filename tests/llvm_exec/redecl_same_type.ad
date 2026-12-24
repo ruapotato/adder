@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A name declared again with the SAME type is the same variable (names are
+# function-scoped): legal, as it always was.  Arrays, pointers and Fn types
+# compare by their parts.
+# rules: current
+extern def sys_write(fd: int32, buf: Ptr[uint8], count: uint64) -> int64
+
+_d: Array[4, uint8]
+
+def g(a: int32) -> int32:
+    return a + 1
+
+def f(n: int32) -> int32:
+    t: int32 = 0
+    if n > 0:
+        i: uint32 = 3
+        b: Array[8, uint8]
+        p: Ptr[uint8] = &b[0]
+        h: Fn[int32, int32] = g
+        p[0] = 5
+        t = t + cast[int32](i) + cast[int32](b[0]) + h(1)
+    if n > 1:
+        i: uint32 = 4
+        b: Array[8, uint8]
+        p: Ptr[uint8] = &b[1]
+        h: Fn[int32, int32] = g
+        p[0] = 6
+        t = t + cast[int32](i) + cast[int32](b[1]) + h(2)
+    return t
+
+def main() -> int32:
+    v: int32 = f(2)
+    _d[0] = cast[uint8](48 + v / 10)
+    _d[1] = cast[uint8](48 + v % 10)
+    _d[2] = cast[uint8](10)
+    sys_write(1, &_d[0], 3)
+    return 0

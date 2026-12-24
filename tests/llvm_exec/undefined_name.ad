@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A name that is no local, parameter, global or function is reported as
+# that, with its own line (it was "a construct outside the LLVM-lane
+# subset ... SSA bail reason=4 site=34", at the line of the function).
+# lanes: thumb
+# expect-error: undefined_name.ad:11.*undefined name .total.|undefined name .total. .*undefined_name.ad:11
+def f(n: int32) -> int32:
+    s: int32 = 0
+    s = s + n
+    return s + total
+
+def main() -> int32:
+    return f(1)

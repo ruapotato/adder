@@ -615,6 +615,15 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     drv_cand[pc] = 0
     if drv_seen(0) == 0:
         drv_process_file(0)
+    if drv_miss_n != 0:
+        # (2026-12-24: an import of a module that is not there was passed over)
+        adc_puts(drv_miss_file(0))
+        adc_puts(":")
+        adc_putu(drv_miss_line[0])
+        adc_puts(": error: import of a module that does not exist: ")
+        adc_puts(&drv_miss_buf[drv_miss_off[0]])
+        adc_puts("\n")
+        return 1
     drv_merge_ordered()
     n2: uint32 = drv_src_len
     if drv_src_over != 0:

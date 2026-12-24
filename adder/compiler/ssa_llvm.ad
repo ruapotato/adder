@@ -2595,7 +2595,10 @@ def llvm_emit_program(prog: uint32):
                     llvm_bail_reason = ssa_bail_reason
                     llvm_bail_site = ssa_bail_site
                     llvm_bail_line = ssa_bail_line
-                    cg_fail(18, cur)
+                    if ssa_bail_reason == SBR_NONLOCAL and ssa_bail_site == SSA_NLSITE_UNKNOWN and ssa_undef_node != 0:
+                        cg_fail(34, ssa_undef_node)       # an undefined name, said as that
+                    else:
+                        cg_fail(18, cur)
                 ll_puts("; BAILED @")
                 ll_put_name(nd_name_off[cur], nd_name_len[cur])
                 ll_puts(" reason=")

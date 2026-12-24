@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# An import of a module that is not there is an error (it was passed
+# over: the program compiled as long as it used nothing of the module).
+# rules: current
+# expect-error: import of a module that does not exist: nosuch_pkg.nosuch_mod
+from nosuch_pkg.nosuch_mod import thing
+
+def main() -> int32:
+    return 0

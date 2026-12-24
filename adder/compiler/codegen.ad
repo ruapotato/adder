@@ -925,6 +925,12 @@ def cg_err_text() -> Ptr[char]:
         return cg_err_lit_text()
     if cg_err_reason == 33:
         return "the name called is a variable that is not of a function type (Fn[...]): it cannot be called"
+    if cg_err_reason == 34:
+        return cg_err_undef_text()
+    if cg_err_reason == 35:
+        return "a name declared again in this function with another type (names are function-scoped: give the second variable its own name)"
+    if cg_err_reason == 36:
+        return "a string literal stored in a variable that is not a pointer (its type would hold the text's address: declare it Ptr[uint8], or cast)"
     if cg_err_reason == 31:
         return "`t /= v` or `t %= v` whose operands are converted to a 32-bit type (a signed with an unsigned one), with a call in t: write `x = x / v` on a temporary (t would be evaluated twice)"
     return "unknown"
@@ -20489,6 +20495,23 @@ def cg_err_app(at: uint32, t: Ptr[uint8]) -> uint32:
         i = i + 1
     cg_err_buf[at] = 0
     return at
+
+
+def cg_err_undef_text() -> Ptr[char]:
+    # reason 34: the name at cg_err_node is no local, parameter, global or
+    # function.  (Until 2026-12-24 this was "function uses a construct outside
+    # the LLVM-lane subset ... SSA bail reason=4 site=34".)
+    at: uint32 = cg_err_app(0, "undefined name '")
+    nb: Array[64, uint8]
+    k: uint32 = 0
+    if cg_err_node != 0:
+        while k < nd_name_len[cg_err_node] and k < 63:
+            nb[k] = strbuf[nd_name_off[cg_err_node] + k]
+            k = k + 1
+    nb[k] = 0
+    at = cg_err_app(at, &nb[0])
+    at = cg_err_app(at, "' (not a local, a parameter, a global or a function)")
+    return cast[Ptr[char]](&cg_err_buf[0])
 
 
 def cg_err_lit_text() -> Ptr[char]:

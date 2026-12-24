@@ -5865,6 +5865,9 @@ def th_emit_program(prog: uint32):
             fnode: uint32 = th_fn_node[i]
             if th_fn_off[i] == 0xFFFFFFFE:
                 entry2: uint32 = ssa_build_function(fnode)
+                if ssa_bail_reason == SBR_NONLOCAL and ssa_bail_site == SSA_NLSITE_UNKNOWN and ssa_undef_node != 0:
+                    cg_fail(34, ssa_undef_node)           # an undefined name, said as that (and its own line)
+                    return
                 th_fail_name("this function uses a construct adderc cannot compile yet", fnode, nd_name_off[fnode], nd_name_len[fnode])
                 th_bail_fn = fnode
                 return
@@ -5893,6 +5896,9 @@ def th_emit_program(prog: uint32):
             elif k0 != 0 and th_fn_off[k0 - 1] == 0xFFFFFFFE:
                 fn5: uint32 = th_fn_node[k0 - 1]
                 entry5: uint32 = ssa_build_function(fn5)
+                if ssa_bail_reason == SBR_NONLOCAL and ssa_bail_site == SSA_NLSITE_UNKNOWN and ssa_undef_node != 0:
+                    cg_fail(34, ssa_undef_node)
+                    return
                 th_fail_name("this function uses a construct adderc cannot compile yet", fn5, nd_name_off[fn5], nd_name_len[fn5])
                 th_bail_fn = fn5
                 return

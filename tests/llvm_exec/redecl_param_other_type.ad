@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# As redecl_other_type.ad, for a parameter and a local of its name.
+# rules: current
+# expect-error: declared again in this function with another type
+def f(small: uint32) -> int32:
+    small: uint64 = 64
+    return cast[int32](small)
+
+def main() -> int32:
+    return f(1) - 64

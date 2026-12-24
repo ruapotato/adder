@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# A name declared again in the same function with another type is two
+# variables in one slot: an error.  (redecl_same_type.ad: with the same
+# type it is the same variable, as before.)
+# rules: current
+# expect-error: declared again in this function with another type
+def f(n: int32) -> int32:
+    if n > 0:
+        x: int32 = n
+        return x
+    x: uint64 = 7
+    return cast[int32](x)
+
+def main() -> int32:
+    return f(1) - 1

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 David Hamner
+# As str_to_int_decl.ad, for an assignment to a declared local.
+# rules: current
+# expect-error: string literal stored in a variable that is not a pointer
+def main() -> int32:
+    x: uint8 = 0
+    x = "a"
+    return cast[int32](x)

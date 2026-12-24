@@ -239,6 +239,55 @@ def drv_resolve_module(mod: Ptr[uint8], mlen: uint32) -> uint32:
     return 0
 
 
+# Imports that name no file (drv_resolve_module found neither a/b.ad nor
+# a/b/__init__.ad).  The first DRV_MISS_MAX are kept: the module's name, the
+# importing file and the line.  A driver makes the first an error, or lists
+# them all (ADDER_STRICT_REPORT).
+DRV_MISS_MAX: uint32 = 16
+drv_miss_n: uint32 = 0
+drv_miss_total: uint32 = 0
+drv_miss_buf: Array[4096, uint8]      # per miss: MODULE NUL FILE NUL
+drv_miss_pos: uint32 = 0
+drv_miss_off: Array[16, uint32]
+drv_miss_line: Array[16, uint32]
+
+
+def drv_miss_note(mod: Ptr[uint8], mlen: uint32, file: Ptr[uint8], line: uint32):
+    drv_miss_total = drv_miss_total + 1
+    if drv_miss_n >= DRV_MISS_MAX:
+        return
+    fl: uint32 = 0
+    while file[fl] != 0:
+        fl = fl + 1
+    if drv_miss_pos + mlen + fl + 2 > 4096:
+        return
+    drv_miss_off[drv_miss_n] = drv_miss_pos
+    drv_miss_line[drv_miss_n] = line
+    k: uint32 = 0
+    while k < mlen:
+        drv_miss_buf[drv_miss_pos] = mod[k]
+        drv_miss_pos = drv_miss_pos + 1
+        k = k + 1
+    drv_miss_buf[drv_miss_pos] = 0
+    drv_miss_pos = drv_miss_pos + 1
+    k = 0
+    while k < fl:
+        drv_miss_buf[drv_miss_pos] = file[k]
+        drv_miss_pos = drv_miss_pos + 1
+        k = k + 1
+    drv_miss_buf[drv_miss_pos] = 0
+    drv_miss_pos = drv_miss_pos + 1
+    drv_miss_n = drv_miss_n + 1
+
+
+# The file of miss i (behind its module's name).
+def drv_miss_file(i: uint32) -> Ptr[uint8]:
+    o: uint32 = drv_miss_off[i]
+    while drv_miss_buf[o] != 0:
+        o = o + 1
+    return &drv_miss_buf[o + 1]
+
+
 # Is the path in drv_cand[0..clen) already in the visited set? Compares
 # against each stored drv_paths entry.
 def drv_seen(clen: uint32) -> uint32:
@@ -752,6 +801,8 @@ def drv_process_file(depth: uint32):
     # name bytes. Import NESTING depth (the recursion depth these locals live
     # at) is shallow, so the larger per-frame stack footprint is bounded.
     imp_names: Array[384, uint32]      # offset into a names buffer
+    imp_lines: Array[384, uint32]      # ... and the line of the import statement
+    cur_line: uint32 = 1
     imp_names_buf: Array[32768, uint8]
     imp_buf_pos: uint32 = 0
     imp_count: uint32 = 0
@@ -769,6 +820,7 @@ def drv_process_file(depth: uint32):
                 mlen: uint32 = drv_extract_module(i, kwlen, &modname_scratch[0])
                 if imp_count < 384 and imp_buf_pos + mlen + 1 < 32768:
                     imp_names[imp_count] = imp_buf_pos
+                    imp_lines[imp_count] = cur_line
                     kk: uint32 = 0
                     while kk < mlen:
                         imp_names_buf[imp_buf_pos] = modname_scratch[kk]
@@ -780,6 +832,7 @@ def drv_process_file(depth: uint32):
         c: uint8 = drv_file[i]
         if c == 10:
             at_line_start = 1
+            cur_line = cur_line + 1
         else:
             at_line_start = 0
         i = i + 1
@@ -799,6 +852,11 @@ def drv_process_file(depth: uint32):
             if drv_seen(0) == 0:
                 if depth < DRV_MAX_FILES:
                     drv_process_file(depth + 1)
+        else:
+            # no such module: the first is kept for the error (2026-12-24: it
+            # was passed over, and `from nosuch.mod import x` compiled as long
+            # as nothing used x)
+            drv_miss_note(&imp_names_buf[nm], nl, &self_path[0], imp_lines[ii])
         ii = ii + 1
 
     # Record THIS file into the append-ORDER list (dependency-first post-order).
@@ -1767,6 +1825,26 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # PASS B: mangle+append every file in dependency order, now that the
     # exported set is complete.
     drv_merge_ordered()
+    # An import that names no module (LLVM lane; the native lanes keep the
+    # seed's rule that such an import is somebody else's): an error, or with
+    # ADDER_STRICT_REPORT a list.
+    if drv_miss_n != 0 and (want_llvm != 0 or strict_report != 0):
+        mi: uint32 = 0
+        while mi < drv_miss_n:
+            if strict_report != 0:
+                drv_err("[host_ac] STRICT: ")
+            else:
+                drv_err("[host_ac] FAIL: ")
+            drv_err("import of a module that does not exist: ")
+            drv_err(&drv_miss_buf[drv_miss_off[mi]])
+            drv_err(" (no such .ad file or package) at ")
+            drv_err(drv_miss_file(mi))
+            drv_err(":")
+            drv_err_u32(drv_miss_line[mi])
+            drv_err("\n")
+            if strict_report == 0:
+                return 5
+            mi = mi + 1
     # --check-arith: append the trap runtime to the merged closure BEFORE it is
     # lexed, so `__ck_arith_trap` is an ordinary function of this translation
     # unit. Byte-inert when the flag is off (nothing is appended).
@@ -1852,6 +1930,26 @@ def main(argc: int32, argv: Ptr[uint64]) -> int32:
     # funcs/emitted/bailed. All diagnostics stay on stderr; stdout is unused.
     if want_llvm != 0:
         llvm_emit_program(prog)
+        if strict_report != 0:
+            # the survey of the stricter rules: every place, and no failure
+            si: uint32 = 0
+            while si < strict_n:
+                drv_err("[host_ac] STRICT: ")
+                if strict_kind[si] == 35:
+                    drv_err("a name declared again with another type: '")
+                else:
+                    drv_err("a string literal stored in a non-pointer: '")
+                sn: uint32 = strict_node[si]
+                if strict_kind[si] == 36 and nd_kind[sn] == ND_ASSIGN:
+                    sn = nd_a[sn]
+                __syscall3(1, 2, cast[uint64](&strbuf[nd_name_off[sn]]), cast[uint64](nd_name_len[sn]))
+                drv_err("' line=")
+                drv_err_u32(nd_line[strict_node[si]])
+                drv_err_where(nd_line[strict_node[si]])
+                drv_err("\n")
+                si = si + 1
+            if strict_total > strict_n:
+                drv_err("[host_ac] STRICT: ... and more\n")
         if cg_err != 0:
             drv_err("[host_ac] FAIL: ")
             drv_err(cast[Ptr[uint8]](cg_err_text()))
